@@ -4,17 +4,20 @@ declare(strict_types=1);
 
 namespace PdfLib\Export\Docx;
 
-use PdfLib\Parser\PdfParser;
-use PdfLib\Parser\Object\PdfDictionary;
-use PdfLib\Parser\Object\PdfStream;
-use PdfLib\Parser\Object\PdfArray;
-use PdfLib\Parser\Object\PdfString;
-use PdfLib\Parser\Object\PdfName;
+use PdfLib\Exception\ParseException;
+use PdfLib\Export\PageSelection;
+use PdfLib\Extraction\PositionedText;
+use PdfLib\Extraction\TableDetector;
+use PdfLib\Extraction\TextExtractor;
+use PdfLib\Extraction\TextLine;
+use PdfLib\Extraction\TextTable;
 
 /**
  * PDF to DOCX Converter.
  *
- * Extracts text content from PDF documents and creates DOCX files.
+ * Extracts text content from PDF documents and creates DOCX files. Wrapped lines
+ * are joined to paragraphs, and text in common columns becomes a table. Images
+ * and drawings are not converted.
  *
  * @example
  * ```php
@@ -40,8 +43,10 @@ class PdfToDocxConverter
     private string $fontName = 'Arial';
     private int $fontSize = 12;
     private bool $preserveLayout = false;
-    private bool $extractImages = false;
+
+    /** @var array<int>|null */
     private ?array $pageRange = null;
+    private ?string $password = null;
 
     /**
      * Create a new converter instance.
@@ -53,10 +58,16 @@ class PdfToDocxConverter
 
     /**
      * Set page size.
+     *
+     * @param string $size "A4" or "Letter"
      */
     public function setPageSize(string $size): self
     {
-        $this->pageSize = $size;
+        $this->pageSize = match (strtoupper($size)) {
+            'A4' => 'A4',
+            'LETTER' => 'Letter',
+            default => throw new \InvalidArgumentException("Unsupported page size: $size"),
+        };
 
         return $this;
     }
@@ -73,7 +84,8 @@ class PdfToDocxConverter
     }
 
     /**
-     * Try to preserve PDF layout (experimental).
+     * Keep the line breaks, indentation and gaps of the PDF instead of joining
+     * lines to paragraphs (experimental).
      */
     public function preserveLayout(bool $preserve = true): self
     {
@@ -83,11 +95,15 @@ class PdfToDocxConverter
     }
 
     /**
-     * Extract images from PDF (experimental).
+     * Extract images from PDF. This is not supported.
+     *
+     * @throws ParseException If extraction is switched on
      */
     public function extractImages(bool $extract = true): self
     {
-        $this->extractImages = $extract;
+        if ($extract) {
+            throw ParseException::unsupportedFeature('Image extraction for DOCX');
+        }
 
         return $this;
     }
@@ -105,7 +121,21 @@ class PdfToDocxConverter
     }
 
     /**
+     * Set the user or owner password for encrypted documents.
+     */
+    public function setPassword(#[\SensitiveParameter] ?string $password): self
+    {
+        $this->password = $password;
+
+        return $this;
+    }
+
+    /**
      * Convert PDF file to DOCX file.
+     *
+     * @throws \InvalidArgumentException If the PDF file does not exist
+     * @throws ParseException If the document is damaged, or encrypted with another password
+     * @throws \RuntimeException If the DOCX file cannot be written
      */
     public function convert(string $pdfPath, string $docxPath): void
     {
@@ -113,7 +143,7 @@ class PdfToDocxConverter
             throw new \InvalidArgumentException("PDF file not found: $pdfPath");
         }
 
-        $writer = $this->createDocxWriter($pdfPath);
+        $writer = $this->createDocxWriter(TextExtractor::fromFile($pdfPath, $this->password));
         $writer->save($docxPath);
     }
 
@@ -126,7 +156,7 @@ class PdfToDocxConverter
             throw new \InvalidArgumentException("PDF file not found: $pdfPath");
         }
 
-        $writer = $this->createDocxWriter($pdfPath);
+        $writer = $this->createDocxWriter(TextExtractor::fromFile($pdfPath, $this->password));
 
         return $writer->getContent();
     }
@@ -136,296 +166,221 @@ class PdfToDocxConverter
      */
     public function convertContent(string $pdfContent): string
     {
-        $tempFile = tempnam(sys_get_temp_dir(), 'pdf_');
-        file_put_contents($tempFile, $pdfContent);
-
-        try {
-            $result = $this->convertToString($tempFile);
-        } finally {
-            unlink($tempFile);
-        }
-
-        return $result;
+        return $this->createDocxWriter(TextExtractor::fromString($pdfContent, $this->password))->getContent();
     }
 
     /**
      * Create DOCX writer with content from PDF.
      */
-    private function createDocxWriter(string $pdfPath): DocxWriter
+    private function createDocxWriter(TextExtractor $extractor): DocxWriter
     {
-        $parser = PdfParser::parseFile($pdfPath);
-        $pageCount = $parser->getPageCount();
-
         $writer = new DocxWriter();
-
-        // Set page size
-        if (strtoupper($this->pageSize) === 'A4') {
+        if ($this->pageSize === 'A4') {
             $writer->setPageSizeA4();
         } else {
             $writer->setPageSizeLetter();
         }
-
         $writer->setDefaultFont($this->fontName, $this->fontSize);
 
-        // Determine pages to process
-        $pagesToProcess = $this->pageRange ?? range(1, $pageCount);
-
-        foreach ($pagesToProcess as $pageNum) {
-            if ($pageNum < 1 || $pageNum > $pageCount) {
-                continue;
-            }
-
-            // Add page break between pages (except first)
-            if ($pageNum > $pagesToProcess[0]) {
+        $first = true;
+        foreach (PageSelection::indexes($extractor, $this->pageRange) as $page) {
+            if (!$first) {
                 $writer->addPageBreak();
             }
-
-            // Extract and add page content
-            $this->extractPageContent($parser, $pageNum, $writer);
+            $first = false;
+            $this->addPage($extractor->extractBlocks($page), $writer);
         }
 
         return $writer;
     }
 
     /**
-     * Extract content from a page and add to writer.
+     * @param list<TextLine|TextTable> $blocks
      */
-    private function extractPageContent(PdfParser $parser, int $pageNum, DocxWriter $writer): void
+    private function addPage(array $blocks, DocxWriter $writer): void
     {
-        $page = $parser->getPage($pageNum);
-        if ($page === null) {
-            return;
+        $margin = INF;
+        foreach ($blocks as $block) {
+            if ($block instanceof TextLine) {
+                $margin = min($margin, $block->x);
+            }
         }
 
-        $contents = $page->get('Contents');
-        if ($contents === null) {
-            return;
-        }
-
-        // Resolve content stream(s)
-        $contentData = $this->getContentStream($parser, $contents);
-        if ($contentData === '') {
-            return;
-        }
-
-        // Parse and extract text from content stream
-        $textBlocks = $this->parseContentStream($contentData, $parser, $page);
-
-        // Add text blocks to writer
-        foreach ($textBlocks as $block) {
-            if (trim($block['text']) === '') {
+        $group = [];
+        foreach ($blocks as $block) {
+            if ($block instanceof TextLine && !$this->preserveLayout
+                && ($group === [] || self::isContinued($group[count($group) - 1], $group[0], $block))) {
+                $group[] = $block;
                 continue;
             }
 
-            $paragraph = new DocxParagraph();
-
-            // Create run with formatting
-            $run = new DocxRun($block['text']);
-
-            if (!empty($block['bold'])) {
-                $run->setBold(true);
+            $this->addGroup($group, $writer);
+            $group = [];
+            if ($block instanceof TextTable) {
+                $writer->addTable($this->createTable($block));
+            } elseif ($this->preserveLayout) {
+                $writer->addParagraph($this->createLayoutParagraph($block, $margin));
+            } else {
+                $group = [$block];
             }
-            if (!empty($block['italic'])) {
-                $run->setItalic(true);
-            }
-            if (!empty($block['fontSize'])) {
-                $run->setFontSize((int) $block['fontSize']);
-            }
-
-            $paragraph->addRunObject($run);
-            $writer->addParagraph($paragraph);
         }
+        $this->addGroup($group, $writer);
     }
 
     /**
-     * Get content stream data.
-     *
-     * @return string Decoded content stream
+     * Check if a line follows another one in the same column and size.
      */
-    private function getContentStream(PdfParser $parser, mixed $contents): string
+    private static function isContinued(TextLine $previous, TextLine $first, TextLine $line): bool
     {
-        $resolved = $parser->resolveReference($contents);
+        $size = $previous->fontSize;
+        $distance = $previous->y - $line->y;
+        // The first line of a paragraph may be indented.
+        $indent = $previous === $first ? 4.0 : 0.5;
 
-        if ($resolved instanceof PdfStream) {
-            return $resolved->getDecodedContent();
-        }
-
-        if ($resolved instanceof PdfArray) {
-            $data = '';
-            foreach ($resolved->getValues() as $item) {
-                $itemResolved = $parser->resolveReference($item);
-                if ($itemResolved instanceof PdfStream) {
-                    $data .= $itemResolved->getDecodedContent() . "\n";
-                }
-            }
-
-            return $data;
-        }
-
-        return '';
+        return $line->block === $previous->block
+            && $line->angle === 0.0 && $previous->angle === 0.0
+            && abs($line->fontSize - $size) < 0.05 * $size
+            && $distance > 0 && $distance <= 1.7 * $size
+            && $previous->x - $line->x <= $indent * $size
+            && $previous->x - $line->x >= -0.5 * $size;
     }
 
     /**
-     * Parse content stream and extract text blocks.
+     * Turn lines of the same column into paragraphs.
      *
-     * @return array<array{text: string, x?: float, y?: float, fontSize?: float, bold?: bool, italic?: bool}>
+     * Two lines belong together if the first word of the second would not have
+     * fitted on the first.
+     *
+     * @param list<TextLine> $lines
      */
-    private function parseContentStream(string $content, PdfParser $parser, PdfDictionary $page): array
+    private function addGroup(array $lines, DocxWriter $writer): void
     {
-        $textBlocks = [];
-        $currentText = '';
-        $currentFontSize = $this->fontSize;
-        $currentFont = '';
-        $isBold = false;
-        $isItalic = false;
+        if ($lines === []) {
+            return;
+        }
 
-        // Get font resources
-        $fonts = $this->getPageFonts($parser, $page);
+        $right = max(array_map(static fn(TextLine $line): float => $line->x + $line->width, $lines));
+        $isText = self::isRunningText($lines, $right);
 
-        // Split into tokens and parse
-        $lines = preg_split('/[\r\n]+/', $content);
-
+        $paragraph = null;
+        $previous = null;
         foreach ($lines as $line) {
-            $line = trim($line);
+            $join = $paragraph !== null && $previous !== null && $isText
+                && self::isFull($previous, $line, $right)
+                && preg_match('/^(?:[•◦▪‣●○*–-]|\d{1,3}[.)])\s/u', $line->getText()) !== 1;
 
-            // Font selection: /F1 12 Tf
-            if (preg_match('/\/([A-Za-z0-9]+)\s+([\d.]+)\s+Tf/', $line, $matches)) {
-                $fontName = $matches[1];
-                $currentFontSize = (float) $matches[2];
-
-                // Check font properties
-                if (isset($fonts[$fontName])) {
-                    $fontInfo = $fonts[$fontName];
-                    $baseFontName = strtolower($fontInfo['baseFont'] ?? '');
-                    $isBold = str_contains($baseFontName, 'bold');
-                    $isItalic = str_contains($baseFontName, 'italic') || str_contains($baseFontName, 'oblique');
-                }
+            if (!$join) {
+                // Lines that were close to each other stay close.
+                $paragraph?->setSpacingAfter(0);
+                $paragraph = new DocxParagraph();
+                $writer->addParagraph($paragraph);
             }
-
-            // Text showing operators
-            // (text) Tj - show string
-            if (preg_match_all('/\(([^)]*)\)\s*Tj/', $line, $matches)) {
-                foreach ($matches[1] as $text) {
-                    $decoded = $this->decodeString($text);
-                    $currentText .= $decoded;
-                }
-            }
-
-            // [(text) num (text)] TJ - show strings with positioning
-            if (preg_match('/\[(.*?)\]\s*TJ/s', $line, $matches)) {
-                $tjContent = $matches[1];
-
-                // Extract strings from TJ array
-                preg_match_all('/\(([^)]*)\)/', $tjContent, $stringMatches);
-                foreach ($stringMatches[1] as $text) {
-                    $decoded = $this->decodeString($text);
-                    $currentText .= $decoded;
-                }
-            }
-
-            // Text newline operators
-            if (preg_match('/\bT\*\b/', $line) || preg_match('/\'/', $line)) {
-                if ($currentText !== '') {
-                    $textBlocks[] = [
-                        'text' => $currentText,
-                        'fontSize' => $currentFontSize,
-                        'bold' => $isBold,
-                        'italic' => $isItalic,
-                    ];
-                    $currentText = '';
-                }
-            }
-
-            // End text object
-            if (preg_match('/\bET\b/', $line)) {
-                if ($currentText !== '') {
-                    $textBlocks[] = [
-                        'text' => $currentText,
-                        'fontSize' => $currentFontSize,
-                        'bold' => $isBold,
-                        'italic' => $isItalic,
-                    ];
-                    $currentText = '';
-                }
-            }
+            $this->addRuns($paragraph, $line->runs, $join ? self::separator($previous) : '');
+            $previous = $line;
         }
-
-        // Add remaining text
-        if ($currentText !== '') {
-            $textBlocks[] = [
-                'text' => $currentText,
-                'fontSize' => $currentFontSize,
-                'bold' => $isBold,
-                'italic' => $isItalic,
-            ];
-        }
-
-        return $textBlocks;
     }
 
     /**
-     * Get font resources from page.
+     * Check if lines are running text and not, for example, an address or a list.
      *
-     * @return array<string, array<string, mixed>>
+     * @param non-empty-list<TextLine> $lines
      */
-    private function getPageFonts(PdfParser $parser, PdfDictionary $page): array
+    private static function isRunningText(array $lines, float $right): bool
     {
-        $fonts = [];
-
-        $resources = $page->get('Resources');
-        if ($resources === null) {
-            return $fonts;
+        $width = ($right - $lines[count($lines) - 1]->x) / max($lines[0]->fontSize, 0.001);
+        if ($width > 18) {
+            return true;
+        }
+        if ($width <= 12 || count($lines) < 4) {
+            return false;
         }
 
-        $resources = $parser->resolveReference($resources);
-        if (!$resources instanceof PdfDictionary) {
-            return $fonts;
+        // In a narrow column nearly all lines have to reach the right margin.
+        $full = 0;
+        for ($i = 1; $i < count($lines); $i++) {
+            $full += self::isFull($lines[$i - 1], $lines[$i], $right) ? 1 : 0;
         }
 
-        $fontDict = $resources->get('Font');
-        if ($fontDict === null) {
-            return $fonts;
-        }
-
-        $fontDict = $parser->resolveReference($fontDict);
-        if (!$fontDict instanceof PdfDictionary) {
-            return $fonts;
-        }
-
-        foreach ($fontDict->getKeys() as $fontKey) {
-            $font = $parser->resolveReference($fontDict->get($fontKey));
-            if ($font instanceof PdfDictionary) {
-                $baseFont = $font->get('BaseFont');
-                if ($baseFont instanceof PdfName) {
-                    $fonts[$fontKey] = [
-                        'baseFont' => $baseFont->getValue(),
-                    ];
-                }
-            }
-        }
-
-        return $fonts;
+        return $full >= 0.75 * (count($lines) - 1);
     }
 
     /**
-     * Decode a PDF string.
+     * Check if the first word of the next line would not have fitted on a line.
      */
-    private function decodeString(string $text): string
+    private static function isFull(TextLine $line, TextLine $next, float $right): bool
     {
-        // Handle escape sequences
-        $text = str_replace(
-            ['\\n', '\\r', '\\t', '\\(', '\\)', '\\\\'],
-            ["\n", "\r", "\t", '(', ')', '\\'],
-            $text
-        );
+        return $line->x + $line->width + self::firstWordWidth($next) + 0.25 * $line->fontSize > $right;
+    }
 
-        // Handle octal escapes
-        $text = preg_replace_callback(
-            '/\\\\([0-7]{1,3})/',
-            fn ($m) => chr((int) octdec($m[1])),
-            $text
-        );
+    private static function firstWordWidth(TextLine $line): float
+    {
+        $run = $line->runs[0];
+        $length = strlen($run->text);
 
-        return $text;
+        return $length === 0 ? 0.0 : $run->width * strcspn($run->text, ' ') / $length;
+    }
+
+    /**
+     * Get the text between two joined lines: none after a hyphen.
+     */
+    private static function separator(?TextLine $line): string
+    {
+        return $line !== null && preg_match('/\pL-$/u', $line->getText()) === 1 ? '' : ' ';
+    }
+
+    /**
+     * Keep the indentation and the wide gaps of a line.
+     */
+    private function createLayoutParagraph(TextLine $line, float $margin): DocxParagraph
+    {
+        $paragraph = new DocxParagraph();
+        $paragraph->setSpacingAfter(0);
+        $indent = $line->angle === 0.0 ? min(max(0.0, $line->x - $margin), 1000.0) : 0.0;
+        if ($indent > 1) {
+            $paragraph->setIndentLeft($indent);
+        }
+
+        foreach (TableDetector::splitCells($line) as $i => $cell) {
+            if ($i > 0) {
+                $paragraph->addTabStop(min(max(0.0, $cell[0]->x - $margin), 1000.0));
+            }
+            $this->addRuns($paragraph, $cell, $i > 0 ? "\t" : '');
+        }
+
+        return $paragraph;
+    }
+
+    private function createTable(TextTable $table): DocxTable
+    {
+        $result = new DocxTable();
+        for ($row = 0; $row < $table->getRowCount(); $row++) {
+            $cells = [];
+            for ($column = 0; $column < $table->getColumnCount(); $column++) {
+                $paragraph = new DocxParagraph();
+                $paragraph->setSpacingAfter(0);
+                $this->addRuns($paragraph, $table->getCell($row, $column), '');
+                $cells[] = $paragraph;
+            }
+            $result->addRow($cells);
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param list<PositionedText> $runs
+     * @param string $prefix Text before the first run
+     */
+    private function addRuns(DocxParagraph $paragraph, array $runs, string $prefix): void
+    {
+        foreach ($runs as $i => $text) {
+            $separator = $i === 0 ? $prefix : ($text->spaceBefore ? ' ' : '');
+            $run = new DocxRun($separator . $text->text);
+            $run->setBold($text->bold);
+            $run->setItalic($text->italic);
+            // The format allows 1 to 1638 points, in steps of half a point.
+            $run->setFontSizeHalfPoints((int) max(2, min(3276, round($text->fontSize * 2))));
+            $paragraph->addRunObject($run);
+        }
     }
 }

@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 namespace PdfLib\Export\Xlsx;
 
-use ZipArchive;
+use PdfLib\Export\OfficePackage;
+use PdfLib\Export\Xml;
 
 /**
  * XLSX file writer.
@@ -15,31 +16,35 @@ use ZipArchive;
  */
 class XlsxWriter
 {
-    private string $tempDir;
-    private ZipArchive $zip;
-
-    /** @var array<XlsxSheet> */
+    /** @var list<XlsxSheet> */
     private array $sheets = [];
 
-    /** @var array<string> Shared strings */
+    /** @var list<string> Shared strings */
     private array $sharedStrings = [];
 
-    /** @var array<string, int> String to index mapping */
+    /** @var array<array-key, int> String to index mapping */
     private array $stringIndex = [];
-
-    public function __construct()
-    {
-        $this->tempDir = sys_get_temp_dir() . '/xlsx_' . uniqid();
-        if (!mkdir($this->tempDir, 0755, true)) {
-            throw new \RuntimeException('Could not create temp directory');
-        }
-    }
 
     /**
      * Add a sheet.
+     *
+     * @throws \InvalidArgumentException If Excel does not accept the name, or another
+     *     sheet has it
      */
     public function addSheet(string $name = 'Sheet1'): XlsxSheet
     {
+        if (preg_match('/^(?!\')[^\[\]:*?\/\\\\\x00-\x1F]{1,31}(?<!\')$/Du', $name) !== 1) {
+            throw new \InvalidArgumentException(
+                "Invalid sheet name: $name (1 to 31 characters, without [ ] : * ? / \\ "
+                . 'and without an apostrophe at either end)',
+            );
+        }
+        foreach ($this->sheets as $sheet) {
+            if (strcasecmp($sheet->getName(), $name) === 0) {
+                throw new \InvalidArgumentException("A sheet with this name exists: $name");
+            }
+        }
+
         $sheet = new XlsxSheet($name, $this);
         $this->sheets[] = $sheet;
 
@@ -64,33 +69,12 @@ class XlsxWriter
 
     /**
      * Save the workbook.
+     *
+     * @throws \RuntimeException If the file cannot be written
      */
     public function save(string $path): void
     {
-        if (empty($this->sheets)) {
-            $this->addSheet('Sheet1');
-        }
-
-        $this->createStructure();
-        $this->createContentTypes();
-        $this->createRels();
-        $this->createWorkbook();
-        $this->createSheets();
-        $this->createSharedStrings();
-        $this->createStyles();
-        $this->createTheme();
-
-        // Create ZIP file
-        $this->zip = new ZipArchive();
-        if ($this->zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
-            throw new \RuntimeException("Could not create XLSX file: $path");
-        }
-
-        $this->addDirectoryToZip($this->tempDir);
-        $this->zip->close();
-
-        // Clean up
-        $this->removeDirectory($this->tempDir);
+        $this->createPackage()->save($path);
     }
 
     /**
@@ -98,33 +82,35 @@ class XlsxWriter
      */
     public function getContent(): string
     {
-        $tempFile = tempnam(sys_get_temp_dir(), 'xlsx_');
-        $this->save($tempFile);
-        $content = file_get_contents($tempFile);
-        unlink($tempFile);
-
-        return $content;
+        return $this->createPackage()->getContent();
     }
 
-    /**
-     * Create directory structure.
-     */
-    private function createStructure(): void
+    private function createPackage(): OfficePackage
     {
-        mkdir($this->tempDir . '/_rels', 0755, true);
-        mkdir($this->tempDir . '/xl/_rels', 0755, true);
-        mkdir($this->tempDir . '/xl/worksheets', 0755, true);
-        mkdir($this->tempDir . '/xl/theme', 0755, true);
-        mkdir($this->tempDir . '/docProps', 0755, true);
+        if ($this->sheets === []) {
+            $this->addSheet('Sheet1');
+        }
+
+        $package = new OfficePackage();
+        $this->createContentTypes($package);
+        $this->createRels($package);
+        $this->createWorkbook($package);
+        $this->createSheets($package);
+        // The sheets register their strings, so this comes after them.
+        $this->createSharedStrings($package);
+        $this->createStyles($package);
+        $this->createTheme($package);
+
+        return $package;
     }
 
     /**
      * Create [Content_Types].xml
      */
-    private function createContentTypes(): void
+    private function createContentTypes(OfficePackage $package): void
     {
         $sheets = '';
-        foreach ($this->sheets as $i => $sheet) {
+        foreach (array_keys($this->sheets) as $i) {
             $num = $i + 1;
             $sheets .= "    <Override PartName=\"/xl/worksheets/sheet{$num}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n";
         }
@@ -142,13 +128,13 @@ class XlsxWriter
     <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
 </Types>
 XML;
-        file_put_contents($this->tempDir . '/[Content_Types].xml', $xml);
+        $package->add('[Content_Types].xml', $xml);
     }
 
     /**
      * Create _rels/.rels
      */
-    private function createRels(): void
+    private function createRels(OfficePackage $package): void
     {
         $xml = <<<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -158,40 +144,33 @@ XML;
     <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>
 XML;
-        file_put_contents($this->tempDir . '/_rels/.rels', $xml);
+        $package->add('_rels/.rels', $xml);
 
         // Workbook rels
         $sheetRels = '';
-        foreach ($this->sheets as $i => $sheet) {
+        foreach (array_keys($this->sheets) as $i) {
             $num = $i + 1;
             $rId = $i + 1;
             $sheetRels .= "    <Relationship Id=\"rId{$rId}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{$num}.xml\"/>\n";
         }
 
-        $nextRId = count($this->sheets) + 1;
+        // Sheets use the ids from 1 on, the other parts follow.
+        $themeId = count($this->sheets) + 1;
+        $stylesId = $themeId + 1;
+        $stringsId = $themeId + 2;
 
         $xml = <<<XML
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-{$sheetRels}    <Relationship Id="rId{$nextRId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
-    <Relationship Id="rId" . ($nextRId + 1) . "" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-    <Relationship Id="rId" . ($nextRId + 2) . "" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+{$sheetRels}    <Relationship Id="rId{$themeId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
+    <Relationship Id="rId{$stylesId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    <Relationship Id="rId{$stringsId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
 </Relationships>
 XML;
-
-        // Fix the XML properly
-        $xml = <<<XML
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-{$sheetRels}    <Relationship Id="rId100" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
-    <Relationship Id="rId101" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-    <Relationship Id="rId102" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
-</Relationships>
-XML;
-        file_put_contents($this->tempDir . '/xl/_rels/workbook.xml.rels', $xml);
+        $package->add('xl/_rels/workbook.xml.rels', $xml);
 
         // Core properties
-        $date = date('Y-m-d\TH:i:s\Z');
+        $date = gmdate('Y-m-d\TH:i:s\Z');
         $xml = <<<XML
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
@@ -201,7 +180,7 @@ XML;
     <dcterms:modified xsi:type="dcterms:W3CDTF">{$date}</dcterms:modified>
 </cp:coreProperties>
 XML;
-        file_put_contents($this->tempDir . '/docProps/core.xml', $xml);
+        $package->add('docProps/core.xml', $xml);
 
         // App properties
         $xml = <<<'XML'
@@ -215,17 +194,17 @@ XML;
     <HyperlinksChanged>false</HyperlinksChanged>
 </Properties>
 XML;
-        file_put_contents($this->tempDir . '/docProps/app.xml', $xml);
+        $package->add('docProps/app.xml', $xml);
     }
 
     /**
      * Create xl/workbook.xml
      */
-    private function createWorkbook(): void
+    private function createWorkbook(OfficePackage $package): void
     {
         $sheets = '';
         foreach ($this->sheets as $i => $sheet) {
-            $name = htmlspecialchars($sheet->getName(), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+            $name = Xml::escape($sheet->getName());
             $rId = $i + 1;
             $sheetId = $i + 1;
             $sheets .= "        <sheet name=\"{$name}\" sheetId=\"{$sheetId}\" r:id=\"rId{$rId}\"/>\n";
@@ -244,32 +223,34 @@ XML;
     <calcPr calcId="144525"/>
 </workbook>
 XML;
-        file_put_contents($this->tempDir . '/xl/workbook.xml', $xml);
+        $package->add('xl/workbook.xml', $xml);
     }
 
     /**
      * Create worksheet files.
      */
-    private function createSheets(): void
+    private function createSheets(OfficePackage $package): void
     {
         foreach ($this->sheets as $i => $sheet) {
             $num = $i + 1;
-            $xml = $sheet->toXml();
-            file_put_contents($this->tempDir . "/xl/worksheets/sheet{$num}.xml", $xml);
+            $xml = $sheet->toXml($i === 0);
+            $package->add("xl/worksheets/sheet{$num}.xml", $xml);
         }
     }
 
     /**
      * Create xl/sharedStrings.xml
      */
-    private function createSharedStrings(): void
+    private function createSharedStrings(OfficePackage $package): void
     {
         $count = count($this->sharedStrings);
         $strings = '';
 
         foreach ($this->sharedStrings as $str) {
-            $escaped = htmlspecialchars($str, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-            $strings .= "    <si><t>{$escaped}</t></si>\n";
+            // "_x0041_" is an escape sequence in this format, so its underscore is escaped.
+            $escaped = Xml::escape((string) preg_replace('/_(?=x[0-9A-Fa-f]{4}_)/', '_x005F_', $str));
+            $space = preg_match('/^\s|\s$|\s\s/', $str) === 1 ? ' xml:space="preserve"' : '';
+            $strings .= "    <si><t{$space}>{$escaped}</t></si>\n";
         }
 
         $xml = <<<XML
@@ -277,13 +258,13 @@ XML;
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{$count}" uniqueCount="{$count}">
 {$strings}</sst>
 XML;
-        file_put_contents($this->tempDir . '/xl/sharedStrings.xml', $xml);
+        $package->add('xl/sharedStrings.xml', $xml);
     }
 
     /**
      * Create xl/styles.xml
      */
-    private function createStyles(): void
+    private function createStyles(OfficePackage $package): void
     {
         $xml = <<<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -315,9 +296,11 @@ XML;
     <cellStyleXfs count="1">
         <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
     </cellStyleXfs>
-    <cellXfs count="2">
+    <cellXfs count="4">
         <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
         <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+        <xf numFmtId="2" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+        <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" quotePrefix="1"/>
     </cellXfs>
     <cellStyles count="1">
         <cellStyle name="Normal" xfId="0" builtinId="0"/>
@@ -326,13 +309,13 @@ XML;
     <tableStyles count="0" defaultTableStyle="TableStyleMedium9" defaultPivotStyle="PivotStyleLight16"/>
 </styleSheet>
 XML;
-        file_put_contents($this->tempDir . '/xl/styles.xml', $xml);
+        $package->add('xl/styles.xml', $xml);
     }
 
     /**
      * Create xl/theme/theme1.xml
      */
-    private function createTheme(): void
+    private function createTheme(OfficePackage $package): void
     {
         $xml = <<<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -389,56 +372,6 @@ XML;
     </a:themeElements>
 </a:theme>
 XML;
-        file_put_contents($this->tempDir . '/xl/theme/theme1.xml', $xml);
-    }
-
-    /**
-     * Add directory contents to ZIP.
-     */
-    private function addDirectoryToZip(string $dir, string $zipPath = ''): void
-    {
-        $files = scandir($dir);
-
-        foreach ($files as $file) {
-            if ($file === '.' || $file === '..') {
-                continue;
-            }
-
-            $fullPath = $dir . '/' . $file;
-            $localPath = $zipPath . ($zipPath ? '/' : '') . $file;
-
-            if (is_dir($fullPath)) {
-                $this->zip->addEmptyDir($localPath);
-                $this->addDirectoryToZip($fullPath, $localPath);
-            } else {
-                $this->zip->addFile($fullPath, $localPath);
-            }
-        }
-    }
-
-    /**
-     * Remove directory recursively.
-     */
-    private function removeDirectory(string $dir): void
-    {
-        if (!is_dir($dir)) {
-            return;
-        }
-
-        $files = scandir($dir);
-        foreach ($files as $file) {
-            if ($file === '.' || $file === '..') {
-                continue;
-            }
-
-            $path = $dir . '/' . $file;
-            if (is_dir($path)) {
-                $this->removeDirectory($path);
-            } else {
-                unlink($path);
-            }
-        }
-
-        rmdir($dir);
+        $package->add('xl/theme/theme1.xml', $xml);
     }
 }

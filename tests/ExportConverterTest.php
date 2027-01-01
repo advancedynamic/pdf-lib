@@ -13,6 +13,13 @@ use PdfLib\Export\Docx\PdfToDocxConverter;
 use PdfLib\Export\Xlsx\XlsxWriter;
 use PdfLib\Export\Xlsx\XlsxSheet;
 use PdfLib\Export\Xlsx\PdfToXlsxConverter;
+use PdfLib\Exception\ParseException;
+use PdfLib\Export\Docx\DocxTable;
+use PdfLib\Page\Page;
+use PdfLib\Page\PageSize;
+use PdfLib\Tests\Support\PdfBuilder;
+use PdfLib\Tests\Support\TestOutput;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * Tests for PDF export converters (DOCX and XLSX).
@@ -23,10 +30,7 @@ class ExportConverterTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->outputDir = __DIR__ . '/output';
-        if (!is_dir($this->outputDir)) {
-            mkdir($this->outputDir, 0755, true);
-        }
+        $this->outputDir = TestOutput::directory('export');
     }
 
     // =========================================================================
@@ -217,8 +221,10 @@ class ExportConverterTest extends TestCase
         $outputPath = $this->outputDir . '/test-complete.docx';
         $writer->save($outputPath);
 
-        $this->assertFileExists($outputPath);
-        $this->assertGreaterThan(5000, filesize($outputPath));
+        $xml = self::readPart((string) file_get_contents($outputPath), 'word/document.xml');
+        $this->assertStringContainsString('<w:pStyle w:val="Heading1"/>', $xml);
+        $this->assertStringContainsString('<w:br w:type="page"/>', $xml);
+        $this->assertStringContainsString('Content on page 2.', $xml);
     }
 
     // =========================================================================
@@ -819,5 +825,513 @@ class ExportConverterTest extends TestCase
 
         $this->assertStringStartsWith('PK', $content);
         $this->assertGreaterThan(1000, strlen($content));
+    }
+
+    // =========================================================================
+    // Conversion results
+    // =========================================================================
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function pageCounts(): array
+    {
+        return ['one page' => [1], 'two pages' => [2], 'three pages' => [3]];
+    }
+
+    #[DataProvider('pageCounts')]
+    public function testConvertersIncludeAllPages(int $count): void
+    {
+        $document = PdfDocument::create();
+        for ($i = 1; $i <= $count; $i++) {
+            $page = new Page(PageSize::a4());
+            $page->addText("Page{$i} text", 50, 700);
+            $document->addPageObject($page);
+        }
+        $pdf = $document->render();
+
+        $docx = self::readPart((new PdfToDocxConverter())->convertContent($pdf), 'word/document.xml');
+        $xlsx = (new PdfToXlsxConverter())->convertContent($pdf);
+        $strings = self::readPart($xlsx, 'xl/sharedStrings.xml');
+        for ($i = 1; $i <= $count; $i++) {
+            $this->assertStringContainsString("Page{$i} text", $docx);
+            $this->assertStringContainsString("Page{$i} text", $strings);
+        }
+        $this->assertSame($count - 1, substr_count($docx, '<w:br w:type="page"/>'));
+
+        $sheets = PdfToXlsxConverter::create()->setSheetPerPage()->convertContent($pdf);
+        $this->assertSame($count, substr_count(self::readPart($sheets, 'xl/workbook.xml'), '<sheet '));
+    }
+
+    public function testSelectedPagesAreOneBased(): void
+    {
+        $document = PdfDocument::create();
+        foreach (['alpha', 'beta', 'gamma'] as $text) {
+            $page = new Page(PageSize::a4());
+            $page->addText($text, 50, 700);
+            $document->addPageObject($page);
+        }
+        $pdf = $document->render();
+
+        // The order of the selection is kept; pages that do not exist are left out.
+        $docx = PdfToDocxConverter::create()->setPages([3, 1, 99, 0])->convertContent($pdf);
+        $xml = self::readPart($docx, 'word/document.xml');
+        $this->assertMatchesRegularExpression('/gamma.*w:type="page".*alpha/s', $xml);
+        $this->assertSame(1, substr_count($xml, 'w:type="page"'));
+        $this->assertStringNotContainsString('beta', $xml);
+
+        $xlsx = PdfToXlsxConverter::create()->setPages([2])->convertContent($pdf);
+        $this->assertSame([['beta']], self::readSheet($xlsx));
+    }
+
+    public function testXlsxConverterWritesTableColumnsAndTypes(): void
+    {
+        $xlsx = (new PdfToXlsxConverter())->convertContent(self::pdf([
+            [50, 700, 'Product'], [180, 700, 'Code'], [300, 700, 'Price'],
+            [50, 680, 'Widget'], [180, 680, '00123'], [306, 680, '10.50'],
+            [50, 660, 'Gadget'], [180, 660, '3173051234567890'], [313, 660, '7'],
+        ]));
+
+        $this->assertSame([
+            ['Product', 'Code', 'Price'],
+            ['Widget', '00123', 10.5],
+            ['Gadget', '3173051234567890', 7.0],
+        ], self::readSheet($xlsx));
+        // 10.50 is shown with two decimals.
+        $this->assertMatchesRegularExpression('/<c r="C2" s="2">/', self::readPart($xlsx, 'xl/worksheets/sheet1.xml'));
+    }
+
+    public function testXlsxConverterFitsColumnWidths(): void
+    {
+        $xlsx = (new PdfToXlsxConverter())->convertContent(self::pdf([
+            [50, 740, 'This title is much longer than any of the cells in the table that follows it'],
+            [50, 700, 'A product with a long name'], [300, 700, 'No'],
+            [50, 680, 'Short'], [300, 680, '12'],
+        ]));
+
+        // The title has a row of its own and does not widen the first column.
+        $widths = [];
+        foreach (self::elements(self::readPart($xlsx, 'xl/worksheets/sheet1.xml'), 'col') as $column) {
+            $widths[$column->getAttribute('min')] = (float) $column->getAttribute('width');
+        }
+        $this->assertSame([1 => 28.0, 2 => 9.0], $widths);
+    }
+
+    public function testXlsxConverterWithoutTableDetection(): void
+    {
+        $xlsx = PdfToXlsxConverter::create()->detectTables(false)->convertContent(self::pdf([
+            [50, 700, 'a'], [200, 700, 'b'], [50, 680, 'c'],
+        ]));
+
+        $this->assertSame([['a b'], ['c']], self::readSheet($xlsx));
+    }
+
+    public function testXlsxConverterTolerances(): void
+    {
+        $pdf = self::pdf([[50, 700, 'a'], [70, 696, 'b'], [50, 600, 'c'], [70, 600, 'd']]);
+
+        $this->assertSame([['a'], ['b'], ['c', 'd']], self::readSheet((new PdfToXlsxConverter())->convertContent($pdf)));
+        $this->assertSame([['a', 'b'], ['c', 'd']], self::readSheet(
+            PdfToXlsxConverter::create()->setRowTolerance(5)->convertContent($pdf),
+        ));
+        $this->assertSame([['a'], ['b'], ['c d']], self::readSheet(
+            PdfToXlsxConverter::create()->setColumnTolerance(20)->convertContent($pdf),
+        ));
+    }
+
+    public function testPdfTextNeverBecomesAFormula(): void
+    {
+        $texts = ['=1+1', '=cmd|calc!A0', '=HYPERLINK("http://example.com")', '+1+1', '-1+1', '@SUM(A1)', '=', '1e5', '+628123'];
+        $items = [];
+        foreach ($texts as $i => $text) {
+            $items[] = [50, 700 - 20 * $i, $text];
+        }
+
+        foreach ([true, false] as $detect) {
+            $xlsx = PdfToXlsxConverter::create()->detectTables($detect)->convertContent(self::pdf($items));
+            $xml = self::readPart($xlsx, 'xl/worksheets/sheet1.xml');
+
+            $this->assertStringNotContainsString('<f', $xml);
+            $this->assertSame(array_map(static fn(string $text): array => [$text], $texts), self::readSheet($xlsx));
+            // Style 3 has the quote prefix, which keeps the cell text when it is edited.
+            $this->assertStringContainsString('<c r="A1" t="s" s="3">', $xml);
+            $this->assertStringContainsString('quotePrefix="1"', self::readPart($xlsx, 'xl/styles.xml'));
+        }
+    }
+
+    public function testDocxConverterJoinsWrappedLinesAndKeepsStyles(): void
+    {
+        $helvetica = '/Type /Font /Subtype /Type1 /BaseFont /Helvetica';
+        $pdf = self::rawPdf(
+            'BT /F1 11 Tf 13 TL 50 700 Td (This is a paragraph of running text that was wrapped at the) Tj '
+            . 'T* (right margin of the page by its author, so that its lines) Tj T* (belong together.) Tj ET '
+            . 'BT /F1 11 Tf 50 640 Td (Plain ) Tj /F2 11 Tf (bold) Tj ET '
+            . 'BT /F1 11 Tf 13 TL 50 600 Td (XYZ Company) Tj T* (456 Avenue) Tj ET',
+            "/F1 << $helvetica >> /F2 << $helvetica-Bold >>",
+        );
+        $xml = self::readPart((new PdfToDocxConverter())->convertContent($pdf), 'word/document.xml');
+
+        $this->assertSame([
+            'This is a paragraph of running text that was wrapped at the right margin of the page by its author, '
+                . 'so that its lines belong together.',
+            'Plain bold',
+            'XYZ Company',
+            '456 Avenue',
+        ], self::readParagraphs($xml));
+        $this->assertMatchesRegularExpression('/<w:b\/>(?:(?!<w:r>).)*> bold</s', $xml);
+        $this->assertStringContainsString('<w:sz w:val="22"/>', $xml);
+
+        $layout = PdfToDocxConverter::create()->preserveLayout()->convertContent($pdf);
+        $this->assertCount(6, self::readParagraphs(self::readPart($layout, 'word/document.xml')));
+    }
+
+    public function testDocxConverterKeepsColumnsApart(): void
+    {
+        $texts = [[50, 720, 'A heading that is wider than the columns of the article below it']];
+        foreach ([50 => 'left', 320 => 'right'] as $x => $side) {
+            for ($i = 0; $i < 6; $i++) {
+                $texts[] = [$x, 706 - 14 * $i, "the words of line $i of the $side" . ($i < 5 ? ' half' : '')];
+            }
+        }
+        $xml = self::readPart((new PdfToDocxConverter())->convertContent(self::pdf($texts)), 'word/document.xml');
+
+        $paragraphs = self::readParagraphs($xml);
+        $this->assertCount(3, $paragraphs);
+        $this->assertSame('A heading that is wider than the columns of the article below it', $paragraphs[0]);
+        $this->assertStringStartsWith('the words of line 0 of the left half the words of line 1', $paragraphs[1]);
+        $this->assertStringEndsWith('line 5 of the right', $paragraphs[2]);
+    }
+
+    public function testDocxConverterDoesNotJoinShortLines(): void
+    {
+        $lines = ['Industrial Supplies Company', 'Attention: Purchasing', '1234 Long Boulevard, Suite 5',
+            'Springfield', 'United States of America'];
+        $texts = [];
+        foreach ($lines as $i => $line) {
+            $texts[] = [50, 700 - 14 * $i, $line];
+        }
+        $docx = (new PdfToDocxConverter())->convertContent(self::pdf($texts));
+
+        $this->assertSame($lines, self::readParagraphs(self::readPart($docx, 'word/document.xml')));
+    }
+
+    public function testDocxConverterWritesTables(): void
+    {
+        $docx = (new PdfToDocxConverter())->convertContent(self::pdf([
+            [50, 700, 'Product'], [200, 700, 'Price'],
+            [50, 680, 'Widget & Co'], [205, 680, '<10>'],
+        ]));
+        $xml = self::readPart($docx, 'word/document.xml');
+
+        $this->assertSame(1, substr_count($xml, '<w:tbl>'));
+        $this->assertSame(2, substr_count($xml, '<w:tr>'));
+        $this->assertSame(4, substr_count($xml, '<w:tc>'));
+        $this->assertSame(['Product', 'Price', 'Widget & Co', '<10>', ''], self::readParagraphs($xml));
+    }
+
+    public function testConvertersKeepNonAsciiText(): void
+    {
+        $pdf = self::rawPdf(
+            "BT /F1 12 Tf 50 700 Td (Caf\xE9 \\200 total) Tj ET",
+            '/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+        );
+
+        $this->assertSame([['Café € total']], self::readSheet((new PdfToXlsxConverter())->convertContent($pdf)));
+        $this->assertSame(['Café € total'], self::readParagraphs(
+            self::readPart((new PdfToDocxConverter())->convertContent($pdf), 'word/document.xml'),
+        ));
+    }
+
+    public function testDocumentWithFalsePageCount(): void
+    {
+        $objects = PdfBuilder::onePage();
+        $objects[2] = '<< /Type /Pages /Kids [3 0 R] /Count 2000000000 >>';
+
+        $this->assertSame([], self::readSheet(
+            (new PdfToXlsxConverter())->convertContent(PdfBuilder::withTable($objects)),
+        ));
+    }
+
+    public function testImageExtractionIsRefused(): void
+    {
+        $this->expectException(ParseException::class);
+        PdfToDocxConverter::create()->extractImages();
+    }
+
+    public function testUnknownPageSizeIsRefused(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        PdfToDocxConverter::create()->setPageSize('A7');
+    }
+
+    // =========================================================================
+    // Safety of the writers
+    // =========================================================================
+
+    public function testWritersAcceptInvalidText(): void
+    {
+        $docx = new DocxWriter();
+        $docx->addText("Caf\xE9 total");
+        $docx->addText("a\x01\x0Bb\u{FFFE}<&>\"'");
+        $docx->setDefaultFont('A"<&');
+        $docx->addParagraph((new DocxParagraph())->setStyle('"<')->setAlignment('"<')
+            ->addRun('x', false, false, false, '"<', null, '"<'));
+        $content = $docx->getContent();
+        $xml = self::readPart($content, 'word/document.xml');
+        self::readPart($content, 'word/styles.xml');
+        self::readPart($content, 'word/fontTable.xml');
+        $this->assertSame(["Caf\u{FFFD} total", "ab\u{FFFD}<&>\"'", 'x'], self::readParagraphs($xml));
+
+        $xlsx = new XlsxWriter();
+        $xlsx->addSheet('A & "B"')->addRow(["Caf\xE9 total", "a\x01b", ' spaces ', '_x0041_']);
+        $this->assertSame(
+            [["Caf\u{FFFD} total", 'ab', ' spaces ', '_x005F_x0041_']],
+            self::readSheet($xlsx->getContent()),
+        );
+    }
+
+    public function testDocxTabsAndLineBreaks(): void
+    {
+        $this->assertSame(
+            '<w:r><w:t>a</w:t><w:tab/><w:t>b</w:t><w:br/><w:t>c</w:t></w:r>',
+            (new DocxRun("a\tb\r\nc"))->toXml(),
+        );
+    }
+
+    public function testDocxTableWithShortRows(): void
+    {
+        $table = new DocxTable();
+        $this->assertSame('', $table->toXml());
+
+        $table->addRow([(new DocxParagraph())->addRun('a'), (new DocxParagraph())->addRun('b')]);
+        $table->addRow([(new DocxParagraph())->addRun('c')]);
+        $this->assertSame(4, substr_count($table->toXml(), '<w:tc>'));
+    }
+
+    /**
+     * @return array<string, array{DocxWriter|XlsxWriter}>
+     */
+    public static function writers(): array
+    {
+        $docx = new DocxWriter();
+        $docx->addText('SECRET BODY');
+        $xlsx = new XlsxWriter();
+        $xlsx->addSheet('S')->addRow(['SECRET BODY']);
+
+        return ['docx' => [$docx], 'xlsx' => [$xlsx]];
+    }
+
+    #[DataProvider('writers')]
+    public function testFailedSaveIsReported(DocxWriter|XlsxWriter $writer): void
+    {
+        foreach ([$this->outputDir . '/missing/file', $this->outputDir] as $path) {
+            try {
+                $writer->save($path);
+                $this->fail('save() has to report that the file was not written');
+            } catch (\RuntimeException $exception) {
+                $this->assertStringContainsString($path, $exception->getMessage());
+            }
+        }
+    }
+
+    #[DataProvider('writers')]
+    public function testNoTemporaryFilesAreLeft(DocxWriter|XlsxWriter $writer): void
+    {
+        $directory = TestOutput::directory('export-temp');
+        $script = 'require $argv[1]; $class = $argv[2]; $writer = new $class();'
+            . ' $writer->getContent(); $writer->getContent(); new $class();'
+            . ' $bad = "%PDF-1.4 broken";'
+            . ' foreach ([new PdfLib\Export\Docx\PdfToDocxConverter(), new PdfLib\Export\Xlsx\PdfToXlsxConverter()] as $c)'
+            . ' { try { $c->convertContent($bad); } catch (PdfLib\Exception\PdfException) { echo "failed "; } }'
+            . ' try { $writer->save($argv[3]); } catch (RuntimeException) { echo "failed"; }';
+        exec(implode(' ', array_map('escapeshellarg', [
+            PHP_BINARY, '-d', "sys_temp_dir=$directory", '-r', $script, '--',
+            dirname(__DIR__) . '/vendor/autoload.php', $writer::class, $directory,
+        ])) . ' 2>&1', $output);
+
+        $this->assertSame(['failed failed failed'], $output);
+        $this->assertSame([], array_diff(scandir($directory) ?: [], ['.', '..']));
+    }
+
+    public function testWriterCanBeSavedTwice(): void
+    {
+        $writer = new XlsxWriter();
+        $writer->addSheet('S')->addRow(['a', 1]);
+        $writer->save($this->outputDir . '/twice.xlsx');
+        $writer->addSheet('T')->addRow(['b']);
+
+        $content = $writer->getContent();
+        $this->assertSame([['a', 1.0]], self::readSheet($content));
+        $this->assertSame(2, substr_count(self::readPart($content, 'xl/workbook.xml'), '<sheet '));
+    }
+
+    public function testManySheetsHaveDifferentRelationshipIds(): void
+    {
+        $writer = new XlsxWriter();
+        for ($i = 1; $i <= 120; $i++) {
+            $writer->addSheet("S$i")->setCell(1, 1, "v$i");
+        }
+        $xml = self::readPart($writer->getContent(), 'xl/_rels/workbook.xml.rels');
+
+        preg_match_all('/ Id="([^"]+)"/', $xml, $matches);
+        $this->assertCount(123, $matches[1]);
+        $this->assertSame($matches[1], array_unique($matches[1]));
+    }
+
+    public function testSheetCellTypes(): void
+    {
+        $sheet = (new XlsxWriter())->addSheet('S');
+        $sheet->setRow(1, ['00123', '3173051234567890123', '+628123', '1e5', '12', '-0.5', '1.10', 0.1 + 0.2, '=', '=A1']);
+        $sheet->setText(2, 1, '=A1');
+        $sheet->setText(2, 2, '12');
+        $xml = $sheet->toXml();
+
+        foreach (['A1', 'B1', 'C1', 'D1', 'G1', 'I1', 'B2'] as $cell) {
+            $this->assertStringContainsString("<c r=\"$cell\" t=\"s\"><v>", $xml);
+        }
+        $this->assertStringContainsString('<c r="A2" t="s" s="3"><v>', $xml);
+        $this->assertStringContainsString('<c r="E1"><v>12</v>', $xml);
+        $this->assertStringContainsString('<c r="F1"><v>-0.5</v>', $xml);
+        $this->assertStringContainsString('<c r="H1"><v>0.30000000000000004</v>', $xml);
+        $this->assertStringContainsString('<c r="J1"><f>A1</f>', $xml);
+    }
+
+    /**
+     * @return array<string, array{\Closure(XlsxWriter): mixed}>
+     */
+    public static function invalidWorkbooks(): array
+    {
+        return [
+            'infinite number' => [static fn(XlsxWriter $writer): mixed => $writer->addSheet()->setCell(1, 1, INF)],
+            'row 0' => [static fn(XlsxWriter $writer): mixed => $writer->addSheet()->setCell(0, 1, 1)],
+            'column too high' => [static fn(XlsxWriter $writer): mixed => $writer->addSheet()->setCellByAddress('XFE1', 1)],
+            'long address' => [static fn(XlsxWriter $writer): mixed => $writer->addSheet()->setCellByAddress(str_repeat('Z', 20) . '1', 1)],
+            'text too long' => [static fn(XlsxWriter $writer): mixed => $writer->addSheet()->setText(1, 1, str_repeat('x', 32768))],
+            'sheet name' => [static fn(XlsxWriter $writer): mixed => $writer->addSheet('a/b')],
+            'same sheet name' => [static fn(XlsxWriter $writer): mixed => [$writer->addSheet('a'), $writer->addSheet('A')]],
+        ];
+    }
+
+    /**
+     * @param \Closure(XlsxWriter): mixed $action
+     */
+    #[DataProvider('invalidWorkbooks')]
+    public function testInvalidWorkbooksAreRefused(\Closure $action): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $action(new XlsxWriter());
+    }
+
+    public function testLastRowDoesNotTakeLong(): void
+    {
+        $sheet = (new XlsxWriter())->addSheet();
+        $sheet->setCellByAddress('XFD1048576', 1);
+
+        $start = microtime(true);
+        for ($i = 0; $i < 200; $i++) {
+            $xml = $sheet->toXml();
+        }
+        $this->assertStringContainsString('<row r="1048576">', $xml);
+        $this->assertLessThan(2.0, microtime(true) - $start);
+    }
+
+    /**
+     * Build a PDF with Helvetica texts of 12 points.
+     *
+     * @param list<array{int, int, string}> $texts Position and ASCII text
+     */
+    private static function pdf(array $texts): string
+    {
+        $content = '';
+        foreach ($texts as [$x, $y, $text]) {
+            $content .= "BT /F1 12 Tf $x $y Td <" . bin2hex($text) . "> Tj ET\n";
+        }
+
+        return self::rawPdf($content, '/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+    }
+
+    private static function rawPdf(string $content, string $fonts): string
+    {
+        $objects = PdfBuilder::onePage();
+        $objects[3] = '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R '
+            . "/Resources << /Font << $fonts >> >> >>";
+        $objects[4] = PdfBuilder::stream($content);
+
+        return PdfBuilder::withTable($objects);
+    }
+
+    /**
+     * Read a part of an Office file and check that it is well-formed.
+     */
+    private static function readPart(string $file, string $name): string
+    {
+        $path = TestOutput::directory('export') . '/' . bin2hex(random_bytes(8)) . '.zip';
+        file_put_contents($path, $file);
+        $zip = new \ZipArchive();
+        self::assertTrue($zip->open($path, \ZipArchive::CHECKCONS));
+        $xml = $zip->getFromName($name);
+        $zip->close();
+
+        self::assertIsString($xml, "$name is missing");
+        $previous = libxml_use_internal_errors(true);
+        $wellFormed = (new \DOMDocument())->loadXML($xml);
+        libxml_clear_errors();
+        libxml_use_internal_errors($previous);
+        self::assertTrue($wellFormed, "$name is not well-formed");
+
+        return $xml;
+    }
+
+    /**
+     * Read the cells of the first sheet; numbers as floats.
+     *
+     * @return list<list<float|string>>
+     */
+    private static function readSheet(string $xlsx): array
+    {
+        $strings = [];
+        foreach (self::elements(self::readPart($xlsx, 'xl/sharedStrings.xml'), 'si') as $item) {
+            $strings[] = $item->textContent;
+        }
+
+        $rows = [];
+        foreach (self::elements(self::readPart($xlsx, 'xl/worksheets/sheet1.xml'), 'row') as $row) {
+            $cells = [];
+            foreach ($row->getElementsByTagName('c') as $cell) {
+                $value = trim($cell->textContent);
+                $cells[] = $cell->getAttribute('t') === 's' ? $strings[(int) $value] : (float) $value;
+            }
+            $rows[] = $cells;
+        }
+
+        return $rows;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function readParagraphs(string $xml): array
+    {
+        $paragraphs = [];
+        foreach (self::elements($xml, 'p') as $paragraph) {
+            $text = '';
+            foreach ($paragraph->getElementsByTagNameNS('*', 't') as $part) {
+                $text .= $part->textContent;
+            }
+            $paragraphs[] = $text;
+        }
+
+        return $paragraphs;
+    }
+
+    /**
+     * @return list<\DOMElement>
+     */
+    private static function elements(string $xml, string $name): array
+    {
+        $document = new \DOMDocument();
+        $document->loadXML($xml);
+
+        return array_values(iterator_to_array($document->getElementsByTagNameNS('*', $name)));
     }
 }

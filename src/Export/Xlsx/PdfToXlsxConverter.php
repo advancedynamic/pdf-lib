@@ -4,15 +4,22 @@ declare(strict_types=1);
 
 namespace PdfLib\Export\Xlsx;
 
-use PdfLib\Parser\PdfParser;
-use PdfLib\Parser\Object\PdfDictionary;
-use PdfLib\Parser\Object\PdfStream;
-use PdfLib\Parser\Object\PdfArray;
+use PdfLib\Exception\ParseException;
+use PdfLib\Export\PageSelection;
+use PdfLib\Extraction\PositionedText;
+use PdfLib\Extraction\TableDetector;
+use PdfLib\Extraction\TextExtractor;
+use PdfLib\Extraction\TextLine;
+use PdfLib\Extraction\TextTable;
 
 /**
  * PDF to XLSX Converter.
  *
- * Extracts tabular data from PDF documents and creates XLSX files.
+ * Extracts tabular data from PDF documents and creates XLSX files. Rows and
+ * columns are found from the positions of the text.
+ *
+ * Plain numbers become numbers. All other text stays text, also if it starts
+ * with "=", so a document cannot place formulas in the workbook.
  *
  * @example
  * ```php
@@ -35,9 +42,12 @@ class PdfToXlsxConverter
 {
     private bool $sheetPerPage = false;
     private bool $detectTables = true;
+
+    /** @var array<int>|null */
     private ?array $pageRange = null;
-    private float $columnTolerance = 10.0;  // Points - text within this tolerance is same column
-    private float $rowTolerance = 5.0;      // Points - text within this tolerance is same row
+    private ?string $password = null;
+    private ?float $columnTolerance = null;  // Points, null to use the font size
+    private ?float $rowTolerance = null;     // Points, null to use a part of the font size
 
     /**
      * Create a new converter instance.
@@ -58,7 +68,7 @@ class PdfToXlsxConverter
     }
 
     /**
-     * Try to detect and format tables (experimental).
+     * Put the cells of tables into columns. Otherwise every line is one cell.
      */
     public function detectTables(bool $detect = true): self
     {
@@ -81,6 +91,9 @@ class PdfToXlsxConverter
 
     /**
      * Set column detection tolerance in points.
+     *
+     * Texts in a row that are closer to each other belong to the same cell. By
+     * default this is the font size.
      */
     public function setColumnTolerance(float $tolerance): self
     {
@@ -91,6 +104,9 @@ class PdfToXlsxConverter
 
     /**
      * Set row detection tolerance in points.
+     *
+     * Texts whose height differs by no more than this are in the same row. By
+     * default this is a part of the font size.
      */
     public function setRowTolerance(float $tolerance): self
     {
@@ -100,7 +116,21 @@ class PdfToXlsxConverter
     }
 
     /**
+     * Set the user or owner password for encrypted documents.
+     */
+    public function setPassword(#[\SensitiveParameter] ?string $password): self
+    {
+        $this->password = $password;
+
+        return $this;
+    }
+
+    /**
      * Convert PDF file to XLSX file.
+     *
+     * @throws \InvalidArgumentException If the PDF file does not exist
+     * @throws ParseException If the document is damaged, or encrypted with another password
+     * @throws \RuntimeException If the XLSX file cannot be written
      */
     public function convert(string $pdfPath, string $xlsxPath): void
     {
@@ -108,7 +138,7 @@ class PdfToXlsxConverter
             throw new \InvalidArgumentException("PDF file not found: $pdfPath");
         }
 
-        $writer = $this->createXlsxWriter($pdfPath);
+        $writer = $this->createXlsxWriter(TextExtractor::fromFile($pdfPath, $this->password));
         $writer->save($xlsxPath);
     }
 
@@ -121,7 +151,7 @@ class PdfToXlsxConverter
             throw new \InvalidArgumentException("PDF file not found: $pdfPath");
         }
 
-        $writer = $this->createXlsxWriter($pdfPath);
+        $writer = $this->createXlsxWriter(TextExtractor::fromFile($pdfPath, $this->password));
 
         return $writer->getContent();
     }
@@ -131,59 +161,37 @@ class PdfToXlsxConverter
      */
     public function convertContent(string $pdfContent): string
     {
-        $tempFile = tempnam(sys_get_temp_dir(), 'pdf_');
-        file_put_contents($tempFile, $pdfContent);
-
-        try {
-            $result = $this->convertToString($tempFile);
-        } finally {
-            unlink($tempFile);
-        }
-
-        return $result;
+        return $this->createXlsxWriter(TextExtractor::fromString($pdfContent, $this->password))->getContent();
     }
 
     /**
      * Create XLSX writer with content from PDF.
      */
-    private function createXlsxWriter(string $pdfPath): XlsxWriter
+    private function createXlsxWriter(TextExtractor $extractor): XlsxWriter
     {
-        $parser = PdfParser::parseFile($pdfPath);
-        $pageCount = $parser->getPageCount();
-
         $writer = new XlsxWriter();
+        $sheet = $this->sheetPerPage ? null : $writer->addSheet('Sheet1');
+        $nextRow = 1;
+        $done = [];
 
-        // Determine pages to process
-        $pagesToProcess = $this->pageRange ?? range(1, $pageCount);
-
-        if ($this->sheetPerPage) {
-            // One sheet per page
-            foreach ($pagesToProcess as $pageNum) {
-                if ($pageNum < 1 || $pageNum > $pageCount) {
-                    continue;
+        foreach (PageSelection::indexes($extractor, $this->pageRange) as $page) {
+            $number = $page + 1;
+            if ($this->sheetPerPage) {
+                // A page can be selected twice, but sheet names are unique.
+                if (!isset($done[$page])) {
+                    $done[$page] = true;
+                    $this->addPage($extractor, $page, $writer->addSheet("Page {$number}"), 1);
                 }
-
-                $sheet = $writer->addSheet("Page {$pageNum}");
-                $this->extractPageToSheet($parser, $pageNum, $sheet);
+                continue;
             }
-        } else {
-            // All pages in one sheet
-            $sheet = $writer->addSheet('Sheet1');
-            $currentRow = 1;
 
-            foreach ($pagesToProcess as $pageNum) {
-                if ($pageNum < 1 || $pageNum > $pageCount) {
-                    continue;
-                }
-
+            if ($sheet !== null) {
                 // Add page header if not first page
-                if ($currentRow > 1) {
-                    $currentRow++; // Empty row
-                    $sheet->setCell($currentRow, 1, "--- Page {$pageNum} ---", 1);
-                    $currentRow++;
+                if ($nextRow > 1) {
+                    $nextRow++; // Empty row
+                    $sheet->setText($nextRow++, 1, "--- Page {$number} ---", XlsxSheet::STYLE_BOLD);
                 }
-
-                $currentRow = $this->extractPageToSheet($parser, $pageNum, $sheet, $currentRow);
+                $nextRow = $this->addPage($extractor, $page, $sheet, $nextRow);
             }
         }
 
@@ -191,370 +199,79 @@ class PdfToXlsxConverter
     }
 
     /**
-     * Extract page content to sheet.
+     * Add the text of a page to a sheet.
      *
      * @return int Next available row number
      */
-    private function extractPageToSheet(
-        PdfParser $parser,
-        int $pageNum,
-        XlsxSheet $sheet,
-        int $startRow = 1
-    ): int {
-        $page = $parser->getPage($pageNum);
-        if ($page === null) {
-            return $startRow;
+    private function addPage(TextExtractor $extractor, int $page, XlsxSheet $sheet, int $row): int
+    {
+        if (!$this->detectTables) {
+            foreach ($extractor->extractLines($page, $this->rowTolerance) as $line) {
+                $sheet->setText($row++, 1, $line->getText());
+            }
+
+            return $row;
         }
 
-        $contents = $page->get('Contents');
-        if ($contents === null) {
-            return $startRow;
+        foreach ($extractor->extractBlocks($page, $this->columnTolerance, $this->rowTolerance) as $block) {
+            $row = $block instanceof TextTable
+                ? $this->addTable($block, $sheet, $row)
+                : $this->addLine($block, $sheet, $row);
+        }
+        $sheet->autoSizeColumns();
+
+        return $row;
+    }
+
+    private function addTable(TextTable $table, XlsxSheet $sheet, int $row): int
+    {
+        for ($i = 0; $i < $table->getRowCount(); $i++) {
+            for ($column = 0; $column < $table->getColumnCount(); $column++) {
+                $this->setCell($sheet, $row, $column + 1, $table->getCell($i, $column));
+            }
+            $row++;
         }
 
-        // Resolve content stream(s)
-        $contentData = $this->getContentStream($parser, $contents);
-        if ($contentData === '') {
-            return $startRow;
+        return $row;
+    }
+
+    private function addLine(TextLine $line, XlsxSheet $sheet, int $row): int
+    {
+        foreach (TableDetector::splitCells($line, $this->columnTolerance) as $column => $cell) {
+            $this->setCell($sheet, $row, $column + 1, $cell);
         }
 
-        // Extract positioned text
-        $textItems = $this->parseContentStream($contentData);
-
-        if (empty($textItems)) {
-            return $startRow;
-        }
-
-        if ($this->detectTables) {
-            // Try to organize text into a grid
-            return $this->organizeAsTable($textItems, $sheet, $startRow);
-        } else {
-            // Just add text line by line
-            return $this->addTextLines($textItems, $sheet, $startRow);
-        }
+        return $row + 1;
     }
 
     /**
-     * Organize text items as a table based on positions.
+     * Write a cell. This is the only place where text becomes a number, and
+     * nothing becomes a formula.
      *
-     * @param array<array{text: string, x: float, y: float}> $textItems
-     * @return int Next row number
+     * @param list<PositionedText> $runs
      */
-    private function organizeAsTable(array $textItems, XlsxSheet $sheet, int $startRow): int
+    private function setCell(XlsxSheet $sheet, int $row, int $column, array $runs): void
     {
-        if (empty($textItems)) {
-            return $startRow;
+        $text = trim(TextLine::join($runs));
+        if ($text === '') {
+            return;
         }
 
-        // Sort by y (descending - PDF y is bottom-up) then x (ascending)
-        usort($textItems, function ($a, $b) {
-            $yDiff = $b['y'] - $a['y'];
-            if (abs($yDiff) > $this->rowTolerance) {
-                return $yDiff > 0 ? 1 : -1;
-            }
+        if (XlsxSheet::isPlainNumber($text)) {
+            $sheet->setCell($row, $column, $text);
 
-            return $a['x'] <=> $b['x'];
-        });
-
-        // Group into rows by y position
-        $rows = [];
-        $currentRow = [];
-        $currentY = $textItems[0]['y'];
-
-        foreach ($textItems as $item) {
-            if (abs($item['y'] - $currentY) > $this->rowTolerance) {
-                if (!empty($currentRow)) {
-                    $rows[] = $currentRow;
-                }
-                $currentRow = [];
-                $currentY = $item['y'];
-            }
-            $currentRow[] = $item;
+            return;
         }
 
-        if (!empty($currentRow)) {
-            $rows[] = $currentRow;
+        // Amounts such as "10.50" keep their last digit through the number format.
+        if (preg_match('/^-?(0|[1-9]\d{0,12})\.\d\d$/D', $text) === 1 && $text !== '-0.00') {
+            $sheet->setCell($row, $column, (float) $text, XlsxSheet::STYLE_TWO_DECIMALS);
+
+            return;
         }
 
-        // Find column positions
-        $columnPositions = $this->detectColumnPositions($rows);
-
-        // Write to sheet
-        $rowNum = $startRow;
-
-        foreach ($rows as $row) {
-            // Assign each item to a column
-            $cellsByColumn = [];
-
-            foreach ($row as $item) {
-                $colIndex = $this->findColumnIndex($item['x'], $columnPositions);
-                if (!isset($cellsByColumn[$colIndex])) {
-                    $cellsByColumn[$colIndex] = [];
-                }
-                $cellsByColumn[$colIndex][] = $item['text'];
-            }
-
-            // Write cells
-            foreach ($cellsByColumn as $col => $texts) {
-                $sheet->setCell($rowNum, $col, implode(' ', $texts));
-            }
-
-            $rowNum++;
-        }
-
-        return $rowNum;
-    }
-
-    /**
-     * Detect column positions from rows of text.
-     *
-     * @param array<array<array{text: string, x: float, y: float}>> $rows
-     * @return array<float> Column x positions
-     */
-    private function detectColumnPositions(array $rows): array
-    {
-        // Collect all x positions
-        $xPositions = [];
-
-        foreach ($rows as $row) {
-            foreach ($row as $item) {
-                $found = false;
-                foreach ($xPositions as $existingX) {
-                    if (abs($item['x'] - $existingX) <= $this->columnTolerance) {
-                        $found = true;
-                        break;
-                    }
-                }
-                if (!$found) {
-                    $xPositions[] = $item['x'];
-                }
-            }
-        }
-
-        sort($xPositions);
-
-        return $xPositions;
-    }
-
-    /**
-     * Find column index for an x position.
-     *
-     * @param array<float> $columnPositions
-     */
-    private function findColumnIndex(float $x, array $columnPositions): int
-    {
-        foreach ($columnPositions as $index => $colX) {
-            if (abs($x - $colX) <= $this->columnTolerance) {
-                return $index + 1; // 1-based columns
-            }
-        }
-
-        // Find closest column
-        $minDist = PHP_FLOAT_MAX;
-        $closestIndex = 1;
-
-        foreach ($columnPositions as $index => $colX) {
-            $dist = abs($x - $colX);
-            if ($dist < $minDist) {
-                $minDist = $dist;
-                $closestIndex = $index + 1;
-            }
-        }
-
-        return $closestIndex;
-    }
-
-    /**
-     * Add text items as simple lines.
-     *
-     * @param array<array{text: string, x: float, y: float}> $textItems
-     * @return int Next row number
-     */
-    private function addTextLines(array $textItems, XlsxSheet $sheet, int $startRow): int
-    {
-        // Sort by y (descending) then x
-        usort($textItems, function ($a, $b) {
-            $yDiff = $b['y'] - $a['y'];
-            if (abs($yDiff) > $this->rowTolerance) {
-                return $yDiff > 0 ? 1 : -1;
-            }
-
-            return $a['x'] <=> $b['x'];
-        });
-
-        // Group by y into lines
-        $lines = [];
-        $currentLine = [];
-        $currentY = $textItems[0]['y'] ?? 0;
-
-        foreach ($textItems as $item) {
-            if (abs($item['y'] - $currentY) > $this->rowTolerance) {
-                if (!empty($currentLine)) {
-                    $lines[] = implode(' ', array_column($currentLine, 'text'));
-                }
-                $currentLine = [];
-                $currentY = $item['y'];
-            }
-            $currentLine[] = $item;
-        }
-
-        if (!empty($currentLine)) {
-            $lines[] = implode(' ', array_column($currentLine, 'text'));
-        }
-
-        // Write to sheet
-        $rowNum = $startRow;
-        foreach ($lines as $line) {
-            if (trim($line) !== '') {
-                $sheet->setCell($rowNum, 1, $line);
-                $rowNum++;
-            }
-        }
-
-        return $rowNum;
-    }
-
-    /**
-     * Get content stream data.
-     */
-    private function getContentStream(PdfParser $parser, mixed $contents): string
-    {
-        $resolved = $parser->resolveReference($contents);
-
-        if ($resolved instanceof PdfStream) {
-            return $resolved->getDecodedContent();
-        }
-
-        if ($resolved instanceof PdfArray) {
-            $data = '';
-            foreach ($resolved->getValues() as $item) {
-                $itemResolved = $parser->resolveReference($item);
-                if ($itemResolved instanceof PdfStream) {
-                    $data .= $itemResolved->getDecodedContent() . "\n";
-                }
-            }
-
-            return $data;
-        }
-
-        return '';
-    }
-
-    /**
-     * Parse content stream and extract positioned text.
-     *
-     * @return array<array{text: string, x: float, y: float}>
-     */
-    private function parseContentStream(string $content): array
-    {
-        $textItems = [];
-
-        // Track text position
-        $currentX = 0.0;
-        $currentY = 0.0;
-        $textMatrix = [1, 0, 0, 1, 0, 0]; // a, b, c, d, e, f
-
-        // State stack for graphics state
-        $stateStack = [];
-
-        $lines = preg_split('/[\r\n]+/', $content);
-
-        foreach ($lines as $line) {
-            $line = trim($line);
-
-            // Save graphics state
-            if ($line === 'q') {
-                $stateStack[] = [$currentX, $currentY, $textMatrix];
-            }
-
-            // Restore graphics state
-            if ($line === 'Q') {
-                if (!empty($stateStack)) {
-                    [$currentX, $currentY, $textMatrix] = array_pop($stateStack);
-                }
-            }
-
-            // Text matrix: a b c d e f Tm
-            if (preg_match('/^([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+([\d.\-]+)\s+Tm$/', $line, $matches)) {
-                $textMatrix = [
-                    (float) $matches[1],
-                    (float) $matches[2],
-                    (float) $matches[3],
-                    (float) $matches[4],
-                    (float) $matches[5],
-                    (float) $matches[6],
-                ];
-                $currentX = $textMatrix[4];
-                $currentY = $textMatrix[5];
-            }
-
-            // Text position: x y Td
-            if (preg_match('/^([\d.\-]+)\s+([\d.\-]+)\s+Td$/', $line, $matches)) {
-                $currentX += (float) $matches[1];
-                $currentY += (float) $matches[2];
-            }
-
-            // Text position with leading: x y TD
-            if (preg_match('/^([\d.\-]+)\s+([\d.\-]+)\s+TD$/', $line, $matches)) {
-                $currentX += (float) $matches[1];
-                $currentY += (float) $matches[2];
-            }
-
-            // Show string: (text) Tj
-            if (preg_match_all('/\(([^)]*)\)\s*Tj/', $line, $matches)) {
-                foreach ($matches[1] as $text) {
-                    $decoded = $this->decodeString($text);
-                    if (trim($decoded) !== '') {
-                        $textItems[] = [
-                            'text' => $decoded,
-                            'x' => $currentX,
-                            'y' => $currentY,
-                        ];
-                    }
-                }
-            }
-
-            // Show strings with positioning: [...] TJ
-            if (preg_match('/\[(.*?)\]\s*TJ/s', $line, $matches)) {
-                $tjContent = $matches[1];
-                preg_match_all('/\(([^)]*)\)/', $tjContent, $stringMatches);
-
-                $combinedText = '';
-                foreach ($stringMatches[1] as $text) {
-                    $combinedText .= $this->decodeString($text);
-                }
-
-                if (trim($combinedText) !== '') {
-                    $textItems[] = [
-                        'text' => $combinedText,
-                        'x' => $currentX,
-                        'y' => $currentY,
-                    ];
-                }
-            }
-        }
-
-        return $textItems;
-    }
-
-    /**
-     * Decode a PDF string.
-     */
-    private function decodeString(string $text): string
-    {
-        // Handle escape sequences
-        $text = str_replace(
-            ['\\n', '\\r', '\\t', '\\(', '\\)', '\\\\'],
-            ["\n", "\r", "\t", '(', ')', '\\'],
-            $text
-        );
-
-        // Handle octal escapes
-        $text = preg_replace_callback(
-            '/\\\\([0-7]{1,3})/',
-            fn ($m) => chr((int) octdec($m[1])),
-            $text
-        );
-
-        return $text;
+        $bold = !in_array(false, array_map(static fn(PositionedText $run): bool => $run->bold, $runs), true);
+        $formulaLike = preg_match('/^[=+\-@]/', $text) === 1;
+        $sheet->setText($row, $column, $text, $bold && !$formulaLike ? XlsxSheet::STYLE_BOLD : 0);
     }
 }

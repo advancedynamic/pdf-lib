@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PdfLib\Export\Docx;
 
+use PdfLib\Export\Xml;
+
 /**
  * Represents a paragraph in a DOCX document.
  */
@@ -21,6 +23,9 @@ class DocxParagraph
     private ?int $indentRight = null;   // In twips
     private ?int $indentFirst = null;   // In twips (first line indent)
 
+    /** @var list<int> In twips */
+    private array $tabStops = [];
+
     /** @var array<DocxRun> */
     private array $runs = [];
 
@@ -34,7 +39,7 @@ class DocxParagraph
         bool $underline = false,
         ?string $fontName = null,
         ?int $fontSize = null,
-        ?string $color = null
+        ?string $color = null,
     ): self {
         $run = new DocxRun($text);
         $run->setBold($bold);
@@ -157,6 +162,16 @@ class DocxParagraph
     }
 
     /**
+     * Add a tab stop, measured in points from the left margin.
+     */
+    public function addTabStop(float $points): self
+    {
+        $this->tabStops[] = (int) ($points * 20);
+
+        return $this;
+    }
+
+    /**
      * Convert to OOXML.
      */
     public function toXml(): string
@@ -185,18 +200,22 @@ class DocxParagraph
     }
 
     /**
-     * Get paragraph properties XML.
+     * Get paragraph properties XML, in the order the schema requires.
      */
     private function getParagraphPropertiesXml(): string
     {
         $props = '';
 
         if ($this->style !== null) {
-            $props .= "<w:pStyle w:val=\"{$this->style}\"/>";
+            $props .= '<w:pStyle w:val="' . Xml::escape($this->style) . '"/>';
         }
 
-        if ($this->alignment !== null) {
-            $props .= "<w:jc w:val=\"{$this->alignment}\"/>";
+        if ($this->tabStops !== []) {
+            $props .= '<w:tabs>';
+            foreach ($this->tabStops as $position) {
+                $props .= "<w:tab w:val=\"left\" w:pos=\"{$position}\"/>";
+            }
+            $props .= '</w:tabs>';
         }
 
         // Spacing
@@ -227,6 +246,10 @@ class DocxParagraph
         }
         if ($indent !== '') {
             $props .= "<w:ind{$indent}/>";
+        }
+
+        if ($this->alignment !== null) {
+            $props .= '<w:jc w:val="' . Xml::escape($this->alignment) . '"/>';
         }
 
         return $props;
