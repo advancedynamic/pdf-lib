@@ -66,7 +66,7 @@ use PdfLib\Security\Signature\Pdf\SignedDocument;
  *     subFilter: string|null,
  *     intact: bool,
  *     coversWholeDocument: bool,
- *     laterChanges: 'none'|'validation-data'|'signatures'|'other',
+ *     laterChanges: 'none'|'validation-data'|'signatures'|'form-fields'|'other',
  *     changesPermitted: bool|null,
  *     certificationLevel: int,
  *     signer: string|null,
@@ -150,8 +150,9 @@ final class SignatureVerifier
      * The entries at the top describe the document and its newest signature:
      *
      * - valid: all signatures are intact, and after each of them nothing was added but
-     *   further signatures and validation data. Signing a changed document again does not
-     *   make it valid. Says nothing about who signed. Files with wrong cross-reference
+     *   further signatures and validation data. Filled form fields are accepted only after a
+     *   certification that allows them, not after an ordinary signature. Signing a changed
+     *   document again does not make it valid. Says nothing about who signed. Files with wrong cross-reference
      *   entries are never valid, since readers may show different things.
      * - trusted: all signer certificates lead to a trusted root and none is revoked.
      * - coversWholeDocument: the newest signature covers the file to the last byte.
@@ -166,9 +167,10 @@ final class SignatureVerifier
      * - type: "timestamp" for a document timestamp, otherwise "signature".
      * - intact: the signed bytes and the signature value match.
      * - laterChanges: what was appended afterwards: "none", "validation-data", "signatures"
-     *   (also together with validation data) or "other". Filled form fields count as
-     *   "other", and so does all that is not known to be harmless. New signatures can have
-     *   a visible appearance anywhere on a page, so look at who made them.
+     *   (also together with validation data), "form-fields" (also together with the ones
+     *   before) or "other", which is all that is not known to be harmless. New signatures
+     *   can have a visible appearance anywhere on a page, so look at who made them. What a
+     *   filled field shows need not be the same as its value.
      * - changesPermitted: whether a certification allows the later changes; null if
      *   that depends on details this class does not analyse.
      * - certificationLevel: 0, or the DocMDP level 1 to 3.
@@ -233,9 +235,13 @@ final class SignatureVerifier
             foreach ($result['errors'] as $error) {
                 $errors[] = "{$result['field']}: $error";
             }
-            $isValid = $isValid && $result['intact'] && $result['changesPermitted'] !== false
-                && $result['laterChanges'] !== RevisionComparer::OTHER;
-            if ($result['intact'] && $result['laterChanges'] === RevisionComparer::OTHER) {
+            $isChanged = match ($result['laterChanges']) {
+                RevisionComparer::OTHER => true,
+                RevisionComparer::FORM_FIELDS => $result['changesPermitted'] !== true,
+                default => false,
+            };
+            $isValid = $isValid && $result['intact'] && $result['changesPermitted'] !== false && !$isChanged;
+            if ($result['intact'] && $isChanged) {
                 $errors[] = "{$result['field']}: The document was changed after this signature";
             }
             $isTrusted = $isTrusted && $result['intact'] && $result['trust']['status'] === 'trusted';
@@ -368,6 +374,11 @@ final class SignatureVerifier
                 $allowsNothing = $result['certificationLevel'] === SignatureField::TYPE_CERTIFY_NO_CHANGES;
                 $result['changesPermitted'] = match ($result['laterChanges']) {
                     RevisionComparer::SIGNATURES => !$allowsNothing,
+                    RevisionComparer::FORM_FIELDS => match (true) {
+                        $allowsNothing => false,
+                        $document->locksFields($signature) => null,
+                        default => true,
+                    },
                     RevisionComparer::OTHER => $allowsNothing ? false : null,
                     default => true,
                 };

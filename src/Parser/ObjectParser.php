@@ -106,6 +106,7 @@ final class ObjectParser
 
         $this->enter();
         $entries = [];
+        $isAmbiguous = false;
 
         while (true) {
             $this->lexer->skipWhitespace();
@@ -129,12 +130,14 @@ final class ObjectParser
             $this->countItem();
             $value = $this->parse();
 
+            $isAmbiguous = $isAmbiguous || isset($entries[$key->getValue()]);
             $entries[$key->getValue()] = $value;
         }
 
         $this->depth--;
+        $dictionary = new PdfDictionary($entries);
 
-        return new PdfDictionary($entries);
+        return $isAmbiguous ? $dictionary->markAmbiguous() : $dictionary;
     }
 
     /**

@@ -6,8 +6,6 @@ namespace PdfLib\Security\Signature\Algorithm;
 
 use PdfLib\Security\Signature\Asn1\Asn1Node;
 use PdfLib\Security\Signature\SignatureException;
-use phpseclib3\Crypt\Common\PrivateKey;
-use phpseclib3\Crypt\PublicKeyLoader;
 
 /**
  * Key handling shared by the algorithms that use the openssl extension.
@@ -106,15 +104,12 @@ final class OpenSslKey
         string $password,
     ): \OpenSSLAsymmetricKey {
         try {
-            $loaded = $password === ''
-                ? PublicKeyLoader::load($privateKey)
-                : PublicKeyLoader::load($privateKey, $password);
-            $pem = $loaded instanceof PrivateKey ? $loaded->toString('PKCS8', ['password' => false]) : null;
+            $pem = PhpSecLib::convertPrivateKey($privateKey, $password);
         } catch (\Throwable $e) {
             throw new SignatureException('Invalid private key or password', 0, $e);
         }
 
-        $key = is_string($pem) ? openssl_pkey_get_private($pem) : false;
+        $key = $pem !== null ? openssl_pkey_get_private($pem) : false;
         if ($key === false) {
             self::getError();
             throw new SignatureException('Invalid private key or password');

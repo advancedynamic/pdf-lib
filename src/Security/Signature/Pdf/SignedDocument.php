@@ -238,6 +238,20 @@ final class SignedDocument
     }
 
     /**
+     * Check if a signature locks form fields, whichever they are.
+     */
+    public function locksFields(PdfDictionary $signature): bool
+    {
+        foreach ($this->getItems($signature->get('Reference')) as $reference) {
+            if ($this->getName($this->getDictionary($reference)?->get('TransformMethod')) === 'FieldMDP') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Get the decoded streams of one DSS array.
      *
      * @param string $key "Certs", "OCSPs" or "CRLs"

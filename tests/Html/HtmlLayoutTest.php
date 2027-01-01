@@ -115,11 +115,95 @@ final class HtmlLayoutTest extends TestCase
 
     public function testBackgroundsAndBordersUseTheirColors(): void
     {
-        $content = self::convert('<table><tr><th>H</th></tr></table><pre>code</pre>')->getPages()[0]?->getRenderedContent() ?? '';
+        $content = self::convert('<table border="1"><tr><th bgcolor="#eeeeee">H</th></tr></table><pre>code</pre>')->getPages()[0]?->getRenderedContent() ?? '';
 
         self::assertMatchesRegularExpression('/0\.9333 0\.9333 0\.9333 rg\n[\d. ]+ re\nf/', $content);
         self::assertMatchesRegularExpression('/0\.9608 0\.9608 0\.9608 rg\n[\d. ]+ re\nf/', $content);
         self::assertMatchesRegularExpression('/0\.0000 0\.0000 0\.0000 RG\n[\d. ]+ re\nS/', $content);
+    }
+
+    /**
+     * @param list<string> $expected Colors of the lines
+     */
+    #[DataProvider('provideTableBorders')]
+    public function testTablesHaveOnlyTheBordersTheyAskFor(string $html, int $lines, array $expected = []): void
+    {
+        $content = self::convert($html)->getPages()[0]?->getRenderedContent() ?? '';
+
+        self::assertSame($lines, preg_match_all('/^(?:[\d.]+ ){4}re\nS$|^[\d. ]+ l\nS$/m', $content), $content);
+        self::assertDoesNotMatchRegularExpression('/ re\nf/', $content);
+        foreach ($expected as $color) {
+            self::assertStringContainsString("$color RG", $content);
+        }
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: int, 2?: list<string>}>
+     */
+    public static function provideTableBorders(): array
+    {
+        $rows = '<tr><th>A</th><td>B</td></tr>';
+
+        return [
+            'none' => ["<table>$rows</table>", 0],
+            'attribute 0' => ["<table border=\"0\">$rows</table>", 0],
+            'attribute' => ["<table border=\"2\">$rows</table>", 3, ['0.0000 0.0000 0.0000']],
+            'attribute without value' => ["<table border>$rows</table>", 3],
+            'style of the cells' => ["<style>td { border: 1px solid #f00 }</style><table>$rows</table>", 1, ['1.0000 0.0000 0.0000']],
+            'style turns the attribute off' => ["<style>th, td { border: none }</style><table border=\"1\">$rows</table>", 1],
+            'table without borders in one with borders' => ["<table border=\"1\"><tr><td><table>$rows</table></td></tr></table>", 2],
+        ];
+    }
+
+    public function testTableIsAsWideAsItsContent(): void
+    {
+        $x = static fn(string $table): float => DrawnText::find(self::convert($table), 'B')->x;
+        $start = DrawnText::find(self::convert('<p>A</p>'), 'A')->x;
+        $row = '<tr><td>A</td><td>B</td></tr>';
+
+        self::assertLessThan($start + 20, $x("<table>$row</table>"));
+        self::assertEqualsWithDelta($start + 495 / 2, $x("<table width=\"100%\">$row</table>"), 3);
+        self::assertEqualsWithDelta($start + 100, $x("<table style=\"width: 200pt\">$row</table>"), 3);
+        self::assertEqualsWithDelta($start + 100, $x('<table><tr><td width="100pt">A</td><td>B</td></tr></table>'), 3);
+        // One half has to be as wide as the other.
+        $long = str_repeat('m', 20);
+        self::assertGreaterThan(150, $x("<table><tr><td style=\"width: 50%\">A</td><td>B</td></tr><tr><td>A</td><td>$long</td></tr></table>") - $start);
+        // Inside another table as well
+        self::assertLessThan($start + 30, $x("<table><tr><td><table><tr><td>A</td></tr></table></td><td>B</td></tr></table>"));
+        self::assertGreaterThan($start + 100, $x('<table><tr><td><div style="width: 100pt">A</div></td><td>B</td></tr></table>'));
+    }
+
+    public function testLinesOfANarrowTableAreNotBroken(): void
+    {
+        foreach (['Jumlah yang harus dibayar', 'Rp 1.000.000,00', 'W. A. V. To'] as $text) {
+            $pdf = self::convert("<table><tr><td>$text</td><td>$text</td></tr></table>");
+            self::assertCount(1, array_unique(array_column(DrawnText::read($pdf)[0], 'y')), $text);
+        }
+        $long = trim(str_repeat('lorem ipsum ', 30));
+        self::assertGreaterThan(1, count(DrawnText::read(self::convert("<table><tr><td>$long</td></tr></table>"))[0]));
+    }
+
+    public function testTableIsPlacedInTheMiddle(): void
+    {
+        $row = '<tr><td>A</td></tr>';
+        $left = DrawnText::find(self::convert("<table>$row</table>"), 'A')->x;
+        foreach (['align="center"', 'style="margin: 0 auto"'] as $attribute) {
+            self::assertEqualsWithDelta($left + 243, DrawnText::find(self::convert("<table $attribute>$row</table>"), 'A')->x, 4);
+        }
+        self::assertEqualsWithDelta($left + 486, DrawnText::find(self::convert("<table align=\"right\">$row</table>"), 'A')->x, 4);
+    }
+
+    public function testCellsAreCenteredVerticallyUnlessTheRowSaysOtherwise(): void
+    {
+        $y = static fn(string $row, string $cell = ''): float => DrawnText::find(
+            self::convert("<table><tr $row><td>1<br>2<br>3</td><td $cell>B</td></tr></table>"),
+            'B',
+        )->y;
+        $middle = $y('');
+
+        self::assertGreaterThan($middle + 10, $y('valign="top"'));
+        self::assertLessThan($middle - 10, $y('style="vertical-align: bottom"'));
+        self::assertSame($middle, $y('valign="top"', 'valign="middle"'));
     }
 
     public function testListNumbersContinueAfterNestedList(): void

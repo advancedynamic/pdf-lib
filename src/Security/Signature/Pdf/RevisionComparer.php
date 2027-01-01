@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace PdfLib\Security\Signature\Pdf;
 
+use PdfLib\Archive\XmpMetadata;
 use PdfLib\Parser\Object\PdfArray;
 use PdfLib\Parser\Object\PdfDictionary;
+use PdfLib\Parser\Object\PdfNumber;
 use PdfLib\Parser\Object\PdfObject;
 use PdfLib\Parser\Object\PdfReference;
 use PdfLib\Parser\Object\PdfStream;
+use PdfLib\Parser\Object\PdfString;
 use PdfLib\Parser\PdfParser;
 use PdfLib\Parser\XrefParser;
 use PdfLib\Writer\ObjectWriter;
@@ -16,9 +19,10 @@ use PdfLib\Writer\ObjectWriter;
 /**
  * Finds out what was appended to a file after it had been signed.
  *
- * Two kinds of changes are recognized: data that is added to the document security
- * store, and further signatures with their form fields. Whatever cannot be shown to
- * be one of them counts as a change of the document.
+ * Three kinds of changes are recognized: data that is added to the document security
+ * store, further signatures with their form fields, and filled form fields. Programs
+ * update the modification date and the metadata along with them. Whatever cannot be
+ * shown to be one of these counts as a change of the document.
  *
  * Both revisions need sound cross-reference data. Readers repair wrong entries by
  * looking for the object elsewhere in the file, and might find it in the appended part.
@@ -30,6 +34,7 @@ final class RevisionComparer
     public const NONE = 'none';
     public const VALIDATION_DATA = 'validation-data';
     public const SIGNATURES = 'signatures';
+    public const FORM_FIELDS = 'form-fields';
     public const OTHER = 'other';
 
     /** Entries a new signature field may have. Actions and optional content are left out. */
@@ -40,6 +45,9 @@ final class RevisionComparer
 
     /** Entries a form may have that was made for a signature */
     private const FORM_KEYS = ['Fields', 'SigFlags', 'DA', 'DR'];
+
+    private const FLAG_READ_ONLY = 1;
+    private const FLAG_PUSH_BUTTON = 1 << 16;
 
     private const MAX_OBJECTS = 200000;
     private const MAX_DEPTH = 200;
@@ -57,7 +65,7 @@ final class RevisionComparer
 
     private ?bool $isCurrentSound = null;
 
-    /** @var array<int, 'none'|'validation-data'|'signatures'|'other'> Results by length of the revision */
+    /** @var array<int, 'none'|'validation-data'|'signatures'|'form-fields'|'other'> Results by length of the revision */
     private array $results = [];
 
     /**
@@ -81,7 +89,7 @@ final class RevisionComparer
     /**
      * @param int $signedLength Length of the signed revision
      *
-     * @return 'none'|'validation-data'|'signatures'|'other'
+     * @return 'none'|'validation-data'|'signatures'|'form-fields'|'other'
      */
     public function compare(int $signedLength): string
     {
@@ -93,7 +101,7 @@ final class RevisionComparer
     }
 
     /**
-     * @return 'validation-data'|'signatures'|'other'
+     * @return 'validation-data'|'signatures'|'form-fields'|'other'
      */
     private function compareRevision(int $signedLength): string
     {
@@ -145,7 +153,7 @@ final class RevisionComparer
     }
 
     /**
-     * @return 'validation-data'|'signatures'|'other'
+     * @return 'validation-data'|'signatures'|'form-fields'|'other'
      */
     private function classify(PdfParser $signed, PdfParser $current, int $signedLength): string
     {
@@ -153,7 +161,7 @@ final class RevisionComparer
         $currentRoot = $current->getTrailer()?->get('Root');
         if (!$root instanceof PdfReference || !$currentRoot instanceof PdfReference || !$root->equals($currentRoot)
             || self::serialize($signed->getTrailer()?->get('Info')) !== self::serialize($current->getTrailer()?->get('Info'))
-            || $current->isEncrypted()) {
+            || $current->isEncrypted() || $current->getTrailer()?->isAmbiguous() !== false) {
             return self::OTHER;
         }
 
@@ -204,18 +212,35 @@ final class RevisionComparer
         $oldCatalog = $oldDocument->getCatalog();
         $newCatalog = $newDocument->getCatalog();
         $store = $newCatalog->get('DSS');
-        if ($fields === null || ($fields === [] && ($store === null || $changed !== []))) {
+        $filled = self::getFilledFields($oldDocument, $newDocument, $changed);
+        $metadata = self::getMetadata($oldDocument, $newDocument, $added, $changed);
+        $changed = array_diff_key($changed, $filled, $metadata ?? []);
+        if ($fields === null || $metadata === null || ($fields === [] && ($changed !== [] || ($store === null && $filled === [])))) {
             return self::OTHER;
         }
 
-        $ignored = $fields === [] ? ['DSS'] : ['DSS', 'AcroForm'];
+        $ignored = $fields === [] ? ['DSS', 'Metadata'] : ['DSS', 'Metadata', 'AcroForm'];
         if (self::without($oldCatalog, $ignored) !== self::without($newCatalog, $ignored)) {
             return self::OTHER;
         }
 
-        $reachable = [];
+        $reachable = $metadata;
         if ($store !== null) {
             self::collect($store, $current, $reachable);
+        }
+        foreach ($filled as $dictionary) {
+            foreach (['V', 'AP'] as $key) {
+                self::collect($dictionary->get($key) ?? new PdfArray([]), $current, $reachable);
+            }
+        }
+        // A field that was filled more than once leaves its old pictures behind.
+        foreach ($filled === [] ? [] : array_keys($added) as $number) {
+            $object = $current->getObject($number, $after[$number]['generation'] ?? 0);
+            if (!isset($reachable[$number]) && $object instanceof PdfStream
+                && $object->getDictionary()->has('BBox')) {
+                $reachable[$number] = true;
+                self::collect($object, $current, $reachable);
+            }
         }
         if ($fields !== []) {
             if (!self::isFormExtended($oldDocument, $newDocument, $fields)) {
@@ -237,14 +262,21 @@ final class RevisionComparer
                 return self::OTHER;
             }
         }
+        foreach ([...array_keys($added + $changed + $changedStores + $filled + $metadata), $root->getObjectNumber()] as $number) {
+            $object = $current->getObject($number, $after[$number]['generation'] ?? 0);
+            if ($object !== null && self::isAmbiguous($object)) {
+                return self::OTHER;
+            }
+        }
 
-        $isHarmless = self::hasSameObjects($signed, $current, array_diff_key($before, $added + $changedStores + $changed))
+        $isHarmless = self::hasSameObjects($signed, $current, array_diff_key($before, $added + $changedStores + $changed + $filled + $metadata))
             && !self::refersTo($signed, $before, $added + $changedStores)
             // Entries are corrected when they are used, and by now all of them were.
             && !$signed->wasRepaired() && !$current->wasRepaired();
 
         return match (true) {
             !$isHarmless => self::OTHER,
+            $filled !== [] => self::FORM_FIELDS,
             $fields === [] => self::VALIDATION_DATA,
             default => self::SIGNATURES,
         };
@@ -293,6 +325,185 @@ final class RevisionComparer
         }
 
         return $result;
+    }
+
+    /**
+     * Find the objects with the date of the last change and with the same metadata as before.
+     *
+     * @param array<int, true> $added
+     * @param array<int, true> $changed
+     *
+     * @return array<int, true>|null Null if the metadata says something new about the document
+     */
+    private static function getMetadata(SignedDocument $old, SignedDocument $new, array $added, array $changed): ?array
+    {
+        $result = [];
+        $info = $old->parser->getTrailer()?->get('Info');
+        if ($info instanceof PdfReference && isset($changed[$info->getObjectNumber()])) {
+            $before = $old->getDictionary($info);
+            $after = $new->getDictionary($info);
+            $dates = ['CreationDate', 'ModDate'];
+            if ($before === null || $after === null || self::without($before, $dates) !== self::without($after, $dates)
+                || self::normalizeDate($old->getText($before->get('CreationDate')))
+                    !== self::normalizeDate($new->getText($after->get('CreationDate')))) {
+                return null;
+            }
+            $result[$info->getObjectNumber()] = true;
+        }
+
+        $reference = $new->getCatalog()->get('Metadata');
+        $previous = $old->getCatalog()->get('Metadata');
+        $number = $reference instanceof PdfReference ? $reference->getObjectNumber() : 0;
+        $isSame = self::serialize($reference) === self::serialize($previous);
+        if ($isSame && !isset($changed[$number])) {
+            return $result;
+        }
+        $stream = $new->resolve($reference);
+        $oldStream = $old->resolve($previous);
+        if (!$stream instanceof PdfStream || $stream->getDictionary()->getType() !== 'Metadata'
+            || (!$isSame && !isset($added[$number]))) {
+            return null;
+        }
+
+        $texts = [];
+        foreach (XmpMetadata::INFO_KEYS as $key) {
+            $texts[$key] = $new->getText($new->getDictionary($new->parser->getTrailer()?->get('Info'))?->get($key));
+        }
+        $isUpdate = XmpMetadata::isUpdate(
+            $oldStream instanceof PdfStream ? $old->parser->decodeStream($oldStream) : null,
+            $new->parser->decodeStream($stream),
+            $texts,
+        );
+
+        return $isUpdate ? $result + [$number => true] : null;
+    }
+
+    /**
+     * Write the time zone of a date in one way if it is UTC.
+     */
+    private static function normalizeDate(?string $date): string
+    {
+        return (string) preg_replace("/(?:Z(?:00'?(?:00'?)?)?|[+-]00'?(?:00'?)?)$/D", 'Z', $date ?? '');
+    }
+
+    /**
+     * Check if a dictionary in an object has an entry twice. Readers differ in which one they use.
+     */
+    private static function isAmbiguous(PdfObject $object, int $depth = 0): bool
+    {
+        if ($depth > self::MAX_DEPTH) {
+            return true;
+        }
+        $object = $object instanceof PdfStream ? $object->getDictionary() : $object;
+        if ($object instanceof PdfDictionary && $object->isAmbiguous()) {
+            return true;
+        }
+        foreach ($object instanceof PdfDictionary || $object instanceof PdfArray ? $object->getValue() : [] as $item) {
+            if (self::isAmbiguous($item, $depth + 1)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Find the changed objects that are form fields or widgets with nothing but a new value.
+     *
+     * @param array<int, true> $changed
+     *
+     * @return array<int, PdfDictionary> New versions by object number
+     */
+    private static function getFilledFields(SignedDocument $old, SignedDocument $new, array $changed): array
+    {
+        $result = [];
+        foreach ($changed === [] ? [] : $old->getFields() as $field) {
+            if (!in_array($field->type, ['Tx', 'Ch', 'Btn'], true)) {
+                continue;
+            }
+            $references = [$field->reference, $field->widgetReference];
+            if ($field->widget !== $field->dictionary) {
+                array_push($references, ...$old->getItems($field->dictionary->get('Kids')));
+            }
+            foreach ($references as $reference) {
+                $number = $reference instanceof PdfReference ? $reference->getObjectNumber() : null;
+                if ($number === null || !isset($changed[$number]) || isset($result[$number])) {
+                    continue;
+                }
+                $before = $old->parser->getObject($number);
+                $after = $new->parser->getObject($number);
+                if ($before instanceof PdfDictionary && $after instanceof PdfDictionary
+                    && self::isFillable($old, $field)
+                    && ($field->type === 'Btn'
+                        ? self::isSwitched($new, $before, $after)
+                        : self::isFilled($new, $before, $after))) {
+                    $result[$number] = $after;
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Check that a field is meant to be filled by people.
+     */
+    private static function isFillable(SignedDocument $document, SignatureFieldNode $field): bool
+    {
+        $flags = null;
+        $dictionary = $field->dictionary;
+        for ($depth = 0; $dictionary !== null && $flags === null; $depth++) {
+            if ($depth > self::MAX_DEPTH) {
+                return false;
+            }
+            $flags = $document->resolve($dictionary->get('Ff'));
+            $dictionary = $document->getDictionary($dictionary->get('Parent'));
+        }
+        $flags = $flags instanceof PdfNumber ? $flags->toInt() : 0;
+
+        return ($flags & self::FLAG_READ_ONLY) === 0
+            && ($field->type !== 'Btn' || ($flags & self::FLAG_PUSH_BUTTON) === 0);
+    }
+
+    /**
+     * Check if a check box or radio button only got another one of its states.
+     */
+    private static function isSwitched(SignedDocument $document, PdfDictionary $before, PdfDictionary $after): bool
+    {
+        if (self::without($before, ['V', 'AS']) !== self::without($after, ['V', 'AS'])
+            || ($after->has('V') && $document->getName($after->get('V')) === null)) {
+            return false;
+        }
+        $states = $document->getDictionary($document->getDictionary($after->get('AP'))?->get('N'));
+        $state = $document->getName($after->get('AS'));
+
+        return self::serialize($before->get('AS')) === self::serialize($after->get('AS'))
+            || $state === 'Off'
+            || ($state !== null && $states?->has($state) === true);
+    }
+
+    /**
+     * Check if a text or choice field only got another value and a picture of it.
+     *
+     * The picture cannot leave the rectangle of the field, which has to stay the same.
+     */
+    private static function isFilled(SignedDocument $document, PdfDictionary $before, PdfDictionary $after): bool
+    {
+        // The rich text may be removed, but not replaced: it could show something else.
+        $keys = ['V', 'AP', 'I', ...($after->has('RV') ? [] : ['RV'])];
+        if (self::without($before, $keys) !== self::without($after, $keys)) {
+            return false;
+        }
+        $value = $document->resolve($after->get('V'));
+        foreach ($value instanceof PdfArray ? $value->getValue() : [$value] as $item) {
+            if ($item !== null && !$document->resolve($item) instanceof PdfString) {
+                return false;
+            }
+        }
+
+        return self::serialize($before->get('AP')) === self::serialize($after->get('AP'))
+            || (self::hasSimpleAppearance($document, $after)
+                && $document->resolve($document->getDictionary($after->get('AP'))?->get('N')) instanceof PdfStream);
     }
 
     /**
@@ -461,6 +672,8 @@ final class RevisionComparer
     }
 
     /**
+     * Write a dictionary without some of its entries. The order of the others does not matter.
+     *
      * @param list<string> $keys
      */
     private static function without(PdfDictionary $dictionary, array $keys): string
@@ -470,7 +683,25 @@ final class RevisionComparer
             $copy->remove($key);
         }
 
-        return self::serialize($copy);
+        return self::serialize(self::sort($copy));
+    }
+
+    private static function sort(PdfObject $object, int $depth = 0): PdfObject
+    {
+        if ($depth > self::MAX_DEPTH) {
+            throw new \RuntimeException('Objects are nested too deeply');
+        }
+        $sort = static fn(PdfObject $item): PdfObject => self::sort($item, $depth + 1);
+        if ($object instanceof PdfArray) {
+            return new PdfArray(array_map($sort, $object->getValue()));
+        }
+        if (!$object instanceof PdfDictionary) {
+            return $object;
+        }
+        $entries = array_map($sort, $object->getValue());
+        ksort($entries, SORT_STRING);
+
+        return new PdfDictionary($entries);
     }
 
     private static function serialize(?PdfObject $object): string

@@ -414,8 +414,26 @@ class HtmlParser
                 $styles[$property] = $node->getAttribute($name);
             }
         }
-        if ($tagName === 'table' && (int) $node->getAttribute('border') > 0) {
-            $styles['border'] = (int) $node->getAttribute('border') . 'px solid #000000';
+        if ($tagName === 'table') {
+            $border = self::getTableBorder($node);
+            if ($border > 0) {
+                $styles['border'] = $border . 'px solid #000000';
+            }
+            $align = strtolower(trim($node->getAttribute('align')));
+            if ($align === 'center' || $align === 'right') {
+                $styles['margin-left'] = 'auto';
+                $styles['margin-right'] = $align === 'center' ? 'auto' : '0';
+            }
+        }
+        if ($tagName === 'td' || $tagName === 'th') {
+            for ($table = $node->parentNode; $table instanceof DOMElement; $table = $table->parentNode) {
+                if (strtolower($table->tagName) === 'table') {
+                    if (self::getTableBorder($table) > 0) {
+                        $styles['border'] = '1px solid #000000';
+                    }
+                    break;
+                }
+            }
         }
         if ($tagName === 'font') {
             foreach (['color' => 'color', 'face' => 'font-family'] as $name => $property) {
@@ -438,5 +456,18 @@ class HtmlParser
         }
 
         return Css::expand($styles);
+    }
+
+    /**
+     * Get the border attribute of a table. Without a number it means one pixel.
+     */
+    private static function getTableBorder(DOMElement $table): int
+    {
+        if (!$table->hasAttribute('border')) {
+            return 0;
+        }
+        $value = trim($table->getAttribute('border'));
+
+        return preg_match('/^\+?\d/', $value) === 1 ? min(1000, (int) $value) : (str_starts_with($value, '-') ? 0 : 1);
     }
 }

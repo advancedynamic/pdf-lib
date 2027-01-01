@@ -7,8 +7,6 @@ namespace PdfLib\Security\Signature\Algorithm;
 use PdfLib\Security\Signature\Asn1\Asn1Node;
 use PdfLib\Security\Signature\Asn1\Der;
 use PdfLib\Security\Signature\SignatureException;
-use phpseclib3\Crypt\PublicKeyLoader;
-use phpseclib3\Crypt\RSA;
 
 /**
  * RSA signatures: signs with PKCS#1 v1.5, verifies PKCS#1 v1.5 and PSS.
@@ -135,16 +133,14 @@ final class RsaAlgorithm implements SignatureAlgorithm
             throw new SignatureException('Invalid RSA-PSS salt length');
         }
 
-        $key = PublicKeyLoader::loadPublicKey(OpenSslKey::derToPem($publicKeyInfo));
-        if (!$key instanceof RSA\PublicKey) {
-            return false;
-        }
-        $key = $key->withPadding(RSA::SIGNATURE_PSS);
-        $key = $key instanceof RSA\PublicKey ? $key->withHash($hash) : $key;
-        $key = $key instanceof RSA\PublicKey ? $key->withMGFHash($maskHash) : $key;
-        $key = $key instanceof RSA\PublicKey ? $key->withSaltLength($saltLength) : $key;
-
-        return $key instanceof RSA\PublicKey && $key->verify($message, $signature) === true;
+        return PhpSecLib::verifyPss(
+            $message,
+            $signature,
+            OpenSslKey::derToPem($publicKeyInfo),
+            $hash,
+            $maskHash,
+            $saltLength,
+        );
     }
 
     private function checkDigest(string $signatureDigest, ?string $cmsDigest): void
