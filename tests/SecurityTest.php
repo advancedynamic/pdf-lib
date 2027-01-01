@@ -8,6 +8,7 @@ use PHPUnit\Framework\TestCase;
 use PdfLib\Document\PdfDocument;
 use PdfLib\Page\Page;
 use PdfLib\Page\PageSize;
+use PdfLib\Parser\PdfParser;
 use PdfLib\Security\Encryption\Permissions;
 use PdfLib\Security\Encryption\Encryptor;
 use PdfLib\Security\Encryption\Rc4Handler;
@@ -18,6 +19,7 @@ use PdfLib\Security\Signature\SignatureField;
 use PdfLib\Security\Signature\TimestampClient;
 use PdfLib\Security\Signature\LtvValidator;
 use PdfLib\Security\Signature\Signer;
+use PdfLib\Tests\Support\TestOutput;
 
 /**
  * Tests for PDF security/encryption classes.
@@ -28,10 +30,7 @@ final class SecurityTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->targetDir = __DIR__ . '/target';
-        if (!is_dir($this->targetDir)) {
-            mkdir($this->targetDir, 0755, true);
-        }
+        $this->targetDir = TestOutput::directory('security');
     }
 
     /**
@@ -423,17 +422,26 @@ final class SecurityTest extends TestCase
 
     public function testEncryptorCanEncrypt(): void
     {
-        $pdf = $this->createTestPdf();
-
         $encryptor = new Encryptor();
-        $encryptor->loadContent($pdf)
+        $encryptor->loadContent($this->createTestPdf())
                   ->setUserPassword('test123')
                   ->setEncryptionMode(Encryptor::AES_128);
 
-        $document = $encryptor->encrypt();
+        $parser = PdfParser::parseString($encryptor->encryptToString(), 'test123');
 
-        $this->assertInstanceOf(PdfDocument::class, $document);
-        $this->assertEquals(2, $document->getPageCount());
+        $this->assertTrue($parser->isEncrypted());
+        $this->assertSame(2, $parser->getPageCount());
+        $this->assertStringContainsString('Secure content on page 2', $parser->getPageContent(1));
+    }
+
+    public function testEncryptorRefusesToReturnUnencryptedDocument(): void
+    {
+        $encryptor = new Encryptor();
+        $encryptor->loadContent($this->createTestPdf())->setUserPassword('test123');
+
+        // The returned document used to be blank and without encryption.
+        $this->expectException(\LogicException::class);
+        $encryptor->encrypt();
     }
 
     public function testEncryptorGetEncryptionDictionary(): void
@@ -1120,7 +1128,7 @@ final class SecurityTest extends TestCase
         $signer = new Signer();
         $signer->enableTimestamp('http://timestamp.digicert.com');
 
-        $this->assertEquals(Signer::LEVEL_T, $signer->getSignatureLevel());
+        $this->assertEquals(Signer::LEVEL_T, $signer->getRequestedLevel());
     }
 
     public function testSignerEnableLtv(): void
@@ -1128,7 +1136,7 @@ final class SecurityTest extends TestCase
         $signer = new Signer();
         $signer->enableLtv();
 
-        $this->assertEquals(Signer::LEVEL_LTV, $signer->getSignatureLevel());
+        $this->assertEquals(Signer::LEVEL_LTV, $signer->getRequestedLevel());
     }
 
     public function testSignerDisableTimestamp(): void
@@ -1137,23 +1145,26 @@ final class SecurityTest extends TestCase
         $signer->enableTimestamp('http://timestamp.digicert.com')
                ->disableTimestamp();
 
-        $this->assertEquals(Signer::LEVEL_B, $signer->getSignatureLevel());
+        $this->assertEquals(Signer::LEVEL_B, $signer->getRequestedLevel());
     }
 
-    public function testSignerGetSignatureLevel(): void
+    public function testSignerGetRequestedLevel(): void
     {
         $signer = new Signer();
 
+        // Nothing has been signed yet
+        $this->assertNull($signer->getSignatureLevel());
+
         // Default is Basic
-        $this->assertEquals(Signer::LEVEL_B, $signer->getSignatureLevel());
+        $this->assertEquals(Signer::LEVEL_B, $signer->getRequestedLevel());
 
         // With timestamp
         $signer->enableTimestamp('http://timestamp.digicert.com');
-        $this->assertEquals(Signer::LEVEL_T, $signer->getSignatureLevel());
+        $this->assertEquals(Signer::LEVEL_T, $signer->getRequestedLevel());
 
         // With LTV (overrides timestamp level)
         $signer->enableLtv();
-        $this->assertEquals(Signer::LEVEL_LTV, $signer->getSignatureLevel());
+        $this->assertEquals(Signer::LEVEL_LTV, $signer->getRequestedLevel());
     }
 
     public function testSignerGetSignatureSize(): void
@@ -1208,7 +1219,7 @@ final class SecurityTest extends TestCase
         $this->assertStringStartsWith('%PDF-', $signedPdf);
         $this->assertStringContainsString('/Type /Sig', $signedPdf);
         $this->assertStringContainsString('/Filter /Adobe.PPKLite', $signedPdf);
-        $this->assertStringContainsString('/SubFilter /adbe.pkcs7.detached', $signedPdf);
+        $this->assertStringContainsString('/SubFilter /ETSI.CAdES.detached', $signedPdf);
         $this->assertStringContainsString('/ByteRange', $signedPdf);
         $this->assertStringContainsString('/Contents <', $signedPdf);
     }

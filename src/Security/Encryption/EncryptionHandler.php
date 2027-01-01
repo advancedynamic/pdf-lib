@@ -64,7 +64,7 @@ interface EncryptionHandler
         string $password,
         string $ownerKey,
         int $permissions,
-        string $documentId
+        string $documentId,
     ): string;
 
     /**

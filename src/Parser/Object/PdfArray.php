@@ -39,7 +39,7 @@ final class PdfArray extends PdfObject implements ArrayAccess, Countable, Iterat
      */
     public static function fromValues(array $values): self
     {
-        $items = array_map(fn ($value) => self::toPdfObject($value), $values);
+        $items = array_map(fn($value) => self::toPdfObject($value), $values);
         return new self($items);
     }
 
@@ -58,7 +58,7 @@ final class PdfArray extends PdfObject implements ArrayAccess, Countable, Iterat
      */
     public function toArray(): array
     {
-        return array_map(fn (PdfObject $obj) => $obj->getValue(), $this->items);
+        return array_map(fn(PdfObject $obj) => $obj->getValue(), $this->items);
     }
 
     /**
@@ -88,7 +88,7 @@ final class PdfArray extends PdfObject implements ArrayAccess, Countable, Iterat
 
     public function toPdfString(): string
     {
-        $parts = array_map(fn (PdfObject $obj) => $obj->toPdfString(), $this->items);
+        $parts = array_map(fn(PdfObject $obj) => $obj->toPdfString(), $this->items);
         return '[' . implode(' ', $parts) . ']';
     }
 

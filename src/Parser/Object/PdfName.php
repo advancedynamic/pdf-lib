@@ -12,24 +12,32 @@ namespace PdfLib\Parser\Object;
  */
 final class PdfName extends PdfObject
 {
+    /**
+     * Number of shared instances kept, so that long-running processes do not
+     * collect the names of every file they ever read.
+     */
+    private const MAX_CACHED = 2048;
+
     /** @var array<string, self> */
     private static array $cache = [];
 
     private function __construct(
-        private readonly string $value
-    ) {
-    }
+        private readonly string $value,
+    ) {}
 
     /**
      * Create a name from a string (without the leading slash).
      */
     public static function create(string $name): self
     {
-        // Cache commonly used names
-        if (!isset(self::$cache[$name])) {
-            self::$cache[$name] = new self($name);
+        $instance = self::$cache[$name] ?? null;
+        if ($instance === null) {
+            $instance = new self($name);
+            if (count(self::$cache) < self::MAX_CACHED) {
+                self::$cache[$name] = $instance;
+            }
         }
-        return self::$cache[$name];
+        return $instance;
     }
 
     /**
@@ -98,8 +106,8 @@ final class PdfName extends PdfObject
     {
         return preg_replace_callback(
             '/#([0-9A-Fa-f]{2})/',
-            fn (array $matches) => chr(hexdec($matches[1])),
-            $encoded
+            fn(array $matches) => chr((int) hexdec($matches[1])),
+            $encoded,
         ) ?? $encoded;
     }
 

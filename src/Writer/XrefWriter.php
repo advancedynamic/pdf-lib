@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PdfLib\Writer;
 
+use PdfLib\Exception\WriteException;
 use PdfLib\Parser\Object\PdfArray;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
@@ -28,27 +29,50 @@ final class XrefWriter
 
     private string $format = self::FORMAT_TABLE;
 
+    private ObjectWriter $objectWriter;
+
+    public function __construct()
+    {
+        $this->objectWriter = new ObjectWriter();
+    }
+
     /**
      * Set the xref format to use.
      */
     public function setFormat(string $format): self
     {
+        if ($format !== self::FORMAT_TABLE && $format !== self::FORMAT_STREAM) {
+            throw new \InvalidArgumentException("Unknown cross-reference format: $format");
+        }
+
         $this->format = $format;
         return $this;
+    }
+
+    /**
+     * Get the xref format in use.
+     */
+    public function getFormat(): string
+    {
+        return $this->format;
     }
 
     /**
      * Write cross-reference section and trailer.
      *
      * @param array<int, array{offset: int, generation: int, inUse: bool}> $entries
+     * @param int $startxref Offset at which the section will be placed
+     * @param int|null $xrefObjectNumber Object number for the xref stream; the first
+     *                                   number after $entries and /Size if null
      */
     public function write(
         array $entries,
         PdfDictionary $trailer,
-        int $startxref
+        int $startxref,
+        ?int $xrefObjectNumber = null
     ): string {
         if ($this->format === self::FORMAT_STREAM) {
-            return $this->writeXrefStream($entries, $trailer, $startxref);
+            return $this->writeXrefStream($entries, $trailer, $startxref, $xrefObjectNumber);
         }
 
         return $this->writeXrefTable($entries, $trailer);
@@ -75,6 +99,9 @@ final class XrefWriter
             $output .= "$firstObjNum $count\n";
 
             foreach ($subsection['entries'] as $entry) {
+                if ($entry['offset'] < 0 || $entry['offset'] > 9999999999) {
+                    throw new WriteException('Offset does not fit in a cross-reference table');
+                }
                 $offset = str_pad((string) $entry['offset'], 10, '0', STR_PAD_LEFT);
                 $generation = str_pad((string) $entry['generation'], 5, '0', STR_PAD_LEFT);
                 $flag = $entry['inUse'] ? 'n' : 'f';
@@ -84,7 +111,7 @@ final class XrefWriter
 
         // Write trailer
         $output .= "trailer\n";
-        $output .= $trailer->toPdfString() . "\n";
+        $output .= $this->objectWriter->write($trailer) . "\n";
 
         return $output;
     }
@@ -97,38 +124,39 @@ final class XrefWriter
     private function writeXrefStream(
         array $entries,
         PdfDictionary $trailer,
-        int $startxref
+        int $startxref,
+        ?int $xrefObjectNumber
     ): string {
-        // Sort entries by object number
+        $size = $trailer->get('Size');
+        $size = $size instanceof PdfNumber ? $size->toInt() : 0;
+        $highest = $entries === [] ? -1 : max(array_keys($entries));
+        $xrefObjectNumber ??= max($size, $highest + 1, 1);
+
+        if (isset($entries[$xrefObjectNumber])) {
+            throw WriteException::invalidObject("xref stream reusing object number $xrefObjectNumber");
+        }
+
+        // The stream is an indirect object itself and needs an entry too.
+        $entries[$xrefObjectNumber] = [
+            'offset' => $startxref,
+            'generation' => 0,
+            'inUse' => true,
+        ];
         ksort($entries);
 
-        // Calculate field widths
-        $maxOffset = 0;
-        foreach ($entries as $entry) {
-            $maxOffset = max($maxOffset, $entry['offset']);
-        }
-
         $w1 = 1; // Type field (always 1 byte)
-        $w2 = $this->bytesNeeded($maxOffset);
-        $w3 = 2; // Generation number (usually 2 bytes is enough)
+        $w2 = $this->bytesNeeded(max(array_column($entries, 'offset')));
+        $w3 = 2; // Generation number never exceeds 65535
 
-        // Group into subsections
-        $subsections = $this->groupIntoSubsections($entries);
-
-        // Build index array
         $index = [];
-        foreach ($subsections as $subsection) {
+        $streamData = '';
+        foreach ($this->groupIntoSubsections($entries) as $subsection) {
             $index[] = $subsection['first'];
             $index[] = count($subsection['entries']);
-        }
 
-        // Build stream data
-        $streamData = '';
-        foreach ($subsections as $subsection) {
             foreach ($subsection['entries'] as $entry) {
-                // Type: 0 = free, 1 = in use, 2 = compressed
-                $type = $entry['inUse'] ? 1 : 0;
-                $streamData .= chr($type);
+                // Type: 0 = free, 1 = in use
+                $streamData .= chr($entry['inUse'] ? 1 : 0);
 
                 // Field 2: offset (for type 1) or next free object (for type 0)
                 $streamData .= $this->encodeInt($entry['offset'], $w2);
@@ -138,42 +166,22 @@ final class XrefWriter
             }
         }
 
-        // Compress stream data
         $compressedData = gzcompress($streamData, 9);
+        if ($compressedData === false) {
+            throw WriteException::compressionError('FlateDecode compression failed');
+        }
 
-        // Build xref stream dictionary
-        $xrefDict = new PdfDictionary();
+        $xrefDict = clone $trailer;
         $xrefDict->set('Type', PdfName::create('XRef'));
-        $xrefDict->set('Size', PdfNumber::int(max(array_keys($entries)) + 1));
+        $xrefDict->set('Size', PdfNumber::int(max($size, $highest + 1, $xrefObjectNumber + 1)));
         $xrefDict->set('W', PdfArray::fromValues([$w1, $w2, $w3]));
         $xrefDict->set('Index', PdfArray::fromValues($index));
         $xrefDict->set('Filter', PdfName::create('FlateDecode'));
-        $xrefDict->set('Length', PdfNumber::int(strlen($compressedData)));
 
-        // Merge trailer entries
-        foreach ($trailer->getValue() as $key => $value) {
-            if (!in_array($key, ['Size', 'Prev'], true)) {
-                $xrefDict->set($key, $value);
-            }
-        }
-
-        // Handle /Prev pointer
-        if ($trailer->has('Prev')) {
-            $xrefDict->set('Prev', $trailer->get('Prev'));
-        }
-
-        // Build xref stream object
-        // The xref stream is also an indirect object
-        $nextObjNum = max(array_keys($entries)) + 1;
-
-        $output = "$nextObjNum 0 obj\n";
-        $output .= $xrefDict->toPdfString() . "\n";
-        $output .= "stream\n";
-        $output .= $compressedData;
-        $output .= "\nendstream\n";
-        $output .= "endobj\n";
-
-        return $output;
+        return $this->objectWriter->writeIndirect(
+            PdfStream::fromEncoded($xrefDict, $compressedData),
+            $xrefObjectNumber
+        );
     }
 
     /**
@@ -184,7 +192,7 @@ final class XrefWriter
      */
     private function groupIntoSubsections(array $entries): array
     {
-        if (empty($entries)) {
+        if ($entries === []) {
             return [];
         }
 
@@ -214,12 +222,10 @@ final class XrefWriter
         }
 
         // Add final subsection
-        if (!empty($currentEntries)) {
-            $subsections[] = [
-                'first' => $currentFirst,
-                'entries' => $currentEntries,
-            ];
-        }
+        $subsections[] = [
+            'first' => $currentFirst,
+            'entries' => $currentEntries,
+        ];
 
         return $subsections;
     }
@@ -229,16 +235,13 @@ final class XrefWriter
      */
     private function bytesNeeded(int $value): int
     {
-        if ($value <= 0xFF) {
-            return 1;
+        $bytes = 1;
+        while ($value > 0xFF) {
+            $value >>= 8;
+            $bytes++;
         }
-        if ($value <= 0xFFFF) {
-            return 2;
-        }
-        if ($value <= 0xFFFFFF) {
-            return 3;
-        }
-        return 4;
+
+        return $bytes;
     }
 
     /**
@@ -255,6 +258,8 @@ final class XrefWriter
 
     /**
      * Create a basic trailer dictionary.
+     *
+     * @param string|null $id Identifier bytes, used for both parts of /ID
      */
     public function createTrailer(
         int $size,
@@ -288,7 +293,7 @@ final class XrefWriter
     }
 
     /**
-     * Generate a document ID.
+     * Generate a document ID (32 hexadecimal characters).
      */
     public function generateId(): string
     {

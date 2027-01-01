@@ -34,7 +34,8 @@ final class PdfDictionary extends PdfObject implements ArrayAccess, Countable, I
     public function __construct(array $entries = [])
     {
         $this->entries = $entries;
-        $this->keys = array_keys($entries);
+        // PHP turns keys such as "1" into integers.
+        $this->keys = array_map('strval', array_keys($entries));
     }
 
     /**
@@ -107,7 +108,7 @@ final class PdfDictionary extends PdfObject implements ArrayAccess, Countable, I
     public function remove(string $key): self
     {
         unset($this->entries[$key]);
-        $this->keys = array_values(array_diff($this->keys, [$key]));
+        $this->keys = array_values(array_filter($this->keys, static fn(string $item): bool => $item !== $key));
         return $this;
     }
 
@@ -159,7 +160,7 @@ final class PdfDictionary extends PdfObject implements ArrayAccess, Countable, I
     public function merge(self $other): self
     {
         foreach ($other->entries as $key => $value) {
-            $this->set($key, $value);
+            $this->set((string) $key, $value);
         }
         return $this;
     }
@@ -172,7 +173,7 @@ final class PdfDictionary extends PdfObject implements ArrayAccess, Countable, I
 
         $parts = [];
         foreach ($this->entries as $key => $value) {
-            $nameObj = PdfName::create($key);
+            $nameObj = PdfName::create((string) $key);
             $parts[] = $nameObj->toPdfString() . ' ' . $value->toPdfString();
         }
 
@@ -193,6 +194,9 @@ final class PdfDictionary extends PdfObject implements ArrayAccess, Countable, I
 
     public function offsetSet(mixed $offset, mixed $value): void
     {
+        if ($offset === null) {
+            throw new \InvalidArgumentException('Dictionary entries need a key');
+        }
         $this->set($offset, $value);
     }
 

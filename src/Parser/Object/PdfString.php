@@ -17,9 +17,8 @@ final class PdfString extends PdfObject
 
     private function __construct(
         private readonly string $value,
-        private readonly string $format = self::FORMAT_LITERAL
-    ) {
-    }
+        private readonly string $format = self::FORMAT_LITERAL,
+    ) {}
 
     /**
      * Create a string with literal format (parentheses).
@@ -43,17 +42,14 @@ final class PdfString extends PdfObject
     public static function fromHex(string $hexString): self
     {
         // Remove whitespace
-        $hexString = preg_replace('/\s/', '', $hexString);
+        $hexString = (string) preg_replace('/[\x00\s]/', '', $hexString);
 
         // Pad odd-length hex strings
         if (strlen($hexString) % 2 !== 0) {
             $hexString .= '0';
         }
 
-        $decoded = hex2bin($hexString);
-        if ($decoded === false) {
-            $decoded = '';
-        }
+        $decoded = ctype_xdigit($hexString) ? (string) hex2bin($hexString) : '';
 
         return new self($decoded, self::FORMAT_HEX);
     }
@@ -137,66 +133,33 @@ final class PdfString extends PdfObject
      */
     private static function decodeLiteral(string $literal): string
     {
-        $result = '';
-        $len = strlen($literal);
-        $i = 0;
-
-        while ($i < $len) {
-            $char = $literal[$i];
-
-            if ($char === '\\' && $i + 1 < $len) {
-                $next = $literal[$i + 1];
-                $i++;
-
-                $result .= match ($next) {
-                    'n' => "\n",
-                    'r' => "\r",
-                    't' => "\t",
-                    'b' => "\x08",
-                    'f' => "\x0C",
-                    '(' => '(',
-                    ')' => ')',
-                    '\\' => '\\',
-                    "\n" => '', // Line continuation
-                    "\r" => '', // Line continuation
-                    default => self::decodeOctal($literal, $i),
-                };
-            } else {
-                $result .= $char;
-            }
-
-            $i++;
-        }
-
-        return $result;
-    }
-
-    /**
-     * Decode an octal escape sequence.
-     */
-    private static function decodeOctal(string $literal, int &$pos): string
-    {
-        $octal = '';
-        $start = $pos;
-
-        for ($j = 0; $j < 3 && $pos < strlen($literal); $j++) {
-            $char = $literal[$pos];
-            if ($char >= '0' && $char <= '7') {
-                $octal .= $char;
-                if ($j < 2) {
-                    $pos++;
+        // Alternatives: octal code, line continuation, other escape, line ending.
+        return (string) preg_replace_callback(
+            '/\\\\(?:([0-7]{1,3})|(\r\n|\r|\n)|(.)|$)|\r\n?/s',
+            static function (array $match): string {
+                if (isset($match[3])) {
+                    return match ($match[3]) {
+                        'n' => "\n",
+                        'r' => "\r",
+                        't' => "\t",
+                        'b' => "\x08",
+                        'f' => "\x0C",
+                        // For unknown escapes the backslash is ignored.
+                        default => $match[3],
+                    };
                 }
-            } else {
-                break;
-            }
-        }
+                if (isset($match[2])) {
+                    return '';
+                }
+                if (isset($match[1])) {
+                    // High-order overflow is ignored.
+                    return chr(((int) octdec($match[1])) & 0xFF);
+                }
 
-        if ($octal !== '') {
-            return chr(octdec($octal));
-        }
-
-        // Not an octal sequence, return the character after backslash
-        $pos = $start;
-        return $literal[$start];
+                // An unescaped line ending is always read as a line feed.
+                return $match[0][0] === "\r" ? "\n" : '';
+            },
+            $literal,
+        );
     }
 }

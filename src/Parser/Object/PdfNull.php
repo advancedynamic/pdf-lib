@@ -13,9 +13,7 @@ final class PdfNull extends PdfObject
 {
     private static ?self $instance = null;
 
-    private function __construct()
-    {
-    }
+    private function __construct() {}
 
     /**
      * Get the singleton null instance.
@@ -28,7 +26,7 @@ final class PdfNull extends PdfObject
         return self::$instance;
     }
 
-    public function getValue(): null
+    public function getValue(): mixed
     {
         return null;
     }

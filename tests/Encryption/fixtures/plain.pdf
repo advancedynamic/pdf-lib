@@ -1,0 +1,58 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R /AcroForm << /Fields [8 0 R] /SigFlags 3 >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << >> /Contents 4 0 R /Extra 10 0 R /Annots [8 0 R] >>
+endobj
+4 0 obj
+<<  /Length 15 >>
+stream
+0 0 m 10 10 l S
+endstream
+endobj
+5 0 obj
+<< /Title (Secret \(title\) \\ \0011\r\n) /Author <FEFF00E9> >>
+endobj
+6 0 obj
+<< /Type /Metadata /Subtype /XML /Length 37 >>
+stream
+<x:xmpmeta xmlns:x="adobe:ns:meta/"/>
+endstream
+endobj
+7 0 obj
+<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 1 2 3] /Contents <DEADBEEF00> /Reason (because) >>
+endobj
+8 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Sig /T (Sig1) /V 7 0 R /Rect [0 0 0 0] /P 3 0 R >>
+endobj
+9 0 obj
+<< /Note (PLAINSECRET) /Length 11 >>
+stream
+stream data
+endstream
+endobj
+10 0 obj
+[9 0 R]
+endobj
+xref
+0 11
+0000000000 65535 f 
+0000000009 00000 n 
+0000000118 00000 n 
+0000000175 00000 n 
+0000000309 00000 n 
+0000000375 00000 n 
+0000000454 00000 n 
+0000000571 00000 n 
+0000000720 00000 n 
+0000000824 00000 n 
+0000000905 00000 n 
+trailer
+<< /Size 11 /Root 1 0 R /Info 5 0 R /ID [<00112233445566778899AABBCCDDEEFF> <00>] >>
+startxref
+929
+%%EOF

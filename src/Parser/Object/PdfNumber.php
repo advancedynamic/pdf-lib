@@ -13,9 +13,8 @@ namespace PdfLib\Parser\Object;
 final class PdfNumber extends PdfObject
 {
     private function __construct(
-        private readonly int|float $value
-    ) {
-    }
+        private readonly int|float $value,
+    ) {}
 
     /**
      * Create from an integer.
@@ -77,7 +76,7 @@ final class PdfNumber extends PdfObject
         }
 
         // Format real numbers without trailing zeros
-        $formatted = sprintf('%.10f', $this->value);
+        $formatted = sprintf('%.10F', $this->value);
         $formatted = rtrim($formatted, '0');
         $formatted = rtrim($formatted, '.');
 

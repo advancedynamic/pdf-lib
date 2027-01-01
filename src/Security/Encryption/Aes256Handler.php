@@ -44,7 +44,7 @@ final class Aes256Handler implements EncryptionHandler
             'AES-256-CBC',
             $key,
             OPENSSL_RAW_DATA,
-            $iv
+            $iv,
         );
 
         if ($encrypted === false) {
@@ -71,7 +71,7 @@ final class Aes256Handler implements EncryptionHandler
             'AES-256-CBC',
             $key,
             OPENSSL_RAW_DATA,
-            $iv
+            $iv,
         );
 
         if ($decrypted === false) {
@@ -81,37 +81,38 @@ final class Aes256Handler implements EncryptionHandler
         return $decrypted;
     }
 
+    /**
+     * Not available: the file key of AES-256 is random, not derived.
+     *
+     * @throws \LogicException always; use generateEncryptionData()
+     */
     public function computeEncryptionKey(
         string $password,
         string $ownerKey,
         int $permissions,
-        string $documentId
+        string $documentId,
     ): string {
-        // For AES-256 R=6, generate random 32-byte key
-        return random_bytes(32);
+        throw new \LogicException('AES-256 has a random file key. Use generateEncryptionData().');
     }
 
+    /**
+     * Not available: /O only makes sense together with /OE, /U and the file key.
+     *
+     * @throws \LogicException always; use generateEncryptionData()
+     */
     public function computeOwnerKey(string $ownerPassword, string $userPassword): string
     {
-        // For R=6, this is computed differently using the file key
-        // This is a placeholder - actual implementation needs file key
-        $ownerValidation = random_bytes(8);
-        $ownerSalt = random_bytes(8);
-
-        return $this->computeHashR6($ownerPassword, $ownerValidation, '')
-            . $ownerValidation
-            . $ownerSalt;
+        throw new \LogicException('AES-256 needs O, OE, U and UE together. Use generateEncryptionData().');
     }
 
+    /**
+     * Not available: /U only makes sense together with /UE and the file key.
+     *
+     * @throws \LogicException always; use generateEncryptionData()
+     */
     public function computeUserKey(string $encryptionKey): string
     {
-        // For R=6, this is computed using the file key
-        $userValidation = random_bytes(8);
-        $userSalt = random_bytes(8);
-
-        return $this->computeHashR6('', $userValidation, '')
-            . $userValidation
-            . $userSalt;
+        throw new \LogicException('AES-256 needs O, OE, U and UE together. Use generateEncryptionData().');
     }
 
     /**
@@ -131,7 +132,7 @@ final class Aes256Handler implements EncryptionHandler
     public function generateEncryptionData(
         string $userPassword,
         string $ownerPassword,
-        int $permissions
+        int $permissions,
     ): array {
         // Truncate passwords to 127 UTF-8 bytes (per spec)
         $userPassword = substr($userPassword, 0, 127);
@@ -182,57 +183,13 @@ final class Aes256Handler implements EncryptionHandler
     /**
      * Compute hash using Algorithm 2.B (ISO 32000-2).
      *
-     * This is the iterative hash algorithm for AES-256 R=6.
-     *
      * @param string $password The password (up to 127 bytes)
      * @param string $salt 8-byte salt (validation or key salt)
      * @param string $userKey The U value (for owner key computation) or empty string
      */
     private function computeHashR6(string $password, string $salt, string $userKey): string
     {
-        // Step a: Compute initial SHA-256 hash
-        $input = $password . $salt . $userKey;
-        $k = hash('sha256', $input, true);
-
-        // Step b-d: Iterative hash loop
-        $round = 0;
-        $lastByte = 0;
-
-        do {
-            // Step b: Prepare K1 = (password + K + userKey) repeated 64 times
-            $k1 = str_repeat($password . $k . $userKey, 64);
-
-            // Step c: Encrypt K1 using AES-128-CBC
-            // Key = first 16 bytes of K, IV = next 16 bytes of K
-            $aesKey = substr($k, 0, 16);
-            $aesIv = substr($k, 16, 16);
-
-            $e = openssl_encrypt($k1, 'AES-128-CBC', $aesKey, OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING, $aesIv);
-
-            if ($e === false) {
-                throw new \RuntimeException('AES-128-CBC encryption failed in hash computation');
-            }
-
-            // Step d: Compute sum of first 16 bytes of E, mod 3 to select hash
-            $sum = 0;
-            for ($i = 0; $i < 16; $i++) {
-                $sum += ord($e[$i]);
-            }
-
-            $k = match ($sum % 3) {
-                0 => hash('sha256', $e, true),
-                1 => hash('sha384', $e, true),
-                2 => hash('sha512', $e, true),
-            };
-
-            // Get last byte for termination check
-            $lastByte = ord(substr($e, -1));
-            $round++;
-
-        } while ($round < 64 || ($round < 96 && $lastByte > ($round - 32)));
-
-        // Return first 32 bytes
-        return substr($k, 0, 32);
+        return StandardKeyDerivation::computeHash($password, $salt, $userKey, 6);
     }
 
     /**
@@ -250,7 +207,7 @@ final class Aes256Handler implements EncryptionHandler
             'AES-256-CBC',
             $key,
             OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING,
-            $iv
+            $iv,
         );
 
         if ($encrypted === false) {
@@ -285,7 +242,7 @@ final class Aes256Handler implements EncryptionHandler
             $perms,
             'AES-256-ECB',
             $fileKey,
-            OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING
+            OPENSSL_RAW_DATA | OPENSSL_ZERO_PADDING,
         );
 
         if ($encrypted === false) {
