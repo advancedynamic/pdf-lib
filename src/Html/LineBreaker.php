@@ -45,24 +45,49 @@ final class LineBreaker
     /** @var list<TextLine> */
     private array $lines = [];
 
+    private ?FloatArea $floats = null;
+
+    // Area of the lines, while there are floats
+    private float $left = 0.0;
+    private float $width = 0.0;
+    private float $y = 0.0;
+
+    /** @var list<array{InlineBox, float, float}> Floats with their left and top */
+    private array $placed = [];
+
+    /** @var list<InlineBox> Floats that do not fit next to the current line */
+    private array $waiting = [];
+
     /**
      * Break runs into lines. A line feed in the text ends a line.
      *
      * @param list<TextRun> $runs
      * @param float $indent Indent of the first line
+     * @param FloatArea|null $floats Boxes around which the lines flow, with the ones in the text added
+     * @param float $left Left end of the lines in the area
+     * @param float $top Upper end of the lines in the area
      * @return list<TextLine>
      */
-    public function break(array $runs, float $width, float $indent = 0.0): array
+    public function break(array $runs, float $width, float $indent = 0.0, ?FloatArea $floats = null, float $left = 0.0, float $top = 0.0): array
     {
         $this->lines = [];
         $this->word = [];
         $this->spaces = [];
-        $this->limit = max($width, 1.0);
+        $this->floats = $floats;
+        $this->placed = $this->waiting = [];
+        $this->width = $this->limit = max($width, 1.0);
+        $this->left = $left;
+        $this->y = $top;
         $this->startLine();
         $this->x = min(max($indent, 0.0), $this->limit / 2);
         $open = false;
 
         foreach ($runs as $run) {
+            if ($run->box?->float !== null) {
+                $this->placeWord();
+                $this->addFloat($run->box);
+                continue;
+            }
             foreach ($this->split($run) as $part) {
                 $open = true;
                 if ($part === "\n") {
@@ -74,10 +99,16 @@ final class LineBreaker
                     $this->placeWord();
                     $this->placeTab($run);
                 } elseif ($part !== '' && trim($part, ' ') === '') {
+                    if ($run->isUnbroken && $this->word !== []) {
+                        $this->word[] = [$run, $part];
+                        continue;
+                    }
                     $this->placeWord();
                     $this->addSpaces($run, $part);
                 } elseif ($part === '') {
-                    $this->placeWord();
+                    if (!$run->isUnbroken) {
+                        $this->placeWord();
+                    }
                 } else {
                     $this->word[] = [$run, $part];
                 }
@@ -91,8 +122,19 @@ final class LineBreaker
             }
             $this->finishLine();
         }
+        $this->placeWaiting();
 
         return $this->lines;
+    }
+
+    /**
+     * Get the floats in the text of the last call of break().
+     *
+     * @return list<array{InlineBox, float, float}> Boxes with their left and top
+     */
+    public function getFloats(): array
+    {
+        return $this->placed;
     }
 
     /**
@@ -113,10 +155,11 @@ final class LineBreaker
                     $spaces += self::TAB_WIDTH;
                     $word = 0.0;
                 } elseif ($part === '') {
-                    $word = 0.0;
+                    $word = $run->isUnbroken ? $word : 0.0;
                 } elseif (trim($part, ' ') === '') {
-                    $spaces += $this->getWidth($run, $part);
-                    $word = 0.0;
+                    $width = $this->getWidth($run, $part);
+                    $spaces += $width;
+                    $word = $run->isUnbroken && $word > 0 ? $word + $width : 0.0;
                 } else {
                     $width = $this->getWidth($run, $part);
                     $word += $run->box !== null ? $run->box->minimumWidth : $width;
@@ -224,6 +267,12 @@ final class LineBreaker
         $word = $this->word;
         $this->word = [];
 
+        // Only text that is not broken can have spaces here. The last ones may be at the end of the line.
+        $after = [];
+        while (count($word) > 1 && trim($word[count($word) - 1][1], ' ') === '') {
+            $after[] = array_pop($word);
+        }
+
         $width = 0.0;
         foreach ($word as [$run, $text]) {
             $width += $this->getWidth($run, $text);
@@ -237,6 +286,9 @@ final class LineBreaker
             $this->finishLine();
             $spaceWidth = 0.0;
         }
+        if (!$this->hasContent) {
+            $this->moveBelowFloats($spaceWidth + $width);
+        }
 
         foreach ($this->spaces as [$run, $text]) {
             $this->append($run, $text);
@@ -247,17 +299,92 @@ final class LineBreaker
             foreach ($word as [$run, $text]) {
                 $this->append($run, $text);
             }
+            $this->spaces = array_reverse($after);
             return;
         }
 
-        foreach ($word as [$run, $text]) {
-            foreach ($run->isAtomic() ? [$text] : mb_str_split($text, 1, 'UTF-8') as $char) {
-                if ($this->hasContent && $this->x + $this->getWidth($run, $char) > $this->limit + self::EPSILON) {
-                    $this->finishLine();
+        if (in_array('', array_map(static fn(array $part): string => trim($part[1], ' '), $word), true)) {
+            // Text that may not be broken is broken like other text, rather than cut off.
+            foreach ($word as [$run, $text]) {
+                if (trim($text, ' ') === '') {
+                    $this->placeWord();
+                    $this->spaces[] = [$run, $text];
+                } else {
+                    $this->word[] = [$run, $text];
                 }
-                $this->append($run, $char);
+            }
+            $this->placeWord();
+        } else {
+            foreach ($word as [$run, $text]) {
+                foreach ($run->isAtomic() ? [$text] : mb_str_split($text, 1, 'UTF-8') as $char) {
+                    if ($this->hasContent && $this->x + $this->getWidth($run, $char) > $this->limit + self::EPSILON) {
+                        $this->finishLine();
+                    }
+                    $this->append($run, $char);
+                }
             }
         }
+        $this->spaces = array_reverse($after);
+    }
+
+    /**
+     * Place a float next to the current line, or below it if there is no room.
+     */
+    private function addFloat(InlineBox $box): void
+    {
+        if ($this->waiting !== [] || ($this->hasContent && $this->x + $box->width > $this->limit + self::EPSILON)) {
+            $this->waiting[] = $box;
+            return;
+        }
+
+        $this->placeFloat($box);
+        $this->findRoom();
+    }
+
+    private function placeWaiting(): void
+    {
+        $waiting = $this->waiting;
+        $this->waiting = [];
+        foreach ($waiting as $box) {
+            $this->placeFloat($box);
+        }
+    }
+
+    private function placeFloat(InlineBox $box): void
+    {
+        if ($this->floats === null) {
+            return;
+        }
+        $this->placed[] = [
+            $box,
+            ...$this->floats->place($box->float === 'left', $box->width, $box->height, $this->y, $this->left, $this->left + $this->width),
+        ];
+    }
+
+    /**
+     * Move an empty line down until there is enough room next to the floats.
+     */
+    private function moveBelowFloats(float $width): void
+    {
+        while ($this->limit < $this->width && $this->x + $width > $this->limit + self::EPSILON) {
+            $next = $this->floats?->getNext($this->y);
+            if ($next === null) {
+                break;
+            }
+            $this->line->gap += $next - $this->y;
+            $this->y = $next;
+            $this->findRoom();
+        }
+    }
+
+    private function findRoom(): void
+    {
+        if ($this->floats === null || $this->floats->isEmpty()) {
+            return;
+        }
+        [$left, $right] = $this->floats->getRoom($this->y, $this->left, $this->left + $this->width);
+        $this->line->shift = $left - $this->left;
+        $this->line->room = $this->limit = $right - $left;
     }
 
     private function placeTab(TextRun $run): void
@@ -304,7 +431,9 @@ final class LineBreaker
     {
         $this->line = new TextLine();
         $this->x = 0.0;
+        $this->limit = $this->width;
         $this->hasContent = false;
+        $this->findRoom();
     }
 
     private function finishLine(): void
@@ -312,6 +441,8 @@ final class LineBreaker
         $this->line->finish();
         $this->lines[] = $this->line;
         $this->spaces = [];
+        $this->y += $this->line->getHeight();
+        $this->placeWaiting();
         $this->startLine();
     }
 }

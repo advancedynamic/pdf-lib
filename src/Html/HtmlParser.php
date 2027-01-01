@@ -39,8 +39,8 @@ class HtmlParser
 
     /** Properties that have no effect, with the values that do not need one */
     private const UNSUPPORTED = [
-        'float' => ['none'],
-        'position' => ['static', 'relative', 'fixed'],
+        'float' => ['none', 'left', 'right'],
+        'position' => ['static', 'relative', 'absolute', 'fixed'],
         'display' => [
             'none', 'inline', 'block', 'list-item', 'flow-root', 'inline-block', 'table', 'inline-table', 'table-row', 'table-cell',
             'table-caption', 'table-header-group', 'table-row-group', 'table-footer-group', 'table-column', 'table-column-group',
@@ -56,7 +56,14 @@ class HtmlParser
         'max-width' => ['none', '100%'],
         'min-height' => ['auto', '0', '0px'],
         'max-height' => ['none', '100%'],
+        'border-top-style' => self::BORDER_STYLES,
+        'border-right-style' => self::BORDER_STYLES,
+        'border-bottom-style' => self::BORDER_STYLES,
+        'border-left-style' => self::BORDER_STYLES,
     ];
+
+    /** Other styles are drawn as solid lines */
+    private const BORDER_STYLES = ['none', 'hidden', 'solid', 'dashed', 'dotted', 'inherit', 'initial'];
 
     /** Tag name of a page number. HTML can not contain it. */
     public const COUNTER = '::counter';
@@ -487,7 +494,11 @@ class HtmlParser
     {
         foreach (array_intersect_key($styles, self::UNSUPPORTED) as $property => $value) {
             $value = strtolower(trim($value));
-            if (in_array($value, self::UNSUPPORTED[$property], true) || ($tagName === 'img' && $property === 'max-width')) {
+            if (in_array($value, self::UNSUPPORTED[$property], true) || ($tagName === 'img' && in_array($property, ['max-width', 'max-height'], true))) {
+                continue;
+            }
+            // The width of these boxes depends on their content.
+            if ($property === 'min-width' && (str_starts_with(strtolower($styles['display'] ?? ''), 'inline-') || isset($styles['float']))) {
                 continue;
             }
             if ($property === 'transform' && Transform::parse($value, 1.0, 1.0, 1.0, 1.0) !== null) {
@@ -496,6 +507,9 @@ class HtmlParser
             $name = in_array($property, ['display', 'position', 'transform'], true)
                 ? "$property: " . mb_strimwidth(mb_scrub($value, 'UTF-8'), 0, 30)
                 : $property;
+            if (str_starts_with($property, 'border-')) {
+                $name = 'border-style: ' . mb_strimwidth(mb_scrub($value, 'UTF-8'), 0, 30);
+            }
             if (count($this->unsupported) < 30) {
                 $this->unsupported[$name] = true;
             }

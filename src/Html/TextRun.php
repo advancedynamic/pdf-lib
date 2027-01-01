@@ -47,6 +47,7 @@ final class TextRun
         public readonly float $height = 0.0,
         public readonly ?InlineBox $box = null,
         public readonly float $letterSpacing = 0.0,
+        public readonly bool $isUnbroken = false,
     ) {
         $this->text = self::clean($text);
     }

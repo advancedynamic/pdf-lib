@@ -19,6 +19,7 @@ final class InlineBox
      * @param string $align Value of vertical-align
      * @param Canvas|null $canvas Content, null if the box is only measured
      * @param bool $isText Whether the line is only as high as its text
+     * @param string|null $float Side of the lines on which the box stands, "left" or "right", null if it is a part of a line
      */
     public function __construct(
         public readonly float $minimumWidth,
@@ -28,5 +29,6 @@ final class InlineBox
         public readonly string $align = 'baseline',
         public readonly ?Canvas $canvas = null,
         public readonly bool $isText = false,
+        public readonly ?string $float = null,
     ) {}
 }
