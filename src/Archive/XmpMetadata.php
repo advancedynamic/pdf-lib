@@ -21,6 +21,27 @@ final class XmpMetadata
 
     private const MAX_SIZE = 4194304;
 
+    private const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
+    private const MEDIA_MANAGEMENT = 'http://ns.adobe.com/xap/1.0/mm/';
+
+    /** Entries of the info dictionary by the XMP property with the same meaning */
+    public const INFO_KEYS = [
+        'http://purl.org/dc/elements/1.1/ title' => 'Title',
+        'http://purl.org/dc/elements/1.1/ creator' => 'Author',
+        'http://purl.org/dc/elements/1.1/ description' => 'Subject',
+        'http://ns.adobe.com/pdf/1.3/ Keywords' => 'Keywords',
+        'http://ns.adobe.com/pdf/1.3/ Producer' => 'Producer',
+        'http://ns.adobe.com/xap/1.0/ CreatorTool' => 'Creator',
+    ];
+
+    /** Properties that say nothing about the content */
+    private const TECHNICAL = [
+        'http://purl.org/dc/elements/1.1/ format',
+        'http://ns.adobe.com/xap/1.0/ CreateDate',
+        'http://ns.adobe.com/xap/1.0/ ModifyDate',
+        'http://ns.adobe.com/xap/1.0/ MetadataDate',
+    ];
+
     public static function create(Metadata $metadata, PdfAConformance $conformance): string
     {
         $properties = self::property('pdfaid:part', (string) $conformance->getPart())
@@ -65,6 +86,71 @@ final class XmpMetadata
         $document = self::parse($xmp);
 
         return $document !== null && self::findConformance($document) !== [];
+    }
+
+    /**
+     * Check if XMP says the same as before, except for dates and identifiers.
+     *
+     * It may also repeat what the info dictionary says.
+     *
+     * @param string|null $before Null if there was none
+     * @param array<string, string|null> $info Texts of the info dictionary by key
+     */
+    public static function isUpdate(?string $before, string $after, array $info): bool
+    {
+        $old = $before === null ? [] : self::getProperties($before);
+        $new = self::getProperties($after);
+        if ($old === null || $new === null || array_diff_key($old, $new) !== []) {
+            return false;
+        }
+        foreach ($new as $name => $value) {
+            $text = $info[self::INFO_KEYS[$name] ?? ''] ?? null;
+            if ($value !== ($old[$name] ?? null) && ($text === null || $value !== self::collapse($text))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Get the text of all properties that matter.
+     *
+     * @return array<string, string>|null By namespace and name; null if the XMP cannot be read
+     */
+    private static function getProperties(string $xmp): ?array
+    {
+        $document = self::parse($xmp);
+        if ($document === null) {
+            return null;
+        }
+
+        $result = [];
+        $nodes = (new \DOMXPath($document))->query(
+            '//*[local-name() = "Description" and namespace-uri() = "' . self::RDF . '"]/*'
+            . ' | //*[local-name() = "Description" and namespace-uri() = "' . self::RDF . '"]/@*',
+        );
+        foreach ($nodes === false ? [] : $nodes as $node) {
+            if (!$node instanceof \DOMNode) {
+                continue;
+            }
+            $name = "$node->namespaceURI $node->localName";
+            if (in_array($node->namespaceURI, [self::RDF, self::MEDIA_MANAGEMENT], true)
+                || in_array($name, self::TECHNICAL, true)) {
+                continue;
+            }
+            if (isset($result[$name])) {
+                return null;
+            }
+            $result[$name] = self::collapse($node->textContent);
+        }
+
+        return $result;
+    }
+
+    private static function collapse(string $text): string
+    {
+        return trim((string) preg_replace('/\s+/u', ' ', $text));
     }
 
     /**

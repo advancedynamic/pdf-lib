@@ -4,6 +4,13 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+- `SignatureVerifier` reports filled form fields as `form-fields` in `laterChanges`; before, they were `other`.
+
+### Fixed
+- A document that was certified with form filling allowed stays valid when its form is filled. This includes forms that were filled and saved in Adobe Acrobat Reader, which also updates the dates and the metadata. Read-only fields, fields locked by the certification, and fields filled after an ordinary signature still make it invalid.
+- Later changes that contain a dictionary with a repeated entry make a signed document invalid, because readers differ in which entry they use.
+
 ## [0.9.0] - 2027-01-01
 
 First tagged release, published on Packagist as `advancedynamic/pdf-lib`. If you used an earlier copy of the repository, read the section [Breaking changes](#breaking-changes) first.

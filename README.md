@@ -843,7 +843,7 @@ print_r($result['errors']);
 ```
 
 - **`valid`** means that all signatures are intact and that the document was not changed after any of them. It does **not** tell who signed: anybody can create a certificate with any name.
-- **Several signatures:** `valid` is `true` only if nothing but further signatures and validation data was added after each signature. Signing a changed document again does not make it valid. This includes form fields that were filled in between: if you expect that, look at `intact` and `laterChanges` of each signature instead. A new signature can have a visible appearance anywhere on a page, so always check `trusted` too.
+- **Several signatures:** `valid` is `true` only if nothing but further signatures and validation data was added after each signature. Signing a changed document again does not make it valid. Form fields may be filled after a certification that allows it (`asCertifyFormFill()` or `asCertifyAnnotate()`), but not after an ordinary signature: if you expect that, look at `intact` and `laterChanges` of each signature instead. A new signature can have a visible appearance anywhere on a page, so always check `trusted` too.
 - **`trusted`** means that the certificates lead to one of the root certificates you pass. Without roots it is always `false`. No list of roots is included.
 - **`signatures`** has the details of each signature, such as `intact`, `laterChanges`, `timestamp` and `trust`. See `SignatureVerifier` for all entries.
 

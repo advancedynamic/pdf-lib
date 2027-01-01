@@ -134,7 +134,7 @@ final class FurtherSignatureTest extends SigningTestCase
      *
      * @param \Closure(IncrementalWriter): void $change
      */
-    public function testSigningAgainDoesNotHideAChange(\Closure $change): void
+    public function testSigningAgainDoesNotHideAChange(\Closure $change, string $expected = 'other'): void
     {
         $signed = self::signer(self::document(), 'Alice', self::field('First'))->sign();
         $writer = IncrementalWriter::fromString($signed);
@@ -150,13 +150,13 @@ final class FurtherSignatureTest extends SigningTestCase
             );
             self::assertFalse($result['valid'], $name);
             self::assertSame($name !== 'Mallory', $result['trusted']);
-            self::assertSame(['other', 'none'], array_column($result['signatures'], 'laterChanges'));
+            self::assertSame([$expected, 'none'], array_column($result['signatures'], 'laterChanges'));
             self::assertSame(['First: The document was changed after this signature'], $result['errors']);
         }
     }
 
     /**
-     * @return array<string, array{\Closure(IncrementalWriter): void}>
+     * @return array<string, array{0: \Closure(IncrementalWriter): void, 1?: string}>
      */
     public static function provideChanges(): array
     {
@@ -177,7 +177,7 @@ final class FurtherSignatureTest extends SigningTestCase
             'number of pages' => [$set(2, 'Count', PdfNumber::int(2))],
             'action in the catalog' => [$set(1, 'OpenAction', $script)],
             'form setting' => [$set(6, 'NeedAppearances', PdfBoolean::create(true))],
-            'field value' => [$set(5, 'V', PdfString::literal('Mallory'))],
+            'field value' => [$set(5, 'V', PdfString::literal('Mallory')), 'form-fields'],
             'field action' => [$set(5, 'AA', $script)],
             'annotation' => [static function (IncrementalWriter $writer): void {
                 $page = clone $writer->getDictionary(PdfReference::create(3));
@@ -216,7 +216,7 @@ final class FurtherSignatureTest extends SigningTestCase
         $result = Signer::verifyContent(self::signer($filled, 'Bob', self::field('Second'))->sign());
 
         self::assertFalse($result['valid']);
-        self::assertSame(['other', 'none'], array_column($result['signatures'], 'laterChanges'));
+        self::assertSame(['form-fields', 'none'], array_column($result['signatures'], 'laterChanges'));
     }
 
     /**

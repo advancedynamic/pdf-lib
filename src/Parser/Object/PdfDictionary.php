@@ -20,6 +20,8 @@ use Iterator;
  */
 final class PdfDictionary extends PdfObject implements ArrayAccess, Countable, Iterator
 {
+    private bool $isAmbiguous = false;
+
     /** @var array<string, PdfObject> */
     private array $entries;
 
@@ -36,6 +38,26 @@ final class PdfDictionary extends PdfObject implements ArrayAccess, Countable, I
         $this->entries = $entries;
         // PHP turns keys such as "1" into integers.
         $this->keys = array_map('strval', array_keys($entries));
+    }
+
+    /**
+     * Remember that the file has an entry twice, so that readers may disagree about it.
+     *
+     * @internal
+     */
+    public function markAmbiguous(): self
+    {
+        $this->isAmbiguous = true;
+
+        return $this;
+    }
+
+    /**
+     * @internal
+     */
+    public function isAmbiguous(): bool
+    {
+        return $this->isAmbiguous;
     }
 
     /**
