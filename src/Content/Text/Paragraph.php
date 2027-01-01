@@ -129,91 +129,16 @@ final class Paragraph
     /**
      * Get the wrapped lines of text.
      *
+     * Without a maximum width the text is split at line breaks only. A word
+     * wider than the line is broken between characters.
+     *
      * @return array<int, string>
+     *
+     * @throws \InvalidArgumentException if the text is not valid UTF-8
      */
     public function getLines(): array
     {
-        if ($this->maxWidth <= 0) {
-            // No wrapping - split only on newlines
-            return explode("\n", $this->text);
-        }
-
-        $lines = [];
-        $paragraphs = explode("\n", $this->text);
-
-        foreach ($paragraphs as $paragraphIndex => $paragraph) {
-            $words = preg_split('/\s+/', $paragraph, -1, PREG_SPLIT_NO_EMPTY);
-            if ($words === false || count($words) === 0) {
-                $lines[] = '';
-                continue;
-            }
-
-            $currentLine = '';
-            $isFirstLine = ($paragraphIndex === 0 || count($lines) === 0);
-            $availableWidth = $isFirstLine
-                ? $this->maxWidth - $this->firstLineIndent
-                : $this->maxWidth;
-
-            foreach ($words as $word) {
-                $testLine = $currentLine === '' ? $word : $currentLine . ' ' . $word;
-                $testWidth = $this->style->getTextWidth($testLine);
-
-                if ($testWidth <= $availableWidth) {
-                    $currentLine = $testLine;
-                } else {
-                    if ($currentLine !== '') {
-                        $lines[] = $currentLine;
-                        $availableWidth = $this->maxWidth;
-                    }
-
-                    // Handle very long words
-                    if ($this->style->getTextWidth($word) > $availableWidth) {
-                        $lines = array_merge($lines, $this->breakWord($word, $availableWidth));
-                        $currentLine = '';
-                    } else {
-                        $currentLine = $word;
-                    }
-                }
-            }
-
-            if ($currentLine !== '') {
-                $lines[] = $currentLine;
-            }
-        }
-
-        return $lines;
-    }
-
-    /**
-     * Break a long word that doesn't fit on a line.
-     *
-     * @return array<int, string>
-     */
-    private function breakWord(string $word, float $maxWidth): array
-    {
-        $lines = [];
-        $current = '';
-        $len = mb_strlen($word);
-
-        for ($i = 0; $i < $len; $i++) {
-            $char = mb_substr($word, $i, 1);
-            $test = $current . $char;
-
-            if ($this->style->getTextWidth($test) <= $maxWidth) {
-                $current = $test;
-            } else {
-                if ($current !== '') {
-                    $lines[] = $current;
-                }
-                $current = $char;
-            }
-        }
-
-        if ($current !== '') {
-            $lines[] = $current;
-        }
-
-        return $lines;
+        return array_column($this->wrapText(), 'text');
     }
 
     /**
@@ -221,15 +146,7 @@ final class Paragraph
      */
     public function getHeight(): float
     {
-        $lines = $this->getLines();
-        $lineCount = count($lines);
-
-        if ($lineCount === 0) {
-            return 0;
-        }
-
-        $leading = $this->style->getLeading();
-        return $this->style->getFontSize() + ($lineCount - 1) * $leading;
+        return $this->style->getFontSize() + (count($this->getLines()) - 1) * $this->style->getLeading();
     }
 
     /**
@@ -237,89 +154,36 @@ final class Paragraph
      */
     public function render(ContentStream $stream): void
     {
-        $lines = $this->getLines();
-        if (count($lines) === 0) {
-            return;
-        }
-
         $style = $this->style;
-        $fontName = $stream->registerFont($style->getFont());
-        $leading = $style->getLeading();
-        $fontSize = $style->getFontSize();
-
-        $stream->saveState();
-        $stream->setFillColor($style->getColor());
-        $stream->beginText();
-        $stream->setFont($fontName, $fontSize);
-        $stream->setTextLeading($leading);
-
-        if ($style->getCharacterSpacing() !== 0.0) {
-            $stream->setCharacterSpacing($style->getCharacterSpacing());
-        }
-
+        $wrapper = new TextWrapper($style);
         $y = $this->y;
 
-        foreach ($lines as $lineIndex => $line) {
-            $isFirstLine = $lineIndex === 0;
-            $isLastLine = $lineIndex === count($lines) - 1;
+        foreach ($this->wrapText() as $index => ['text' => $line, 'endsParagraph' => $endsParagraph]) {
+            if ($line !== '') {
+                $lineWidth = $style->getTextWidth($line);
+                $indent = $index === 0 ? $this->firstLineIndent : 0.0;
+                $isJustified = $this->align === self::ALIGN_JUSTIFY && !$endsParagraph;
 
-            // Calculate line X position based on alignment
-            $lineWidth = $style->getTextWidth($line);
-            $indent = $isFirstLine ? $this->firstLineIndent : 0;
+                $x = match ($this->align) {
+                    self::ALIGN_CENTER => $this->x + ($this->maxWidth - $lineWidth) / 2,
+                    self::ALIGN_RIGHT => $this->x + $this->maxWidth - $lineWidth,
+                    default => $this->x + $indent,
+                };
 
-            $lineX = match ($this->align) {
-                self::ALIGN_CENTER => $this->x + ($this->maxWidth - $lineWidth) / 2,
-                self::ALIGN_RIGHT => $this->x + $this->maxWidth - $lineWidth,
-                self::ALIGN_JUSTIFY => $this->x + $indent,
-                default => $this->x + $indent,
-            };
-
-            // Position text
-            $stream->setTextMatrix(1, 0, 0, 1, $lineX, $y);
-
-            // Handle justified text
-            if ($this->align === self::ALIGN_JUSTIFY && !$isLastLine && $this->maxWidth > 0) {
-                $this->renderJustifiedLine($stream, $line, $this->maxWidth - $indent, $style);
-            } else {
-                $stream->showText($line);
+                TextBlock::create($line, $isJustified ? $wrapper->justify($line, $this->maxWidth - $indent) : $style)
+                    ->setPosition($x, $y)
+                    ->render($stream);
             }
 
-            $y -= $leading;
+            $y -= $style->getLeading();
         }
-
-        $stream->endText();
-        $stream->restoreState();
     }
 
     /**
-     * Render a justified line of text.
+     * @return list<array{text: string, endsParagraph: bool}>
      */
-    private function renderJustifiedLine(
-        ContentStream $stream,
-        string $line,
-        float $targetWidth,
-        TextStyle $style
-    ): void {
-        $words = preg_split('/\s+/', $line, -1, PREG_SPLIT_NO_EMPTY);
-        if ($words === false || count($words) <= 1) {
-            $stream->showText($line);
-            return;
-        }
-
-        // Calculate current width without extra spacing
-        $totalWordWidth = 0;
-        foreach ($words as $word) {
-            $totalWordWidth += $style->getTextWidth($word);
-        }
-
-        // Calculate extra space needed
-        $extraSpace = $targetWidth - $totalWordWidth;
-        $gaps = count($words) - 1;
-        $extraWordSpacing = $gaps > 0 ? $extraSpace / $gaps : 0;
-
-        // Apply word spacing and render
-        $stream->setWordSpacing($extraWordSpacing + $style->getWordSpacing());
-        $stream->showText(implode(' ', $words));
-        $stream->setWordSpacing($style->getWordSpacing());
+    private function wrapText(): array
+    {
+        return (new TextWrapper($this->style))->wrap($this->text, $this->maxWidth, $this->firstLineIndent);
     }
 }

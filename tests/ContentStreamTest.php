@@ -7,6 +7,12 @@ namespace PdfLib\Tests;
 use PdfLib\Color\RgbColor;
 use PdfLib\Content\ContentStream;
 use PdfLib\Font\Type1Font;
+use PdfLib\Font\TrueTypeFont;
+use PdfLib\Color\GrayColor;
+use PdfLib\Color\CmykColor;
+use PdfLib\Color\ColorFactory;
+use PdfLib\Content\Graphics\Path;
+use PdfLib\Tests\Font\FontBuilder;
 use PHPUnit\Framework\TestCase;
 
 class ContentStreamTest extends TestCase
@@ -357,5 +363,136 @@ class ContentStreamTest extends TestCase
         $content = $stream->toString();
         $this->assertStringContainsString('W', $content);
         $this->assertStringContainsString('n', $content);
+    }
+
+    public function testTextIsEncodedForTheFont(): void
+    {
+        $stream = new ContentStream();
+        $stream->setFont($stream->registerFont(Type1Font::helvetica()), 12)->showText('Café (€)');
+        $this->assertStringContainsString("(Caf\xE9 \\(\x80\\)) Tj", $stream->toString());
+
+        $stream = new ContentStream();
+        $stream->setFont($stream->registerFont(Type1Font::symbol()), 12)->showTextOnNextLine('α');
+        $this->assertStringContainsString("(a) '", $stream->toString());
+
+        $font = TrueTypeFont::fromString((new FontBuilder())->build());
+        $stream = new ContentStream();
+        $stream->setFont($stream->registerFont($font), 12)
+            ->showText('AÁ')
+            ->showTextWithPositioning(['A', -120, 'Ж'])
+            ->showTextOnNextLine('A');
+        $this->assertStringContainsString('<00020004> Tj', $stream->toString());
+        $this->assertStringContainsString('[<0002> -120.0000 <0006>] TJ', $stream->toString());
+        $this->assertStringContainsString("<0002> '", $stream->toString());
+    }
+
+    public function testFontIsRestoredWithTheGraphicsState(): void
+    {
+        $embedded = TrueTypeFont::fromString((new FontBuilder())->build());
+        $stream = new ContentStream();
+        $stream->setFont($stream->registerFont(Type1Font::helvetica()), 12)
+            ->saveState()
+            ->setFont($stream->registerFont($embedded), 12)
+            ->restoreState()
+            ->showText('A');
+
+        $this->assertStringEndsWith('(A) Tj', $stream->toString());
+    }
+
+    /**
+     * The Tw operator has no effect on two-byte codes.
+     */
+    public function testWordSpacingOfEmbeddedFonts(): void
+    {
+        $font = TrueTypeFont::fromString((new FontBuilder())->build());
+        $stream = new ContentStream();
+        $stream->setFont($stream->registerFont($font), 10)->setWordSpacing(5)->showText('A Á A');
+
+        $this->assertStringContainsString('[<00020001> -500.0000 <00040001> -500.0000 <0002>] TJ', $stream->toString());
+    }
+
+    public function testEveryEmbeddedFontHasItsOwnName(): void
+    {
+        $data = (new FontBuilder())->build();
+        $first = TrueTypeFont::fromString($data);
+        $second = TrueTypeFont::fromString($data);
+        $stream = new ContentStream();
+
+        $this->assertSame('F1', $stream->registerFont($first));
+        $this->assertSame('F2', $stream->registerFont($second));
+        $this->assertSame('F1', $stream->registerFont($first));
+        $this->assertSame('F3', $stream->registerFont(Type1Font::helvetica()));
+        $this->assertSame('F3', $stream->registerFont(Type1Font::helvetica()));
+    }
+
+    public function testRejectsInvalidUtf8(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        (new ContentStream())->showText("\xFF");
+    }
+
+    public function testRejectsNumbersThatPdfCannotRepresent(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        (new ContentStream())->moveTo(NAN, 0);
+    }
+
+    public function testResourceNamesAreEscaped(): void
+    {
+        $content = (new ContentStream())->setFont('A B/C', 1)->drawXObject("X\n(")->toString();
+
+        $this->assertSame("/A#20B#2FC 1.0000 Tf\n/X#0A#28 Do", $content);
+    }
+
+    public function testNumbersDoNotDependOnTheLocale(): void
+    {
+        $previous = setlocale(LC_NUMERIC, '0');
+        try {
+            if (setlocale(LC_NUMERIC, 'de_DE.UTF-8', 'de_DE', 'fr_FR.UTF-8', 'id_ID.UTF-8') === false) {
+                $this->markTestSkipped('No locale with a decimal comma is installed');
+            }
+
+            $stream = new ContentStream();
+            $stream->setFillColor(new RgbColor(0.5, 0.25, 0))
+                ->setStrokeColor(new RgbColor(0.5, 0.25, 0))
+                ->setFillColor(new GrayColor(0.5))
+                ->setStrokeColor(new CmykColor(0.5, 0, 0, 0))
+                ->rectangle(1.5, 2, 3, 4)
+                ->setDashPattern([1.5], 0.5)
+                ->setFont('F1', 9.5);
+        } finally {
+            setlocale(LC_NUMERIC, (string) $previous);
+        }
+
+        $this->assertStringNotContainsString(',', $stream->toString());
+        $this->assertStringContainsString('1.5000 2.0000 3.0000 4.0000 re', $stream->toString());
+    }
+
+    public function testBoundingBoxOfNegativeCoordinates(): void
+    {
+        $this->assertSame(
+            ['x' => -50.0, 'y' => -60.0, 'width' => 40.0, 'height' => 40.0],
+            Path::create()->moveTo(-50, -60)->lineTo(-10, -20)->getBoundingBox(),
+        );
+    }
+
+    public function testArcWithoutAngleIsAPoint(): void
+    {
+        $this->assertCount(1, Path::create()->arc(0, 0, 5, 90, 90)->getOperations());
+    }
+
+    public function testColorsThatDoNotExistAreRejected(): void
+    {
+        $this->assertFalse(ColorFactory::isNamedColor('transparent'));
+        foreach (['transparent', '#00000000', '#GG0000'] as $color) {
+            try {
+                ColorFactory::parse($color);
+                $this->fail("Color was accepted: $color");
+            } catch (\InvalidArgumentException $exception) {
+                $this->assertNotSame('', $exception->getMessage());
+            }
+        }
     }
 }

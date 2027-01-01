@@ -129,6 +129,9 @@ final class Path
         // Draw arc using cubic Bezier segments
         $angleRange = $endRad - $startRad;
         $numSegments = (int) ceil(abs($angleRange) / (M_PI / 2));
+        if ($numSegments === 0) {
+            return $this;
+        }
         $segmentAngle = $angleRange / $numSegments;
 
         for ($i = 0; $i < $numSegments; $i++) {
@@ -234,7 +237,7 @@ final class Path
         }
 
         $minX = $minY = PHP_FLOAT_MAX;
-        $maxX = $maxY = PHP_FLOAT_MIN;
+        $maxX = $maxY = -PHP_FLOAT_MAX;
 
         foreach ($this->operations as $operation) {
             $args = $operation['args'];

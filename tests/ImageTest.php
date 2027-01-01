@@ -6,7 +6,9 @@ namespace PdfLib\Tests;
 
 use PdfLib\Content\Image\Image;
 use PdfLib\Content\Image\ImageFactory;
+use PdfLib\Content\Image\ImageDownloader;
 use PHPUnit\Framework\TestCase;
+use PdfLib\Tests\Support\TestOutput;
 
 class ImageTest extends TestCase
 {
@@ -224,7 +226,6 @@ class ImageTest extends TestCase
         ob_start();
         imagejpeg($gd, null, 100);
         $jpegData = ob_get_clean();
-        imagedestroy($gd);
 
         $image = Image::fromJpegData($jpegData);
 
@@ -249,7 +250,6 @@ class ImageTest extends TestCase
         ob_start();
         imagepng($gd);
         $pngData = ob_get_clean();
-        imagedestroy($gd);
 
         $image = Image::fromPngData($pngData);
 
@@ -278,7 +278,6 @@ class ImageTest extends TestCase
         ob_start();
         imagepng($gd);
         $pngData = ob_get_clean();
-        imagedestroy($gd);
 
         $image = Image::fromPngData($pngData);
 
@@ -301,7 +300,6 @@ class ImageTest extends TestCase
         imagefill($gd, 0, 0, imagecolorallocate($gd, 0, 255, 0));
 
         $image = ImageFactory::fromGd($gd, 'png');
-        imagedestroy($gd);
 
         $this->assertSame(8, $image->getWidth());
         $this->assertSame(8, $image->getHeight());
@@ -320,7 +318,6 @@ class ImageTest extends TestCase
         imagefill($gd, 0, 0, imagecolorallocate($gd, 128, 128, 128));
 
         $image = ImageFactory::fromGd($gd, 'jpeg');
-        imagedestroy($gd);
 
         $this->assertSame(8, $image->getWidth());
         $this->assertSame(Image::FILTER_DCT, $image->getFilter());
@@ -344,7 +341,6 @@ class ImageTest extends TestCase
             $exception = $e;
         }
 
-        imagedestroy($gd);
 
         $this->assertNotNull($exception);
         $this->assertStringContainsString('Unsupported GD format', $exception->getMessage());
@@ -375,10 +371,7 @@ class ImageTest extends TestCase
      */
     private function ensureTargetDirectory(): string
     {
-        $targetDir = __DIR__ . '/target';
-        if (!is_dir($targetDir)) {
-            mkdir($targetDir, 0755, true);
-        }
+        $targetDir = TestOutput::directory('image');
         return $targetDir;
     }
 
@@ -483,7 +476,6 @@ class ImageTest extends TestCase
         imagerectangle($gd, 20, 20, 180, 130, $black);
 
         $image = ImageFactory::fromGd($gd, 'jpeg');
-        imagedestroy($gd);
 
         $doc = new \PdfLib\Document\PdfDocument();
         $page = new \PdfLib\Page\Page(\PdfLib\Page\PageSize::a4());
@@ -529,7 +521,6 @@ class ImageTest extends TestCase
         imagefilledellipse($gd, 130, 100, 150, 150, $blue);
 
         $image = ImageFactory::fromGd($gd, 'png');
-        imagedestroy($gd);
 
         $doc = new \PdfLib\Document\PdfDocument();
         $page = new \PdfLib\Page\Page(\PdfLib\Page\PageSize::a4());
@@ -617,7 +608,6 @@ class ImageTest extends TestCase
                 'image' => ImageFactory::fromGd($gd, 'png'),
                 'name' => $color['name']
             ];
-            imagedestroy($gd);
         }
 
         $doc = new \PdfLib\Document\PdfDocument();
@@ -664,7 +654,7 @@ class ImageTest extends TestCase
         for ($y = 0; $y < $height; $y++) {
             for ($x = 0; $x < $width; $x++) {
                 // Create a checkerboard pattern
-                $isWhite = (($x / 20) + ($y / 20)) % 2 < 1;
+                $isWhite = (intdiv($x, 20) + intdiv($y, 20)) % 2 === 0;
                 $val = $isWhite ? 255 : 0;
                 $data .= chr($val) . chr($val) . chr($val);
             }
@@ -696,5 +686,309 @@ class ImageTest extends TestCase
 
         $this->assertFileExists($outputPath);
         $this->assertGreaterThan(0, filesize($outputPath));
+    }
+
+    // ===== PNG conversion =====
+
+    /**
+     * @dataProvider providePngFormats
+     */
+    public function testPngFormats(
+        string $png,
+        string $colorSpace,
+        int $bits,
+        string $colors,
+        ?string $alpha,
+        int $alphaBits = 8,
+    ): void {
+        $image = Image::fromPngData($png);
+
+        $this->assertSame($colorSpace, $image->getColorSpace());
+        $this->assertSame($bits, $image->getBitsPerComponent());
+        $this->assertSame(bin2hex($colors), bin2hex((string) gzuncompress($image->getData())));
+        $mask = $image->getSoftMaskData();
+        $this->assertSame($alpha === null, $mask === null);
+        if ($mask !== null) {
+            $this->assertSame(bin2hex((string) $alpha), bin2hex((string) gzuncompress($mask)));
+            $this->assertSame($alphaBits, $image->createSoftMaskStream()?->get('BitsPerComponent')?->getValue());
+        }
+    }
+
+    /**
+     * @return iterable<string, array{0: string, 1: string, 2: int, 3: string, 4: string|null, 5?: int}>
+     */
+    public static function providePngFormats(): iterable
+    {
+        $gray = Image::COLORSPACE_GRAY;
+        $rgb = Image::COLORSPACE_RGB;
+        $red = "\xFF\0\0";
+        $green = "\0\xFF\0";
+        $palette = self::pngChunk('PLTE', $red . $green);
+
+        yield 'palette, 1 bit' => [
+            self::png(10, 1, 1, 3, "\0\x55\x40", $palette), $rgb, 8, str_repeat($red . $green, 5), null,
+        ];
+        yield 'palette, 2 bits' => [self::png(3, 1, 2, 3, "\0\x14", $palette), $rgb, 8, $red . $green . $green, null];
+        yield 'palette, 4 bits' => [self::png(3, 1, 4, 3, "\0\x01\x10", $palette), $rgb, 8, $red . $green . $green, null];
+        yield 'palette, index out of range' => [self::png(2, 1, 8, 3, "\0\x01\xFF", $palette), $rgb, 8, "$green\0\0\0", null];
+        yield 'palette with transparency' => [
+            self::png(2, 1, 8, 3, "\0\0\x01", $palette . self::pngChunk('tRNS', "\x40")), $rgb, 8, $red . $green, "\x40\xFF",
+        ];
+        yield 'gray, 1 bit' => [self::png(10, 2, 1, 0, "\0\x55\x40\0\xAA\x80"), $gray, 1, "\x55\x40\xAA\x80", null];
+        yield 'gray, 4 bits, transparent color' => [
+            self::png(3, 1, 4, 0, "\0\x12\x10", self::pngChunk('tRNS', "\0\x01")), $gray, 4, "\x12\x10", "\0\xFF\0",
+        ];
+        yield 'RGB, transparent color' => [
+            self::png(2, 1, 8, 2, "\0\x01\x02\x03\x01\x02\x04", self::pngChunk('tRNS', "\0\x01\0\x02\0\x03")),
+            $rgb, 8, "\x01\x02\x03\x01\x02\x04", "\0\xFF",
+        ];
+        yield 'gray and alpha, 8 bits' => [self::png(2, 1, 8, 4, "\0\x10\x20\x30\x40"), $gray, 8, "\x10\x30", "\x20\x40"];
+        yield 'RGB and alpha, 8 bits' => [
+            self::png(2, 1, 8, 6, "\0\x01\x02\x03\x04\x05\x06\x07\x08"), $rgb, 8, "\x01\x02\x03\x05\x06\x07", "\x04\x08",
+        ];
+        yield 'RGB and alpha, 16 bits' => [
+            self::png(1, 1, 16, 6, "\0\x11\x12\x21\x22\x31\x32\x41\x42"),
+            $rgb, 16, "\x11\x12\x21\x22\x31\x32", "\x41\x42", 16,
+        ];
+        yield 'Paeth filter with three channels' => [
+            self::png(2, 4, 8, 2, "\0\x0A\x14\x1E\x28\x32\x3C" . "\x04\x01\x01\x01\x01\x01\x01"
+                . "\x04\x64\x64\x64\x01\x01\x01" . "\x04\xFF\xFF\xFF\x01\x01\x01"),
+            $rgb, 8, "\x0A\x14\x1E\x28\x32\x3C" . "\x0B\x15\x1F\x29\x33\x3D"
+                . "\x6F\x79\x83\x70\x7A\x84" . "\x6E\x78\x82\x70\x7A\x84", null,
+        ];
+        yield 'all filters' => [
+            self::png(2, 6, 8, 0, "\0\x0A\x14\x01\x0A\x0A\x02\x01\x01\x03\x05\x05\x04\x01\x01\x00\xFF\x01"),
+            $gray, 8, "\x0A\x14\x0A\x14\x0B\x15\x0A\x14\x0B\x15\xFF\x01", null,
+        ];
+    }
+
+    /**
+     * @dataProvider provideBrokenPngs
+     */
+    public function testRejectsBrokenPngs(string $png, string $message): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+
+        Image::fromPngData($png);
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function provideBrokenPngs(): iterable
+    {
+        $valid = self::png(1, 1, 8, 0, "\0\0");
+
+        yield 'no data' => ['', 'Invalid PNG'];
+        yield 'signature only' => [substr($valid, 0, 8), 'truncated'];
+        yield 'no end' => [substr($valid, 0, -12), 'truncated'];
+        yield 'huge chunk' => [substr($valid, 0, 8) . "\xFF\xFF\xFF\xFFIHDR" . str_repeat("\0", 20), 'truncated'];
+        yield 'short header' => [substr($valid, 0, 8) . self::pngChunk('IHDR', 'abc'), 'header'];
+        yield 'no header' => [substr($valid, 0, 8) . self::pngChunk('IDAT', 'abc'), 'header'];
+        yield 'huge width' => [self::png(0x7FFFFFFF, 1, 8, 2, "\0\0"), 'too large'];
+        yield 'huge height' => [self::png(1, 20_000_000, 8, 0, "\0\0"), 'too large'];
+        yield 'huge area' => [self::png(65535, 65535, 1, 0, "\0\0"), 'too large'];
+        yield 'huge rows' => [self::png(9000, 9000, 16, 6, "\0\0"), 'too large'];
+        yield 'no pixels declared' => [self::png(0, 1, 8, 0, "\0"), 'Invalid image dimensions'];
+        yield 'color type' => [self::png(1, 1, 8, 5, "\0\0"), 'color type'];
+        yield 'bit depth' => [self::png(1, 1, 3, 0, "\0\0"), 'bit depth'];
+        yield 'bit depth of RGB' => [self::png(1, 1, 4, 2, "\0\0\0"), 'bit depth'];
+        yield 'missing row' => [self::png(1, 3, 8, 0, "\0\0\0\0"), 'fewer pixels'];
+        yield 'short row' => [self::png(2, 1, 8, 0, "\0\0"), 'fewer pixels'];
+        yield 'additional row' => [self::png(1, 1, 8, 0, "\0\0\0"), 'more pixels'];
+        yield 'filter type' => [self::png(1, 1, 8, 0, "\x05\0"), 'filter type'];
+        yield 'no palette' => [self::png(1, 1, 8, 3, "\0\0"), 'palette'];
+        yield 'short palette' => [self::png(1, 1, 8, 3, "\0\0", self::pngChunk('PLTE', 'ab')), 'palette'];
+        yield 'transparency' => [self::png(1, 1, 8, 2, "\0\0\0\0", self::pngChunk('tRNS', 'a')), 'transparency'];
+        yield 'unknown critical chunk' => [self::png(1, 1, 8, 0, "\0\0", self::pngChunk('ABCD', '')), 'critical'];
+        yield 'damaged compression' => [
+            substr($valid, 0, 33) . self::pngChunk('IDAT', 'garbage') . self::pngChunk('IEND', ''), 'decompress',
+        ];
+    }
+
+    /**
+     * 300 MB of data behind a header that declares a single pixel.
+     */
+    public function testPngBombUsesLittleMemory(): void
+    {
+        $deflate = deflate_init(ZLIB_ENCODING_DEFLATE, ['level' => 9]);
+        $this->assertNotFalse($deflate);
+        $data = '';
+        $zeros = str_repeat("\0", 1 << 20);
+        for ($i = 0; $i < 300; $i++) {
+            $data .= deflate_add($deflate, $zeros, ZLIB_NO_FLUSH);
+        }
+        $data .= deflate_add($deflate, '', ZLIB_FINISH);
+        $valid = self::png(1, 1, 8, 0, "\0\0");
+        $bomb = substr($valid, 0, 33) . self::pngChunk('IDAT', $data) . self::pngChunk('IEND', '');
+
+        $before = memory_get_usage();
+        if (function_exists('memory_reset_peak_usage')) {
+            memory_reset_peak_usage();
+        }
+        try {
+            Image::fromPngData($bomb);
+            $this->fail('The image was accepted');
+        } catch (\InvalidArgumentException $exception) {
+            $this->assertStringContainsString('more pixels', $exception->getMessage());
+        }
+        if (function_exists('memory_reset_peak_usage')) {
+            $this->assertLessThan(32 << 20, memory_get_peak_usage() - $before);
+        }
+    }
+
+    // ===== JPEG header =====
+
+    public function testJpegHeaderVariants(): void
+    {
+        $fillBytes = "\xFF\xD8\xFF\xE0\0\x04aa\xFF\xFF\xFF" . substr(self::jpegFrame(3, 7, 1), 1);
+        $image = ImageFactory::fromString($fillBytes);
+        $this->assertSame([3, 7, 'DeviceGray'], [$image->getWidth(), $image->getHeight(), $image->getColorSpace()]);
+
+        // Only files of Adobe applications store inverted CMYK values.
+        $plain = Image::fromJpegData("\xFF\xD8" . self::jpegFrame(1, 1, 4));
+        $this->assertNull($plain->toPdfStream()->get('Decode'));
+        $adobe = Image::fromJpegData("\xFF\xD8\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0\0" . self::jpegFrame(1, 1, 4));
+        $this->assertNotNull($adobe->toPdfStream()->get('Decode'));
+    }
+
+    /**
+     * @dataProvider provideBrokenJpegs
+     */
+    public function testRejectsBrokenJpegs(string $jpeg, string $message): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+
+        Image::fromJpegData($jpeg);
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function provideBrokenJpegs(): iterable
+    {
+        yield 'start only' => ["\xFF\xD8", 'header'];
+        yield 'marker only' => ["\xFF\xD8\xFF", 'header'];
+        yield 'fill bytes only' => ["\xFF\xD8" . str_repeat("\xFF", 50), 'header'];
+        yield 'zero dimensions' => ["\xFF\xD8" . self::jpegFrame(0, 0, 1), 'dimensions'];
+        yield 'segment too long' => ["\xFF\xD8\xFF\xE0\xFF\xFFabc", 'exceeds'];
+        yield 'segment too short' => ["\xFF\xD8\xFF\xE0\0\0abc", 'exceeds'];
+        yield 'truncated frame' => ["\xFF\xD8\xFF\xC0\0\x05\x08\0\x01", 'truncated'];
+        yield 'missing components' => ["\xFF\xD8\xFF\xC0\0\x08\x08\0\x01\0\x01\x03", 'truncated'];
+        yield 'two components' => ["\xFF\xD8" . self::jpegFrame(1, 1, 2), 'components'];
+        yield '12 bits' => ["\xFF\xD8" . self::jpegFrame(1, 1, 1, "\x0C"), 'precision'];
+        yield 'lossless' => ["\xFF\xD8" . self::jpegFrame(1, 1, 1, "\x08", "\xC3"), 'Lossless'];
+        yield 'no marker' => ["\xFF\xD8abcdef", 'marker'];
+        yield 'pixels before the frame' => ["\xFF\xD8\xFF\xDA\0\x02" . self::jpegFrame(1, 1, 1), 'header'];
+    }
+
+    // ===== Raw data and sources =====
+
+    public function testRawDataMustMatchTheDimensions(): void
+    {
+        $this->assertSame(10, Image::fromRawData("\0\0\0\0", 10, 2, Image::COLORSPACE_GRAY, 1)->getWidth());
+
+        $invalid = [
+            ["\0", 2, 1, Image::COLORSPACE_GRAY, 8],
+            ['', 0, 0, Image::COLORSPACE_GRAY, 8],
+            ['', -1, -1, Image::COLORSPACE_GRAY, 8],
+            ["\0", 1, 1, 'Nonsense', 8],
+            ["\0", 1, 1, Image::COLORSPACE_GRAY, 7],
+        ];
+        foreach ($invalid as $arguments) {
+            try {
+                Image::fromRawData(...$arguments);
+                $this->fail('Data was accepted');
+            } catch (\InvalidArgumentException $exception) {
+                $this->assertNotSame('', $exception->getMessage());
+            }
+        }
+    }
+
+    public function testPlaceholderChecksTheSizeFirst(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        ImageFactory::placeholder(1_000_000, 1_000_000);
+    }
+
+    public function testFilesCannotBeStreamWrappers(): void
+    {
+        $data = 'data:image/png;base64,' . base64_encode(self::png(1, 1, 8, 0, "\0\0"));
+        foreach ([$data, 'http://127.0.0.1:9/x.png', 'php://stdin', 'file:///etc/hosts', __DIR__] as $path) {
+            $this->assertFalse(ImageFactory::isSupported($path));
+            foreach ([ImageFactory::fromFile(...), ImageFactory::png(...), ImageFactory::jpeg(...)] as $load) {
+                try {
+                    $load($path);
+                    $this->fail("Path was accepted: $path");
+                } catch (\InvalidArgumentException $exception) {
+                    $this->assertStringContainsString('not found', $exception->getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * @dataProvider provideForbiddenUrls
+     */
+    public function testForbiddenUrlsAreNotRequested(string $url): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessageMatches('/must be|public|credentials/');
+
+        ImageFactory::fromUrl($url);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function provideForbiddenUrls(): iterable
+    {
+        $urls = [
+            'file:///etc/hosts', '/etc/hosts', 'data:;base64,AAAA', 'php://filter/resource=/etc/hosts',
+            'ftp://example.com/a.png', 'http:///a.png', "http://example.com/\r\nX: y", 'http://user:pass@example.com/a.png',
+            'http://127.0.0.1/a.png', 'http://10.1.2.3/a.png', 'http://192.168.1.1/a.png', 'http://172.20.0.1/a.png',
+            'http://169.254.169.254/latest/meta-data/', 'http://0.0.0.0/a.png', 'http://100.64.0.1/a.png',
+            'https://[::1]/a.png', 'http://[::ffff:127.0.0.1]/a.png', 'http://[fe80::1]/a.png', 'http://[fd00::1]/a.png',
+            'http://[2002:7f00:1::]/a.png',
+        ];
+        foreach ($urls as $url) {
+            yield addcslashes($url, "\r\n") => [$url];
+        }
+    }
+
+    public function testPublicAddresses(): void
+    {
+        $this->assertTrue(ImageDownloader::isPublicAddress('93.184.216.34'));
+        $this->assertTrue(ImageDownloader::isPublicAddress('172.32.0.1'));
+        $this->assertTrue(ImageDownloader::isPublicAddress('2606:2800:220:1::1'));
+        $this->assertFalse(ImageDownloader::isPublicAddress('localhost'));
+    }
+
+    private static function png(int $width, int $height, int $bits, int $type, string $rows, string $chunks = ''): string
+    {
+        return "\x89PNG\r\n\x1A\n"
+            . self::pngChunk('IHDR', pack('NNCCCCC', $width, $height, $bits, $type, 0, 0, 0))
+            . $chunks
+            . self::pngChunk('IDAT', (string) gzcompress($rows))
+            . self::pngChunk('IEND', '');
+    }
+
+    private static function pngChunk(string $type, string $data): string
+    {
+        return pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
+    }
+
+    private static function jpegFrame(
+        int $width,
+        int $height,
+        int $components,
+        string $precision = "\x08",
+        string $marker = "\xC0",
+    ): string {
+        return "\xFF" . $marker . pack('n', 8 + 3 * $components) . $precision
+            . pack('nnC', $height, $width, $components) . str_repeat("\x01\x11\0", $components);
     }
 }

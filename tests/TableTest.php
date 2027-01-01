@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace PdfLib\Tests;
 
+use PdfLib\Font\Font;
+use PdfLib\Font\TrueTypeFont;
+use PdfLib\Font\Type1Font;
+use PdfLib\Tests\Font\FontBuilder;
 use PHPUnit\Framework\TestCase;
 use PdfLib\Document\PdfDocument;
 use PdfLib\Page\Page;
 use PdfLib\Page\PageSize;
 use PdfLib\Content\Table\Table;
 use PdfLib\Content\Table\TableCell;
+use PdfLib\Tests\Support\TestOutput;
 
 /**
  * Tests for Table classes.
@@ -20,10 +25,7 @@ final class TableTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->targetDir = __DIR__ . '/target';
-        if (!is_dir($this->targetDir)) {
-            mkdir($this->targetDir, 0755, true);
-        }
+        $this->targetDir = TestOutput::directory('table');
     }
 
     // ==================== TableCell Tests ====================
@@ -666,5 +668,157 @@ final class TableTest extends TestCase
 
         $this->assertFileExists($outputPath);
         echo "\nMultiple tables PDF created: {$outputPath}\n";
+    }
+
+    public function testRowspanMovesCellsToTheirColumn(): void
+    {
+        $table = Table::create()->setPosition(10, 100)->setColumnWidths([100, 50, 30]);
+        $table->addRow([TableCell::create('A')->setRowspan(2), 'B', TableCell::create('C')->setRowspan(2)]);
+        $table->addRow(['D']);
+        $table->addRow(['E', 'F', 'G']);
+        $table->calculate();
+
+        $this->assertSame(110.0, $table->getCell(1, 1)?->getX());
+        $this->assertSame(160.0, $table->getCell(2, 2)?->getX());
+        $this->assertSame(3, $table->getColumnCount());
+        $this->assertEqualsWithDelta(
+            $table->getCell(0, 1)?->getHeight() + $table->getCell(1, 1)->getHeight(),
+            $table->getCell(0, 0)?->getHeight(),
+            0.0001,
+        );
+    }
+
+    public function testEmptyTable(): void
+    {
+        $this->assertSame(0.0, (float) Table::create()->getTotalHeight());
+        $this->assertSame(0.0, (float) Table::create()->addRow([])->setWidth(100)->getCell(0, 0)?->getWidth());
+    }
+
+    public function testHugeSpansAreLimited(): void
+    {
+        $cell = TableCell::create('A')->setRowspan(PHP_INT_MAX)->setColspan(PHP_INT_MAX);
+        $table = Table::create()->addRow([$cell, 'B'])->addRow(['C']);
+        $table->calculate();
+
+        $this->assertSame(1000, $cell->getColspan());
+        $this->assertSame(1001, $table->getColumnCount());
+        $this->assertEqualsWithDelta($table->getTotalHeight(), $cell->getHeight(), 0.0001);
+    }
+
+    public function testCellTextIsMeasuredWithItsFont(): void
+    {
+        $table = Table::create()->setWidth(400)->setFontSize(10)->setFontFamily('Courier');
+        $table->addRow(['ééé', 'iiiiii']);
+        $table->calculate();
+
+        // 3 and 6 characters of 6 points each, with 4 points of padding
+        $this->assertEqualsWithDelta(400 * 22 / 62, $table->getCell(0, 0)?->getWidth(), 0.0001);
+    }
+
+    public function testCellTextIsWrapped(): void
+    {
+        $table = Table::create()->setPosition(0, 500)->setColumnWidths([40, 200])->setFontSize(10)->setFontFamily('Courier');
+        $table->addRow(['Käse Brötchen', TableCell::create('x')->valignBottom()]);
+        $page = new Page(PageSize::a4());
+        $table->render($page);
+
+        // Six characters fit into a line of 36 points.
+        $content = (string) $page->getRenderedContent();
+        foreach (["K\xE4se", "Br\xF6tch", 'en'] as $line) {
+            $this->assertStringContainsString("($line) Tj", $content);
+        }
+        $this->assertEqualsWithDelta(3 * 12 + 4, $table->getTotalHeight(), 0.0001);
+        $this->assertStringContainsString('42.0000 462.0000 Tm', $content, 'aligned to the bottom');
+    }
+
+    public function testLinesOfACellAreAligned(): void
+    {
+        $table = Table::create()->setPosition(0, 500)->setColumnWidths([104])->setFontSize(10)->setFontFamily('Courier');
+        $table->addRow([TableCell::create("ab\nabcd")->alignRight()->valignMiddle()]);
+        $page = new Page(PageSize::a4());
+        $table->render($page);
+
+        $content = (string) $page->getRenderedContent();
+        $this->assertStringContainsString('90.0000 487.0000 Tm', $content);
+        $this->assertStringContainsString('78.0000 475.0000 Tm', $content);
+    }
+
+    public function testColumnsAreWideEnoughForTheirWords(): void
+    {
+        $table = Table::create()->setWidth(200)->setFontSize(10)->setFontFamily('Courier');
+        $table->addRow([str_repeat('many words ', 50), 'Jumlah', TableCell::create('')]);
+        $table->calculate();
+
+        $this->assertEqualsWithDelta(40, $table->getCell(0, 1)?->getWidth(), 0.0001);
+        $this->assertEqualsWithDelta(4, $table->getCell(0, 2)?->getWidth(), 0.0001);
+        $this->assertEqualsWithDelta(156, $table->getCell(0, 0)?->getWidth(), 0.0001);
+    }
+
+    public function testWrappingEndsWithoutSpace(): void
+    {
+        $table = Table::create()->setColumnWidths([1])->addRow(['abc', 'def']);
+
+        $this->assertEqualsWithDelta(3 * 12 + 4, $table->getTotalHeight(), 0.0001);
+    }
+
+    public function testHeadersAreBold(): void
+    {
+        $render = static function (Table $table): array {
+            $page = new Page(PageSize::a4());
+            $table->addHeaderRow(['H'])->addRow(['D'])->render($page);
+
+            return array_values(array_unique(
+                array_map(static fn(Font $font): string => $font->getName(), $page->getContentStream()->getFonts()),
+            ));
+        };
+
+        $this->assertSame(['Times-Bold', 'Times-Roman'], $render(Table::create()->setFontFamily('Times')));
+        $this->assertSame(['Helvetica'], $render(Table::create()->setHeaderBold(false)));
+        $this->assertSame(['Courier', 'Helvetica'], $render(Table::create()->setHeaderFont(Type1Font::courier())));
+    }
+
+    public function testEmbeddedFont(): void
+    {
+        $font = TrueTypeFont::fromString((new FontBuilder())->build());
+        $page = new Page(PageSize::a4());
+        $table = Table::create()->setWidth(200)->setFont($font)->addRow(['ÁЖ', 'A']);
+        $table->render($page);
+
+        $this->assertStringContainsString('<00040006> Tj', (string) $page->getRenderedContent());
+        $this->assertEqualsWithDelta(200 * 17 / 27, $table->getCell(0, 0)?->getWidth(), 0.0001);
+    }
+
+    public function testCellPaddingMovesTheText(): void
+    {
+        $page = new Page(PageSize::a4());
+        $table = Table::create()->setPosition(50, 700)->setFontSize(10)->setColumnWidths([100, 100])->addRow(['a', 'b']);
+        $table->getCell(0, 1)?->setPaddingLeft(1);
+        $table->setCellPadding(8)->render($page);
+
+        $content = (string) $page->getRenderedContent();
+        $this->assertStringContainsString('58.0000 682.0000 T', $content);
+        $this->assertStringContainsString('151.0000 682.0000 T', $content, 'the padding of a cell wins');
+        $this->assertEqualsWithDelta(12 + 2 * 8, $table->getTotalHeight(), 0.0001);
+    }
+
+    public function testUnknownFontFamilyIsRejected(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        Table::create()->setFontFamily('Comic Sans');
+    }
+
+    public function testColors(): void
+    {
+        $page = new Page(PageSize::a4());
+        Table::create()
+            ->addRow(['a'], ['backgroundColor' => 'transparent', 'textColor' => 'red', 'borderWidth' => 0.0])
+            ->addRow(['b'], ['backgroundColor' => '#0F0', 'textColor' => 'nonsense', 'borderWidth' => 0.0])
+            ->render($page);
+
+        $content = (string) $page->getRenderedContent();
+        $this->assertSame(1, substr_count($content, ' re'), 'no background for transparent cells');
+        $this->assertStringContainsString('1.0000 0.0000 0.0000 rg', $content);
+        $this->assertStringContainsString('0.0000 1.0000 0.0000 rg', $content);
     }
 }

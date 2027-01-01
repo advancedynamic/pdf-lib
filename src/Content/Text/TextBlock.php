@@ -10,6 +10,7 @@ use PdfLib\Content\ContentStream;
  * A block of text with position and style.
  *
  * Represents a single-line text element that can be rendered to a content stream.
+ * The text is UTF-8; line breaks in it are shown as spaces.
  */
 final class TextBlock
 {

@@ -21,6 +21,7 @@ final class Type1Font implements Font
     private FontMetrics $metrics;
     private string $encoding = 'WinAnsiEncoding';
     private bool $embedded = false;
+    private SingleByteEncoding $characterMap;
 
     /**
      * Standard 14 font names.
@@ -45,6 +46,14 @@ final class Type1Font implements Font
         $this->name = $name;
         $this->baseFont = $name;
         $this->metrics = $metrics;
+        $this->characterMap = match ($name) {
+            self::SYMBOL => SingleByteEncoding::symbol(),
+            self::ZAPF_DINGBATS => SingleByteEncoding::zapfDingbats(),
+            default => SingleByteEncoding::winAnsi(),
+        };
+        if ($this->isSymbolic()) {
+            $this->encoding = 'BuiltIn';
+        }
     }
 
     /**
@@ -189,26 +198,74 @@ final class Type1Font implements Font
         return $this->embedded;
     }
 
+    /**
+     * Check if the font has a glyph for the first character of a UTF-8 string.
+     */
     public function hasCharacter(string $char): bool
     {
-        $code = ord($char);
-        return $code >= 32 && $code <= 255;
+        $codePoint = Utf8::codePoints($char)[0] ?? null;
+
+        return $codePoint !== null && $this->characterMap->getCode($codePoint) !== null;
     }
 
+    /**
+     * Encode UTF-8 text as the character codes of this font.
+     *
+     * The text fonts use WinAnsiEncoding, Symbol and ZapfDingbats their built-in
+     * encodings. Characters outside the encoding become "?" ("\u{25A0}" for
+     * ZapfDingbats); use hasCharacter() to detect them. Tabs and line breaks
+     * become spaces.
+     *
+     * The result has one byte per character. It is not escaped.
+     *
+     * @throws \InvalidArgumentException if the text is not valid UTF-8
+     */
+    public function encodeText(string $utf8): string
+    {
+        return $this->characterMap->encode($utf8);
+    }
+
+    /**
+     * Get the width of a UTF-8 string, measured as encodeText() encodes it.
+     */
     public function getTextWidth(string $text, float $fontSize): float
     {
         $width = 0;
-        $len = strlen($text);
-        for ($i = 0; $i < $len; $i++) {
-            $width += $this->getCharWidth($text[$i]);
+        /** @var array<int, int> $counts */
+        $counts = count_chars($this->encodeText($text), 1);
+        foreach ($counts as $code => $count) {
+            $width += $this->metrics->getWidth($code) * $count;
         }
+
         return ($width * $fontSize) / 1000;
     }
 
+    /**
+     * Get the width of the first character of a UTF-8 string.
+     */
     public function getCharWidth(string $char): int
     {
-        $code = ord($char);
-        return $this->metrics->getWidth($code);
+        $code = $this->encodeText($char);
+
+        return $code === '' ? 0 : $this->metrics->getWidth(ord($code));
+    }
+
+    /**
+     * Get the bold font of the same family.
+     *
+     * Symbol and ZapfDingbats have none and return themselves.
+     */
+    public function toBold(): self
+    {
+        return match ($this->name) {
+            self::COURIER => self::courierBold(),
+            self::COURIER_OBLIQUE => self::courierBoldOblique(),
+            self::HELVETICA => self::helveticaBold(),
+            self::HELVETICA_OBLIQUE => self::helveticaBoldOblique(),
+            self::TIMES_ROMAN => self::timesBold(),
+            self::TIMES_ITALIC => self::timesBoldItalic(),
+            default => $this,
+        };
     }
 
     public function getMetrics(): FontMetrics
@@ -258,12 +315,17 @@ final class Type1Font implements Font
         $dict->set('Subtype', PdfName::create('Type1'));
         $dict->set('BaseFont', PdfName::create($this->baseFont));
 
-        // Standard 14 fonts don't need encoding except for Symbol and ZapfDingbats
-        if ($this->baseFont !== self::SYMBOL && $this->baseFont !== self::ZAPF_DINGBATS) {
+        // Symbol and ZapfDingbats use their built-in encodings
+        if (!$this->isSymbolic()) {
             $dict->set('Encoding', PdfName::create($this->encoding));
         }
 
         return $dict;
+    }
+
+    private function isSymbolic(): bool
+    {
+        return $this->name === self::SYMBOL || $this->name === self::ZAPF_DINGBATS;
     }
 
     /**
@@ -271,7 +333,6 @@ final class Type1Font implements Font
      */
     private static function getStandardMetrics(string $name): ?FontMetrics
     {
-        // Standard font metrics (simplified - common values for ASCII range)
         $metrics = match ($name) {
             self::COURIER,
             self::COURIER_BOLD,
@@ -327,7 +388,7 @@ final class Type1Font implements Font
 
     private static function getHelveticaMetrics(): FontMetrics
     {
-        $widths = self::getHelveticaWidths();
+        $widths = StandardFontData::HELVETICA_WIDTHS;
 
         return new FontMetrics(
             ascender: 718,
@@ -350,7 +411,7 @@ final class Type1Font implements Font
 
     private static function getHelveticaBoldMetrics(): FontMetrics
     {
-        $widths = self::getHelveticaBoldWidths();
+        $widths = StandardFontData::HELVETICA_BOLD_WIDTHS;
 
         return new FontMetrics(
             ascender: 718,
@@ -373,7 +434,7 @@ final class Type1Font implements Font
 
     private static function getHelveticaObliqueMetrics(): FontMetrics
     {
-        $widths = self::getHelveticaWidths();
+        $widths = StandardFontData::HELVETICA_WIDTHS;
 
         return new FontMetrics(
             ascender: 718,
@@ -396,7 +457,7 @@ final class Type1Font implements Font
 
     private static function getHelveticaBoldObliqueMetrics(): FontMetrics
     {
-        $widths = self::getHelveticaBoldWidths();
+        $widths = StandardFontData::HELVETICA_BOLD_WIDTHS;
 
         return new FontMetrics(
             ascender: 718,
@@ -419,7 +480,7 @@ final class Type1Font implements Font
 
     private static function getTimesRomanMetrics(): FontMetrics
     {
-        $widths = self::getTimesRomanWidths();
+        $widths = StandardFontData::TIMES_ROMAN_WIDTHS;
 
         return new FontMetrics(
             ascender: 683,
@@ -442,7 +503,7 @@ final class Type1Font implements Font
 
     private static function getTimesBoldMetrics(): FontMetrics
     {
-        $widths = self::getTimesBoldWidths();
+        $widths = StandardFontData::TIMES_BOLD_WIDTHS;
 
         return new FontMetrics(
             ascender: 683,
@@ -465,7 +526,7 @@ final class Type1Font implements Font
 
     private static function getTimesItalicMetrics(): FontMetrics
     {
-        $widths = self::getTimesItalicWidths();
+        $widths = StandardFontData::TIMES_ITALIC_WIDTHS;
 
         return new FontMetrics(
             ascender: 683,
@@ -488,7 +549,7 @@ final class Type1Font implements Font
 
     private static function getTimesBoldItalicMetrics(): FontMetrics
     {
-        $widths = self::getTimesBoldItalicWidths();
+        $widths = StandardFontData::TIMES_BOLD_ITALIC_WIDTHS;
 
         return new FontMetrics(
             ascender: 683,
@@ -511,7 +572,7 @@ final class Type1Font implements Font
 
     private static function getSymbolMetrics(): FontMetrics
     {
-        $widths = array_fill(32, 224, 500);
+        $widths = StandardFontData::SYMBOL_WIDTHS;
 
         return new FontMetrics(
             ascender: 1010,
@@ -534,7 +595,7 @@ final class Type1Font implements Font
 
     private static function getZapfDingbatsMetrics(): FontMetrics
     {
-        $widths = array_fill(32, 224, 500);
+        $widths = StandardFontData::ZAPF_DINGBATS_WIDTHS;
 
         return new FontMetrics(
             ascender: 820,
@@ -553,132 +614,5 @@ final class Type1Font implements Font
             widths: $widths,
             bbox: [-1, -143, 981, 820],
         );
-    }
-
-    /**
-     * @return array<int, int>
-     */
-    private static function getHelveticaWidths(): array
-    {
-        // Helvetica character widths for ASCII 32-255
-        return [
-            32 => 278, 33 => 278, 34 => 355, 35 => 556, 36 => 556, 37 => 889, 38 => 667, 39 => 191,
-            40 => 333, 41 => 333, 42 => 389, 43 => 584, 44 => 278, 45 => 333, 46 => 278, 47 => 278,
-            48 => 556, 49 => 556, 50 => 556, 51 => 556, 52 => 556, 53 => 556, 54 => 556, 55 => 556,
-            56 => 556, 57 => 556, 58 => 278, 59 => 278, 60 => 584, 61 => 584, 62 => 584, 63 => 556,
-            64 => 1015, 65 => 667, 66 => 667, 67 => 722, 68 => 722, 69 => 667, 70 => 611, 71 => 778,
-            72 => 722, 73 => 278, 74 => 500, 75 => 667, 76 => 556, 77 => 833, 78 => 722, 79 => 778,
-            80 => 667, 81 => 778, 82 => 722, 83 => 667, 84 => 611, 85 => 722, 86 => 667, 87 => 944,
-            88 => 667, 89 => 667, 90 => 611, 91 => 278, 92 => 278, 93 => 278, 94 => 469, 95 => 556,
-            96 => 333, 97 => 556, 98 => 556, 99 => 500, 100 => 556, 101 => 556, 102 => 278, 103 => 556,
-            104 => 556, 105 => 222, 106 => 222, 107 => 500, 108 => 222, 109 => 833, 110 => 556, 111 => 556,
-            112 => 556, 113 => 556, 114 => 333, 115 => 500, 116 => 278, 117 => 556, 118 => 500, 119 => 722,
-            120 => 500, 121 => 500, 122 => 500, 123 => 334, 124 => 260, 125 => 334, 126 => 584,
-        ];
-    }
-
-    /**
-     * @return array<int, int>
-     */
-    private static function getHelveticaBoldWidths(): array
-    {
-        return [
-            32 => 278, 33 => 333, 34 => 474, 35 => 556, 36 => 556, 37 => 889, 38 => 722, 39 => 238,
-            40 => 333, 41 => 333, 42 => 389, 43 => 584, 44 => 278, 45 => 333, 46 => 278, 47 => 278,
-            48 => 556, 49 => 556, 50 => 556, 51 => 556, 52 => 556, 53 => 556, 54 => 556, 55 => 556,
-            56 => 556, 57 => 556, 58 => 333, 59 => 333, 60 => 584, 61 => 584, 62 => 584, 63 => 611,
-            64 => 975, 65 => 722, 66 => 722, 67 => 722, 68 => 722, 69 => 667, 70 => 611, 71 => 778,
-            72 => 722, 73 => 278, 74 => 556, 75 => 722, 76 => 611, 77 => 833, 78 => 722, 79 => 778,
-            80 => 667, 81 => 778, 82 => 722, 83 => 667, 84 => 611, 85 => 722, 86 => 667, 87 => 944,
-            88 => 667, 89 => 667, 90 => 611, 91 => 333, 92 => 278, 93 => 333, 94 => 584, 95 => 556,
-            96 => 333, 97 => 556, 98 => 611, 99 => 556, 100 => 611, 101 => 556, 102 => 333, 103 => 611,
-            104 => 611, 105 => 278, 106 => 278, 107 => 556, 108 => 278, 109 => 889, 110 => 611, 111 => 611,
-            112 => 611, 113 => 611, 114 => 389, 115 => 556, 116 => 333, 117 => 611, 118 => 556, 119 => 778,
-            120 => 556, 121 => 556, 122 => 500, 123 => 389, 124 => 280, 125 => 389, 126 => 584,
-        ];
-    }
-
-    /**
-     * @return array<int, int>
-     */
-    private static function getTimesRomanWidths(): array
-    {
-        return [
-            32 => 250, 33 => 333, 34 => 408, 35 => 500, 36 => 500, 37 => 833, 38 => 778, 39 => 180,
-            40 => 333, 41 => 333, 42 => 500, 43 => 564, 44 => 250, 45 => 333, 46 => 250, 47 => 278,
-            48 => 500, 49 => 500, 50 => 500, 51 => 500, 52 => 500, 53 => 500, 54 => 500, 55 => 500,
-            56 => 500, 57 => 500, 58 => 278, 59 => 278, 60 => 564, 61 => 564, 62 => 564, 63 => 444,
-            64 => 921, 65 => 722, 66 => 667, 67 => 667, 68 => 722, 69 => 611, 70 => 556, 71 => 722,
-            72 => 722, 73 => 333, 74 => 389, 75 => 722, 76 => 611, 77 => 889, 78 => 722, 79 => 722,
-            80 => 556, 81 => 722, 82 => 667, 83 => 556, 84 => 611, 85 => 722, 86 => 722, 87 => 944,
-            88 => 722, 89 => 722, 90 => 611, 91 => 333, 92 => 278, 93 => 333, 94 => 469, 95 => 500,
-            96 => 333, 97 => 444, 98 => 500, 99 => 444, 100 => 500, 101 => 444, 102 => 333, 103 => 500,
-            104 => 500, 105 => 278, 106 => 278, 107 => 500, 108 => 278, 109 => 778, 110 => 500, 111 => 500,
-            112 => 500, 113 => 500, 114 => 333, 115 => 389, 116 => 278, 117 => 500, 118 => 500, 119 => 722,
-            120 => 500, 121 => 500, 122 => 444, 123 => 480, 124 => 200, 125 => 480, 126 => 541,
-        ];
-    }
-
-    /**
-     * @return array<int, int>
-     */
-    private static function getTimesBoldWidths(): array
-    {
-        return [
-            32 => 250, 33 => 333, 34 => 555, 35 => 500, 36 => 500, 37 => 1000, 38 => 833, 39 => 278,
-            40 => 333, 41 => 333, 42 => 500, 43 => 570, 44 => 250, 45 => 333, 46 => 250, 47 => 278,
-            48 => 500, 49 => 500, 50 => 500, 51 => 500, 52 => 500, 53 => 500, 54 => 500, 55 => 500,
-            56 => 500, 57 => 500, 58 => 333, 59 => 333, 60 => 570, 61 => 570, 62 => 570, 63 => 500,
-            64 => 930, 65 => 722, 66 => 667, 67 => 722, 68 => 722, 69 => 667, 70 => 611, 71 => 778,
-            72 => 778, 73 => 389, 74 => 500, 75 => 778, 76 => 667, 77 => 944, 78 => 722, 79 => 778,
-            80 => 611, 81 => 778, 82 => 722, 83 => 556, 84 => 667, 85 => 722, 86 => 722, 87 => 1000,
-            88 => 722, 89 => 722, 90 => 667, 91 => 333, 92 => 278, 93 => 333, 94 => 581, 95 => 500,
-            96 => 333, 97 => 500, 98 => 556, 99 => 444, 100 => 556, 101 => 444, 102 => 333, 103 => 500,
-            104 => 556, 105 => 278, 106 => 333, 107 => 556, 108 => 278, 109 => 833, 110 => 556, 111 => 500,
-            112 => 556, 113 => 556, 114 => 444, 115 => 389, 116 => 333, 117 => 556, 118 => 500, 119 => 722,
-            120 => 500, 121 => 500, 122 => 444, 123 => 394, 124 => 220, 125 => 394, 126 => 520,
-        ];
-    }
-
-    /**
-     * @return array<int, int>
-     */
-    private static function getTimesItalicWidths(): array
-    {
-        return [
-            32 => 250, 33 => 333, 34 => 420, 35 => 500, 36 => 500, 37 => 833, 38 => 778, 39 => 214,
-            40 => 333, 41 => 333, 42 => 500, 43 => 675, 44 => 250, 45 => 333, 46 => 250, 47 => 278,
-            48 => 500, 49 => 500, 50 => 500, 51 => 500, 52 => 500, 53 => 500, 54 => 500, 55 => 500,
-            56 => 500, 57 => 500, 58 => 333, 59 => 333, 60 => 675, 61 => 675, 62 => 675, 63 => 500,
-            64 => 920, 65 => 611, 66 => 611, 67 => 667, 68 => 722, 69 => 611, 70 => 611, 71 => 722,
-            72 => 722, 73 => 333, 74 => 444, 75 => 667, 76 => 556, 77 => 833, 78 => 667, 79 => 722,
-            80 => 611, 81 => 722, 82 => 611, 83 => 500, 84 => 556, 85 => 722, 86 => 611, 87 => 833,
-            88 => 611, 89 => 556, 90 => 556, 91 => 389, 92 => 278, 93 => 389, 94 => 422, 95 => 500,
-            96 => 333, 97 => 500, 98 => 500, 99 => 444, 100 => 500, 101 => 444, 102 => 278, 103 => 500,
-            104 => 500, 105 => 278, 106 => 278, 107 => 444, 108 => 278, 109 => 722, 110 => 500, 111 => 500,
-            112 => 500, 113 => 500, 114 => 389, 115 => 389, 116 => 278, 117 => 500, 118 => 444, 119 => 667,
-            120 => 444, 121 => 444, 122 => 389, 123 => 400, 124 => 275, 125 => 400, 126 => 541,
-        ];
-    }
-
-    /**
-     * @return array<int, int>
-     */
-    private static function getTimesBoldItalicWidths(): array
-    {
-        return [
-            32 => 250, 33 => 389, 34 => 555, 35 => 500, 36 => 500, 37 => 833, 38 => 778, 39 => 278,
-            40 => 333, 41 => 333, 42 => 500, 43 => 570, 44 => 250, 45 => 333, 46 => 250, 47 => 278,
-            48 => 500, 49 => 500, 50 => 500, 51 => 500, 52 => 500, 53 => 500, 54 => 500, 55 => 500,
-            56 => 500, 57 => 500, 58 => 333, 59 => 333, 60 => 570, 61 => 570, 62 => 570, 63 => 500,
-            64 => 832, 65 => 667, 66 => 667, 67 => 667, 68 => 722, 69 => 667, 70 => 667, 71 => 722,
-            72 => 778, 73 => 389, 74 => 500, 75 => 667, 76 => 611, 77 => 889, 78 => 722, 79 => 722,
-            80 => 611, 81 => 722, 82 => 667, 83 => 556, 84 => 611, 85 => 722, 86 => 667, 87 => 889,
-            88 => 667, 89 => 611, 90 => 611, 91 => 333, 92 => 278, 93 => 333, 94 => 570, 95 => 500,
-            96 => 333, 97 => 500, 98 => 500, 99 => 444, 100 => 500, 101 => 444, 102 => 333, 103 => 500,
-            104 => 556, 105 => 278, 106 => 278, 107 => 500, 108 => 278, 109 => 778, 110 => 556, 111 => 500,
-            112 => 500, 113 => 500, 114 => 389, 115 => 389, 116 => 278, 117 => 556, 118 => 444, 119 => 667,
-            120 => 500, 121 => 444, 122 => 389, 123 => 348, 124 => 220, 125 => 348, 126 => 570,
-        ];
     }
 }

@@ -13,7 +13,7 @@ final class FontMetrics
 {
     /**
      * @param array<int, int> $widths Character widths indexed by character code
-     * @param array<string, int> $bbox Font bounding box [llx, lly, urx, ury]
+     * @param array{0: int, 1: int, 2: int, 3: int} $bbox Font bounding box [llx, lly, urx, ury]
      */
     public function __construct(
         private int $ascender,
@@ -110,7 +110,8 @@ final class FontMetrics
      */
     public function getWidth(int $charCode): int
     {
-        return $this->widths[$charCode] ?? $this->missingWidth ?: $this->defaultWidth;
+        return $this->widths[$charCode]
+            ?? ($this->missingWidth !== 0 ? $this->missingWidth : $this->defaultWidth);
     }
 
     /**

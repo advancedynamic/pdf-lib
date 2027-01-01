@@ -138,9 +138,6 @@ final class ColorFactory
         'wheat' => '#F5DEB3',
         'whitesmoke' => '#F5F5F5',
         'yellowgreen' => '#9ACD32',
-
-        // Transparent (special case)
-        'transparent' => '#00000000',
     ];
 
     /**
@@ -153,11 +150,19 @@ final class ColorFactory
      * - CMYK: "cmyk(0, 100, 100, 0)"
      * - Named: "red", "blue", "darkgreen"
      * - Gray: "gray(50%)", "gray(128)"
+     *
+     * "transparent" is not a color: leave out the fill instead.
+     *
+     * @throws \InvalidArgumentException if the format is not supported
      */
     public static function parse(string $color): Color
     {
         $color = trim($color);
         $lower = strtolower($color);
+
+        if ($lower === 'transparent') {
+            throw new \InvalidArgumentException('Colors cannot be transparent, leave out the fill instead');
+        }
 
         // Named color
         if (isset(self::NAMED_COLORS[$lower])) {
