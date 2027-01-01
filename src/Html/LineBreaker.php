@@ -119,7 +119,7 @@ final class LineBreaker
                     $word = 0.0;
                 } else {
                     $width = $this->getWidth($run, $part);
-                    $word += $width;
+                    $word += $run->box !== null ? $run->box->minimumWidth : $width;
                     $line += $spaces + $width;
                     $spaces = 0.0;
                     $minimum = max($minimum, $word);
@@ -136,8 +136,8 @@ final class LineBreaker
      */
     public function getWidth(TextRun $run, string $text): float
     {
-        if ($run->image !== null) {
-            return $run->width;
+        if ($run->isAtomic()) {
+            return $run->box !== null ? $run->box->width : $run->width;
         }
 
         $font = spl_object_id($run->font);
@@ -182,7 +182,7 @@ final class LineBreaker
      */
     private function split(TextRun $run): array
     {
-        if ($run->image !== null) {
+        if ($run->isAtomic()) {
             return ['', "\u{FFFC}", ''];
         }
 
@@ -250,7 +250,7 @@ final class LineBreaker
         }
 
         foreach ($word as [$run, $text]) {
-            foreach ($run->image !== null ? [$text] : mb_str_split($text, 1, 'UTF-8') as $char) {
+            foreach ($run->isAtomic() ? [$text] : mb_str_split($text, 1, 'UTF-8') as $char) {
                 if ($this->hasContent && $this->x + $this->getWidth($run, $char) > $this->limit + self::EPSILON) {
                     $this->finishLine();
                 }
@@ -308,6 +308,7 @@ final class LineBreaker
 
     private function finishLine(): void
     {
+        $this->line->finish();
         $this->lines[] = $this->line;
         $this->spaces = [];
         $this->startLine();

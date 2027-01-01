@@ -324,7 +324,7 @@ class HtmlParser
                     }
                     $elements[] = $element;
                     $space = null;
-                } elseif ($elements !== [] && !end($elements)->isBlock()) {
+                } elseif ($elements !== [] && !self::isOnOwnLine(end($elements))) {
                     // Kept if another inline element follows
                     $space = $element;
                 }
@@ -335,7 +335,7 @@ class HtmlParser
             if ($element === null) {
                 continue;
             }
-            if ($space !== null && !$element->isBlock()) {
+            if ($space !== null && !self::isOnOwnLine($element)) {
                 $elements[] = $space;
             }
             $space = null;
@@ -343,6 +343,14 @@ class HtmlParser
         }
 
         return $elements;
+    }
+
+    /**
+     * Check if spaces next to an element have no effect.
+     */
+    private static function isOnOwnLine(HtmlElement $element): bool
+    {
+        return $element->isBlock() && !str_starts_with(strtolower($element->getStyle('display') ?? ''), 'inline');
     }
 
     private function parseElement(DOMElement $node): ?HtmlElement

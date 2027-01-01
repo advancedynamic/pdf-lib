@@ -1013,7 +1013,7 @@ $converter->convertFile('document.html')->save('from-file.pdf');
 
 `convertUrl('https://example.com/page.html')` loads a page from the web.
 
-Supported are headings, paragraphs, lists, tables, blockquotes, code blocks, images, links and rules, with inline styles and `<style>` elements for colors, fonts, sizes, margins, padding, backgrounds and borders. Floats, positioning, flexbox, grid and JavaScript are not supported.
+Supported are headings, paragraphs, lists, tables, blockquotes, code blocks, images, links and rules, with inline styles and `<style>` elements for colors, fonts, sizes, margins, padding, backgrounds and borders. `display: table` and its parts and `display: inline-block` work as well. Floats, positioning, flexbox, grid and JavaScript are not supported.
 
 The converter does not read local files or contact the network unless you allow it:
 

@@ -11,13 +11,14 @@ use PdfLib\Page\PageSize;
  * Calculates element positions and handles page breaks.
  *
  * Blocks are placed below each other and text is wrapped with the widths of the
- * fonts. Floats, positioning, flexbox and grid are not supported: their content
- * is laid out as normal blocks.
+ * fonts. Blocks with "display: inline-block" are placed in lines like words.
+ * Floats, positioning, flexbox and grid are not supported: their content is laid
+ * out as normal blocks.
  *
  * @phpstan-type TableCells array<int, list<array{column: int, columns: int, rows: int, style: ComputedStyle,
  *     children: list<HtmlElement>, background: array{float, float, float}|null,
  *     borders: array<string, array{float, array{float, float, float}}>,
- *     padding: array<string, float>, align: string, width: string}>>
+ *     padding: array<string, float>, align: string, width: string, height: float}>>
  * @phpstan-type TableSpacing array{separate: bool, horizontal: float, vertical: float, top: float, right: float, bottom: float, left: float}
  * @phpstan-type TableGrid array{TableCells, list<float>, int, TableSpacing}
  */
@@ -62,6 +63,10 @@ class LayoutEngine
 
     private int $tableDepth = 0;
 
+    /** Baselines of the first and the last line, to align a box with the text around it */
+    private ?float $firstBaseline = null;
+    private ?float $lastBaseline = null;
+
     /** @var array<int, array<string, string>> Declarations by object ID of the element */
     private array $cssCache = [];
 
@@ -70,6 +75,9 @@ class LayoutEngine
 
     /** @var array<string, array{float, float}> */
     private array $measureCache = [];
+
+    /** @var array<int, list<HtmlElement>> Children with complete tables, by object ID of the parent */
+    private array $childrenCache = [];
 
     public function __construct(
         PageSize $pageSize,
@@ -182,14 +190,15 @@ class LayoutEngine
         $this->keepFrom = null;
         $this->markers = [];
         $this->tableDepth = 0;
-        $this->cssCache = $this->blockCache = $this->measureCache = [];
+        $this->cssCache = $this->blockCache = $this->measureCache = $this->childrenCache = [];
 
         $style = new ComputedStyle();
         $style->fontFamily = $this->defaultFontFamily;
         $style->fontSize = $style->rootSize = $this->defaultFontSize;
         $style = $style->derive('body', array_replace($this->defaultStyles['body'] ?? [], $this->rootStyles), null, $this->getMaxFontSize());
 
-        $this->layoutChildren(array_values($elements), $style, 0.0, $this->contentWidth);
+        $this->layoutChildren($this->completeTables(array_values($elements)), $style, 0.0, $this->contentWidth);
+        $this->cssCache = $this->blockCache = $this->measureCache = $this->childrenCache = [];
 
         return $this->canvas->paginate(
             $this->pageSize->getWidth(),
@@ -248,9 +257,17 @@ class LayoutEngine
 
     /**
      * Layout a block with its margins, borders, padding and background.
+     *
+     * @param float|null $fixedWidth Width without margins, if it is already known
      */
-    private function layoutBlock(HtmlElement $element, ComputedStyle $parent, float $x, float $width, int $itemNumber = 1): void
-    {
+    private function layoutBlock(
+        HtmlElement $element,
+        ComputedStyle $parent,
+        float $x,
+        float $width,
+        int $itemNumber = 1,
+        ?float $fixedWidth = null,
+    ): void {
         $tag = $element->getTagName();
         $css = $this->getCss($element);
         if (strtolower($css['display'] ?? '') === 'none') {
@@ -274,10 +291,11 @@ class LayoutEngine
         $paddingLeft = $length('padding-left') + ($borders['left'][0] ?? 0.0);
         $paddingRight = $length('padding-right') + ($borders['right'][0] ?? 0.0);
 
-        $wanted = Css::length($css['width'] ?? self::pixels($element->getAttribute('width')), $style->fontSize, $style->rootSize, $width);
+        $wanted = $fixedWidth
+            ?? Css::length($css['width'] ?? self::pixels($element->getAttribute('width')), $style->fontSize, $style->rootSize, $width);
         $available = $width - $left - $right;
         $room = $available;
-        $grid = $tag === 'table' ? $this->buildGrid($element, $style) : null;
+        $grid = $this->isTable($element) ? $this->buildGrid($element, $style) : null;
         if ($grid !== null && ($wanted === null || $wanted <= 0)) {
             $wanted = $this->getNaturalWidth($grid, max(1.0, $available));
         }
@@ -291,7 +309,7 @@ class LayoutEngine
         }
         // A table may be narrow because of its content.
         $room = $grid === null ? $available - $paddingLeft - $paddingRight : $room;
-        if ($room < min(self::MINIMUM_WIDTH, $width)) {
+        if ($room < ($fixedWidth !== null ? 0.0 : min(self::MINIMUM_WIDTH, $width))) {
             // Too many nested margins: use all there is
             $left = $paddingLeft = $paddingRight = 0.0;
             $available = $width;
@@ -409,6 +427,8 @@ class LayoutEngine
         foreach ($lines as $line) {
             $top = $this->y;
             $baseline = $top + $line->ascent;
+            $this->firstBaseline ??= $baseline;
+            $this->lastBaseline = $baseline;
             $offset = $x + $line->getOffset($width, $style->align);
             $elements = [];
 
@@ -420,8 +440,21 @@ class LayoutEngine
             foreach ($line->segments as $segment) {
                 array_push($elements, ...self::createSegment($segment, $offset, $baseline));
             }
-            $this->y += min($line->getHeight(), $this->contentHeight);
-            $this->canvas->addAtom($top, $this->y, $elements);
+            $height = min($line->getHeight(), $this->contentHeight);
+            $this->canvas->addAtom($top, $top + $height, $elements);
+            $hasBoxes = false;
+            foreach ($line->segments as ['run' => $run, 'x' => $start]) {
+                if ($run->box?->canvas !== null) {
+                    $hasBoxes = true;
+                    // A box that is higher than a page continues on the next one.
+                    $height = $line->getHeight();
+                    $this->canvas->merge($run->box->canvas, $offset + $start, $top + $line->getBoxTop($run, $run->box));
+                }
+            }
+            $this->y += $height;
+            if ($hasBoxes) {
+                $this->canvas->keepTogether($top, $this->y);
+            }
             $this->keep();
         }
     }
@@ -432,9 +465,16 @@ class LayoutEngine
      * @param list<HtmlElement> $elements
      * @param list<TextRun> $runs
      * @param bool $space Whether the text so far ends with a space
+     * @param bool $measure Whether only the width matters
      */
-    private function collectRuns(array $elements, ComputedStyle $style, float $width, array &$runs, bool &$space): void
-    {
+    private function collectRuns(
+        array $elements,
+        ComputedStyle $style,
+        float $width,
+        array &$runs,
+        bool &$space,
+        bool $measure = false,
+    ): void {
         foreach ($elements as $element) {
             $tag = $element->getTagName();
 
@@ -484,8 +524,104 @@ class LayoutEngine
                 continue;
             }
 
-            $this->collectRuns($this->getChildren($element, $child), $child, $width, $runs, $space);
+            if ($this->isInlineBox($element)) {
+                $runs[] = $this->createBoxRun($element, $css, $style, $child, $width, $measure);
+                $space = false;
+                continue;
+            }
+
+            $this->collectRuns($this->getChildren($element, $child), $child, $width, $runs, $space, $measure);
         }
+    }
+
+    /**
+     * Layout a box that is placed in a line.
+     *
+     * @param array<string, string> $css
+     */
+    private function createBoxRun(
+        HtmlElement $element,
+        array $css,
+        ComputedStyle $parent,
+        ComputedStyle $style,
+        float $width,
+        bool $measure,
+    ): TextRun {
+        [$minimum, $maximum] = $this->measureBlock($element, $parent, $width);
+        if ($measure) {
+            return $this->createRun('', $style, new InlineBox($minimum, $maximum));
+        }
+
+        $margins = self::getSpace($css, $style, ['margin-left', 'margin-right'], $width);
+        $wanted = $this->getGivenWidth($element, $css, $style, $width);
+        // Without some room to spare, rounding could break a line.
+        $outer = $wanted !== null ? $wanted + $margins : $maximum + 0.01;
+        $outer = max(1.0, min($outer, $width));
+
+        $state = [$this->canvas, $this->y, $this->pendingMargin, $this->keepFrom, $this->markers, $this->firstBaseline, $this->lastBaseline];
+        $canvas = $this->canvas = new Canvas();
+        $this->y = $this->pendingMargin = 0.0;
+        $this->keepFrom = $this->firstBaseline = $this->lastBaseline = null;
+        $this->markers = [];
+
+        $outside = clone $parent;
+        $outside->background = null;
+        $outside->rise -= $style->rise;
+        $this->layoutBlock($element, $outside, 0.0, $outer, 1, max(0.0, $outer - $margins));
+        $this->applyMargin();
+        $height = $this->y;
+        $baseline = ($this->isTable($element) ? $this->firstBaseline : $this->lastBaseline) ?? $height;
+        [$this->canvas, $this->y, $this->pendingMargin, $this->keepFrom, $this->markers, $this->firstBaseline, $this->lastBaseline] = $state;
+
+        $align = strtolower(trim($css['vertical-align'] ?? ''));
+
+        return $this->createRun('', $style, new InlineBox($minimum, $outer, $height, $baseline, $align, $canvas));
+    }
+
+    /**
+     * Get the width that the document gives a box, without its margins.
+     *
+     * @param array<string, string> $css
+     * @param float|null $percentOf Width that 100% stands for, null if it is not known
+     */
+    private function getGivenWidth(HtmlElement $element, array $css, ComputedStyle $style, ?float $percentOf): ?float
+    {
+        $width = Css::length($css['width'] ?? self::pixels($element->getAttribute('width')), $style->fontSize, $style->rootSize, $percentOf);
+        if ($width === null || $width <= 0) {
+            return null;
+        }
+        // Blocks and tables include their padding and borders in the width.
+        $isContent = $this->isInlineBox($element) && !$this->isTable($element)
+            && strtolower(trim($css['box-sizing'] ?? '')) !== 'border-box';
+
+        return $isContent ? $width + $this->getFrameWidth($css, $style) : $width;
+    }
+
+    /**
+     * Get the width of the left and right padding and borders.
+     *
+     * @param array<string, string> $css
+     */
+    private function getFrameWidth(array $css, ComputedStyle $style): float
+    {
+        $borders = $this->getBorders($css, $style);
+
+        return self::getSpace($css, $style, ['padding-left', 'padding-right'], 0.0)
+            + ($borders['left'][0] ?? 0.0) + ($borders['right'][0] ?? 0.0);
+    }
+
+    /**
+     * @param array<string, string> $css
+     * @param list<string> $properties
+     */
+    private static function getSpace(array $css, ComputedStyle $style, array $properties, float $percentOf): float
+    {
+        $sum = 0.0;
+        foreach ($properties as $property) {
+            $sum += max(0.0, Css::length($css[$property] ?? '0', $style->fontSize, $style->rootSize, $percentOf) ?? 0.0);
+        }
+
+        return $sum;
     }
 
     /**
@@ -536,7 +672,7 @@ class LayoutEngine
         );
     }
 
-    private function createRun(string $text, ComputedStyle $style): TextRun
+    private function createRun(string $text, ComputedStyle $style, ?InlineBox $box = null): TextRun
     {
         $text = match ($style->transform) {
             'uppercase' => mb_strtoupper($text, 'UTF-8'),
@@ -564,6 +700,7 @@ class LayoutEngine
             min($style->lineHeight, $this->contentHeight / $style->fontSize),
             $style->rise,
             $style->preservesSpaces(),
+            box: $box,
         );
     }
 
@@ -579,6 +716,9 @@ class LayoutEngine
     {
         $run = $segment['run'];
         $x += $segment['x'];
+        if ($run->box !== null) {
+            return [];
+        }
 
         if ($run->image !== null) {
             $image = LayoutElement::image('', $x, $baseline, $run->width, $run->height);
@@ -642,7 +782,7 @@ class LayoutEngine
         }
 
         foreach ($element->getChildren() as $child) {
-            if ($child->getTagName() === 'caption') {
+            if ($this->getTableRole($child) === 'caption') {
                 $this->layoutBlock($child, $style, $x, $width);
             }
         }
@@ -716,6 +856,9 @@ class LayoutEngine
                 ];
             }
 
+            foreach ($cells[$index] ?? [] as $cell) {
+                $bottom = max($bottom, $cell['rows'] === 1 ? $top + $cell['height'] : 0.0);
+            }
             foreach ($open[$index] ?? [] as $cell) {
                 $bottom = max($bottom, $cell[1]);
             }
@@ -749,30 +892,160 @@ class LayoutEngine
     }
 
     /**
+     * Get the rows of a table in the order in which they are shown, with their cells.
+     *
+     * Parts that are missing between "display: table" and its content are added.
+     *
+     * @return list<array{HtmlElement|null, list<array{HtmlElement|null, list<HtmlElement>}>, ComputedStyle,
+     *     array{float, float, float}|null, string}> Row, cells with the content of those that have no element,
+     *     and the style, background and vertical alignment of the section
+     */
+    private function collectRows(HtmlElement $table, ComputedStyle $tableStyle): array
+    {
+        $sections = ['thead' => [], 'tbody' => [], 'tfoot' => []];
+        $loose = [];
+        $addLoose = function () use (&$loose, &$sections, $tableStyle): void {
+            $cells = $this->collectCells($loose, true);
+            if ($cells !== []) {
+                $sections['tbody'][] = [null, $cells, $tableStyle, null, 'top'];
+            }
+            $loose = [];
+        };
+
+        foreach ($table->getChildren() as $child) {
+            $role = $this->getTableRole($child);
+            if ($role === 'row') {
+                $addLoose();
+                $sections['tbody'][] = [$child, $this->collectCells($child->getChildren(), !$child->isTableRow()), $tableStyle, null, 'middle'];
+            } elseif (isset($sections[$role])) {
+                $addLoose();
+                $css = $this->getCss($child);
+                $style = $tableStyle->derive($child->getTagName(), $css, $this->getHref($child), $this->getMaxFontSize());
+                foreach ($child->getChildren() as $row) {
+                    if ($this->getTableRole($row) === 'row') {
+                        $sections[$role][] = [
+                            $row,
+                            $this->collectCells($row->getChildren(), !$row->isTableRow()),
+                            $style,
+                            CssColor::parse($css['background-color'] ?? ''),
+                            $css['vertical-align'] ?? 'middle',
+                        ];
+                    }
+                }
+            } elseif ($role === 'cell' || ($role === 'other' && !$table->isTable())) {
+                $loose[] = $child;
+            }
+        }
+        $addLoose();
+
+        return array_merge($sections['thead'], $sections['tbody'], $sections['tfoot']);
+    }
+
+    /**
+     * @param array<HtmlElement> $children
+     * @param bool $wrap Whether to put other content into cells of its own
+     * @return list<array{HtmlElement|null, list<HtmlElement>}>
+     */
+    private function collectCells(array $children, bool $wrap): array
+    {
+        $cells = $content = [];
+        $isEmpty = true;
+        foreach ([...$children, null] as $child) {
+            $role = $child === null ? 'cell' : $this->getTableRole($child);
+            if ($child !== null && $role === 'other') {
+                $content[] = $child;
+                $isEmpty = $isEmpty && $child->isText() && trim($child->getContent()) === '';
+            } elseif ($role === 'cell') {
+                if ($wrap && !$isEmpty) {
+                    $cells[] = [null, $content];
+                }
+                $content = [];
+                $isEmpty = true;
+                if ($child !== null) {
+                    $cells[] = [$child, []];
+                }
+            }
+        }
+
+        return $cells;
+    }
+
+    /**
+     * Get the part that an element plays in a table.
+     *
+     * @return string row, cell, caption, thead, tbody, tfoot, none or other
+     */
+    private function getTableRole(HtmlElement $element): string
+    {
+        return match (strtolower($this->getCss($element)['display'] ?? '')) {
+            'none', 'table-column', 'table-column-group' => 'none',
+            'table-row' => 'row',
+            'table-cell' => 'cell',
+            'table-caption' => 'caption',
+            'table-header-group' => 'thead',
+            'table-row-group' => 'tbody',
+            'table-footer-group' => 'tfoot',
+            default => match ($element->getTagName()) {
+                'tr' => 'row',
+                'td', 'th' => 'cell',
+                'thead', 'tbody', 'tfoot', 'caption' => $element->getTagName(),
+                'col', 'colgroup' => 'none',
+                default => 'other',
+            },
+        };
+    }
+
+    /**
+     * Put rows and cells that are not in a table into one.
+     *
+     * @param list<HtmlElement> $children
+     * @return list<HtmlElement>
+     */
+    private function completeTables(array $children): array
+    {
+        $isComplete = true;
+        foreach ($children as $child) {
+            if (str_starts_with(strtolower($this->getCss($child)['display'] ?? ''), 'table-')) {
+                $isComplete = false;
+                break;
+            }
+        }
+        if ($isComplete) {
+            return $children;
+        }
+
+        $result = $spaces = [];
+        $table = null;
+        foreach ($children as $child) {
+            $display = strtolower($this->getCss($child)['display'] ?? '');
+            if (str_starts_with($display, 'table-')) {
+                if ($table === null) {
+                    array_push($result, ...$spaces);
+                    $result[] = $table = (new HtmlElement('div'))->setStyle('display', 'table');
+                }
+                $table->addChild($child);
+                $spaces = [];
+            } elseif ($child->isText() && trim($child->getContent()) === '') {
+                $spaces[] = $child;
+            } else {
+                array_push($result, ...$spaces);
+                $result[] = $child;
+                $spaces = [];
+                $table = null;
+            }
+        }
+
+        return [...$result, ...$spaces];
+    }
+
+    /**
      * Assign table cells to rows and columns.
      *
      * @return TableGrid Cells by row, minimum row heights, the number of columns, and the space around the cells
      */
     private function buildGrid(HtmlElement $table, ComputedStyle $tableStyle): array
     {
-        $sections = ['thead' => [], 'tbody' => [], 'tfoot' => []];
-        foreach ($table->getChildren() as $child) {
-            $tag = $child->getTagName();
-            if ($tag === 'tr') {
-                $sections['tbody'][] = [$child, $tableStyle, null, 'middle'];
-            } elseif (isset($sections[$tag])) {
-                $css = $this->getCss($child);
-                $style = $tableStyle->derive($tag, $css, null, $this->getMaxFontSize());
-                foreach ($child->getChildren() as $row) {
-                    if ($row->isTableRow()) {
-                        $sections[$tag][] = [
-                            $row, $style, CssColor::parse($css['background-color'] ?? ''), $css['vertical-align'] ?? 'middle',
-                        ];
-                    }
-                }
-            }
-        }
-        $rows = array_merge($sections['thead'], $sections['tbody'], $sections['tfoot']);
+        $rows = $this->collectRows($table, $tableStyle);
 
         $cells = $heights = [];
         /** @var array<int, int> $occupied Row in which a column is free again */
@@ -785,24 +1058,21 @@ class LayoutEngine
         // A row that fills the page has to fit together with the space around it.
         $largestHeight = $this->contentHeight - $spacing['top'] - $spacing['bottom'] - 2 * $spacing['vertical'];
 
-        foreach ($rows as $index => [$row, $sectionStyle, $sectionBackground, $sectionAlign]) {
-            $css = $this->getCss($row);
-            $rowStyle = $sectionStyle->derive('tr', $css, null, $this->getMaxFontSize());
+        foreach ($rows as $index => [$row, $rowCells, $sectionStyle, $sectionBackground, $sectionAlign]) {
+            $css = $row === null ? [] : $this->getCss($row);
+            $rowStyle = $sectionStyle->derive('tr', $css, $row === null ? null : $this->getHref($row), $this->getMaxFontSize());
             $rowBackground = CssColor::parse($css['background-color'] ?? '') ?? $sectionBackground;
             $heights[] = max(0.0, min($largestHeight, Css::length($css['height'] ?? '', $rowStyle->fontSize, $rowStyle->rootSize) ?? 0.0));
             $rowAlign = $css['vertical-align'] ?? $sectionAlign;
             $column = 0;
 
-            foreach ($row->getChildren() as $cell) {
-                if (!$cell->isTableCell()) {
-                    continue;
-                }
+            foreach ($rowCells as [$cell, $content]) {
                 while (($occupied[$column] ?? 0) > $index) {
                     $column++;
                 }
-                $columns = $cell->getColspan();
-                $rowspan = min($cell->getRowspan(), count($rows) - $index);
-                if ($cell->getAttribute('rowspan') === '0') {
+                $columns = $cell?->getColspan() ?? 1;
+                $rowspan = min($cell?->getRowspan() ?? 1, count($rows) - $index);
+                if ($cell?->getAttribute('rowspan') === '0') {
                     $rowspan = count($rows) - $index;
                 }
                 if ($rowspan > 1) {
@@ -811,9 +1081,10 @@ class LayoutEngine
                     }
                 }
 
-                $css = $this->getCss($cell);
-                $defaults = $this->defaultStyles[$cell->getTagName()] ?? [];
-                $style = $rowStyle->derive($cell->getTagName(), $css, null, $this->getMaxFontSize());
+                $css = $cell === null ? [] : $this->getCss($cell);
+                $tag = $cell?->getTagName() ?? '';
+                $defaults = $this->defaultStyles[$tag] ?? [];
+                $style = $rowStyle->derive($tag, $css, $cell === null ? null : $this->getHref($cell), $this->getMaxFontSize());
                 $padding = [];
                 foreach (['top', 'right', 'bottom', 'left'] as $side) {
                     $value = $css["padding-$side"] ?? '0';
@@ -826,19 +1097,24 @@ class LayoutEngine
                 foreach ($spacing['separate'] ? $borders : [] as $side => [$borderWidth]) {
                     $padding[$side] += $borderWidth;
                 }
-                $align = strtolower($css['vertical-align'] ?? $rowAlign);
+                $align = strtolower($css['vertical-align'] ?? ($cell?->isTableCell() === true ? $rowAlign : 'top'));
 
                 $cells[$index][] = [
                     'column' => $column,
                     'columns' => $columns,
                     'rows' => $rowspan,
                     'style' => $style,
-                    'children' => $this->getChildren($cell, $style),
+                    'children' => $cell !== null ? $this->getChildren($cell, $style) : $this->completeTables($content),
                     'background' => CssColor::parse($css['background-color'] ?? '') ?? $rowBackground,
                     'borders' => $borders,
                     'padding' => $padding,
                     'align' => in_array($align, ['middle', 'bottom'], true) ? $align : 'top',
-                    'width' => $css['width'] ?? self::pixels($cell->getAttribute('width')),
+                    'width' => $css['width'] ?? self::pixels($cell?->getAttribute('width')),
+                    'height' => max(0.0, min($largestHeight, Css::length(
+                        $css['height'] ?? self::pixels($cell?->getAttribute('height')),
+                        $style->fontSize,
+                        $style->rootSize,
+                    ) ?? 0.0)),
                 ];
                 $starts[$column] = true;
                 if (count($starts) > self::MAX_COLUMNS) {
@@ -1055,7 +1331,7 @@ class LayoutEngine
             if ($inline !== []) {
                 $runs = [];
                 $space = true;
-                $this->collectRuns($inline, $style, $width, $runs, $space);
+                $this->collectRuns($inline, $style, $width, $runs, $space, true);
                 [$min, $max] = $this->breaker->measure($runs);
                 $minimum = max($minimum, $min);
                 $maximum = max($maximum, $max);
@@ -1094,7 +1370,7 @@ class LayoutEngine
             $space = true;
             $this->collectRuns([$element], $parent, $width, $runs, $space);
             $result = $this->breaker->measure($runs);
-        } elseif ($element->getTagName() === 'table') {
+        } elseif ($this->isTable($element)) {
             $grid = $this->buildGrid($element, $style);
             $unused = self::getUnusedWidth($grid);
             [$minimum] = $this->getColumnLimits($grid, max(1.0, $width - $unused), false);
@@ -1102,21 +1378,17 @@ class LayoutEngine
             $result = [$narrowest, max($narrowest, $this->getNaturalWidth($grid, $width))];
         } else {
             $result = $this->measure($this->getChildren($element, $style), $style, $width);
-            foreach (['margin-left', 'margin-right', 'padding-left', 'padding-right'] as $property) {
-                $space = max(0.0, Css::length($css[$property] ?? '0', $style->fontSize, $style->rootSize, 0.0) ?? 0.0);
-                $result[0] += $space;
-                $result[1] += $space;
-            }
+            $frame = $this->getFrameWidth($css, $style);
+            $result = [$result[0] + $frame, $result[1] + $frame];
         }
 
         // A percentage depends on the width that is looked for here.
-        $given = trim($css['width'] ?? self::pixels($element->getAttribute('width')));
-        $wanted = $element->isImage() || str_ends_with($given, '%')
-            ? null
-            : Css::length($given, $style->fontSize, $style->rootSize, $width);
-        if ($wanted !== null && $wanted > 0) {
+        $wanted = $element->isImage() ? null : $this->getGivenWidth($element, $css, $style, null);
+        if ($wanted !== null) {
             $result = [max($result[0], min($width, $wanted)), max($result[0], min($width, $wanted))];
         }
+        $margins = $element->isImage() ? 0.0 : self::getSpace($css, $style, ['margin-left', 'margin-right'], 0.0);
+        $result = [$result[0] + $margins, $result[1] + $margins];
 
         return $this->measureCache[$key] = $result;
     }
@@ -1128,7 +1400,7 @@ class LayoutEngine
      */
     private function getChildren(HtmlElement $element, ComputedStyle $style): array
     {
-        $children = array_values($element->getChildren());
+        $children = $this->childrenCache[spl_object_id($element)] ??= $this->completeTables(array_values($element->getChildren()));
         if ($children === [] && $element->getContent() !== '') {
             return [new HtmlElement('text', $element->getContent())];
         }
@@ -1161,11 +1433,13 @@ class LayoutEngine
         $display = strtolower($css['display'] ?? '');
         $result = match (true) {
             $display === 'none' => false,
+            $this->isInlineBox($element) => false,
             in_array($display, ['block', 'list-item', 'flex', 'grid', 'table', 'flow-root'], true) => true,
+            str_starts_with($display, 'table-') => true,
             str_starts_with($display, 'inline') && !$element->isTable() => false,
             default => $element->isBlock() || $element->isTable(),
         };
-        foreach ($result || $tag === 'img' || $display === 'none' ? [] : $element->getChildren() as $child) {
+        foreach ($result || $tag === 'img' || $display === 'none' || $this->isInlineBox($element) ? [] : $element->getChildren() as $child) {
             if ($this->isBlockLevel($child)) {
                 $result = true;
                 break;
@@ -1173,6 +1447,26 @@ class LayoutEngine
         }
 
         return $this->blockCache[$id] = $result;
+    }
+
+    /**
+     * Check if an element is laid out as a table, including "display: table".
+     */
+    private function isTable(HtmlElement $element): bool
+    {
+        return $element->isTable() || in_array(strtolower($this->getCss($element)['display'] ?? ''), ['table', 'inline-table'], true);
+    }
+
+    /**
+     * Check if an element is a block that is placed in a line.
+     */
+    private function isInlineBox(HtmlElement $element): bool
+    {
+        return !$element->isImage() && in_array(
+            strtolower($this->getCss($element)['display'] ?? ''),
+            ['inline-block', 'inline-table', 'inline-flex', 'inline-grid'],
+            true,
+        );
     }
 
     /**

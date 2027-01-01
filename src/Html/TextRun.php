@@ -8,7 +8,7 @@ use PdfLib\Content\Image\Image;
 use PdfLib\Font\Font;
 
 /**
- * Text with one style, or an image placed like a word.
+ * Text with one style, or an image or box placed like a word.
  *
  * @internal
  */
@@ -43,8 +43,17 @@ final class TextRun
         public readonly ?Image $image = null,
         public readonly float $width = 0.0,
         public readonly float $height = 0.0,
+        public readonly ?InlineBox $box = null,
     ) {
         $this->text = self::clean($text);
+    }
+
+    /**
+     * Check if this is an image or a box, which can not be split.
+     */
+    public function isAtomic(): bool
+    {
+        return $this->image !== null || $this->box !== null;
     }
 
     /**

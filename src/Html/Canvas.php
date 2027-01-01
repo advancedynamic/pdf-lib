@@ -44,6 +44,25 @@ final class Canvas
         $this->decorations[] = $decoration;
     }
 
+    /**
+     * Add the content of another canvas. It must not be used afterwards.
+     */
+    public function merge(self $other, float $x, float $y): void
+    {
+        $other->shift([0, 0, 0], $other->mark(), $y);
+        foreach ($other->atoms as $atom) {
+            foreach ($atom[2] as $element) {
+                $element->setX($element->getX() + $x);
+            }
+            $this->atoms[] = $atom;
+        }
+        foreach ($other->decorations as $decoration) {
+            $decoration->x += $x;
+            $this->decorations[] = $decoration;
+        }
+        array_push($this->keeps, ...$other->keeps);
+    }
+
     public function keepTogether(float $top, float $bottom): void
     {
         $this->keeps[] = [$top, $bottom];

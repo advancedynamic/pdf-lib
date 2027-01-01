@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+- HTML: `display: table`, `table-row`, `table-cell` and the other table values, also if parts of the table are missing.
+- HTML: `display: inline-block` with width, padding, borders and `vertical-align`.
+- HTML: the height of table cells, from styles and the `height` attribute.
+
+### Fixed
+- HTML table rows and cells with `display: none` are not shown.
+
 ## [0.9.2] - 2027-01-01
 
 ### Changed
