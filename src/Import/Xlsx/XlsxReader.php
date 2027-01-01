@@ -256,20 +256,23 @@ final class XlsxReader
     {
         $this->formats ??= $this->readFormats();
         $number = (float) $value;
+        if (!is_finite($number)) {
+            return $value;
+        }
         $format = $style === '' ? '' : $this->formats[(int) $style] ?? '';
 
         if (str_starts_with($format, 'percent')) {
             return number_format($number * 100, (int) substr($format, 7), '.', '') . '%';
         }
         // The last day is 9999-12-31
-        if ($format !== '' && $number >= 0 && $number < 2_958_466) {
+        if ($format !== '' && $number >= 0 && $number < 2_958_466 - ($this->uses1904 ? 1462 : 0)) {
             return $this->formatDate($number, $format);
         }
 
         // Binary fractions like 0.30000000000000004 are written in full
         return preg_match('/^-?\d+$/D', $value) === 1
             ? $value
-            : str_replace(localeconv()['decimal_point'], '.', sprintf('%.15G', $number));
+            : str_replace([localeconv()['decimal_point'], '.0E'], ['.', 'E'], sprintf('%.15G', $number));
     }
 
     private function formatDate(float $number, string $format): string

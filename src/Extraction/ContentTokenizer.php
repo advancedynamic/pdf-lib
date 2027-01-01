@@ -31,6 +31,8 @@ final class ContentTokenizer
 
     private int $valueCount = 0;
 
+    private bool $hasMalformedNumbers = false;
+
     public function __construct(
         private readonly string $data,
     ) {
@@ -71,6 +73,14 @@ final class ContentTokenizer
     public function getOperands(): array
     {
         return $this->operands;
+    }
+
+    /**
+     * Check if a number so far was not written as PDF asks for it, such as "1e5" or "--5".
+     */
+    public function hasMalformedNumbers(): bool
+    {
+        return $this->hasMalformedNumbers;
     }
 
     /**
@@ -164,6 +174,10 @@ final class ContentTokenizer
 
     private function parseNumber(string $token): int|float
     {
+        if (preg_match('/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/D', $token) !== 1) {
+            $this->hasMalformedNumbers = true;
+        }
+
         // Malformed numbers such as "--5" or "1.2.3" are read up to the first problem.
         if (preg_match('/^([+-]*)(\d*)(\.\d*)?/', $token, $match) !== 1) {
             return 0;

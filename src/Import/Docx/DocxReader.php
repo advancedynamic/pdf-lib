@@ -124,7 +124,7 @@ final class DocxReader
                 $levels[$index] = [
                     'format' => self::value($level, 'numFmt') ?? 'decimal',
                     'text' => self::value($level, 'lvlText') ?? '',
-                    'start' => (int) (self::value($level, 'start') ?? 1),
+                    'start' => self::readStart(self::value($level, 'start') ?? '1'),
                     'left' => $left === '' ? 36.0 * ($index + 1) : (float) $left / 20,
                 ];
             }
@@ -137,7 +137,7 @@ final class DocxReader
                 $index = (int) self::attribute($override, 'ilvl');
                 $start = self::value($override, 'startOverride');
                 if (isset($levels[$index]) && $start !== null) {
-                    $levels[$index]['start'] = (int) $start;
+                    $levels[$index]['start'] = self::readStart($start);
                 }
             }
             $this->numbering[self::attribute($node, 'numId')] = $levels;
@@ -422,10 +422,7 @@ final class DocxReader
         if ($text === '') {
             return;
         }
-        $this->textBytes += strlen($text);
-        if ($this->textBytes > $this->limits->maxTextBytes) {
-            throw new ConversionException('The document has too much text, see OfficeLimits');
-        }
+        $this->countText($text);
 
         $span = new HtmlElement('span');
         foreach ($style as $property => $value) {
@@ -728,6 +725,22 @@ final class DocxReader
     }
 
     /**
+     * Read the first number of a list, which is a 32-bit number. Larger ones could not be counted up.
+     */
+    private static function readStart(string $value): int
+    {
+        return max(-2147483648, min(2147483647, (int) $value));
+    }
+
+    private function countText(string $text): void
+    {
+        $this->textBytes += strlen($text);
+        if ($this->textBytes > $this->limits->maxTextBytes) {
+            throw new ConversionException('The document has too much text, see OfficeLimits');
+        }
+    }
+
+    /**
      * Get the number or bullet of a paragraph and set its indent.
      *
      * @param array<string, string> $style
@@ -759,7 +772,9 @@ final class DocxReader
             return "\u{2022}";
         }
 
-        return preg_replace_callback('/%([1-9])/', static function (array $match) use ($levels, $counters): string {
+        // A long pattern is repeated in each paragraph, so it counts like text.
+        $this->countText($levels[$level]['text']);
+        $marker = (string) preg_replace_callback('/%([1-9])/', static function (array $match) use ($levels, $counters): string {
             $index = (int) $match[1] - 1;
             $number = $counters[$index] ?? $levels[$index]['start'] ?? 1;
             $type = match ($levels[$index]['format'] ?? '') {
@@ -773,6 +788,9 @@ final class DocxReader
 
             return rtrim(LayoutEngine::formatMarker($type, $number), '.');
         }, $levels[$level]['text']);
+        $this->countText($marker);
+
+        return $marker;
     }
 
     private static function getSymbol(DOMElement $node): string
