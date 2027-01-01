@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PdfLib\Tests\Html;
 
+use PdfLib\Extraction\TextExtractor;
 use PdfLib\Html\ConversionException;
 use PdfLib\Html\HtmlConverter;
 use PdfLib\Html\HtmlElement;
@@ -164,13 +165,99 @@ final class HtmlLayoutTest extends TestCase
         self::assertLessThan($start + 20, $x("<table>$row</table>"));
         self::assertEqualsWithDelta($start + 495 / 2, $x("<table width=\"100%\">$row</table>"), 3);
         self::assertEqualsWithDelta($start + 100, $x("<table style=\"width: 200pt\">$row</table>"), 3);
-        self::assertEqualsWithDelta($start + 100, $x('<table><tr><td width="100pt">A</td><td>B</td></tr></table>'), 3);
+        self::assertEqualsWithDelta($start + 100, $x('<table><tr><td width="100pt">A</td><td>B</td></tr></table>'), 4);
         // One half has to be as wide as the other.
         $long = str_repeat('m', 20);
         self::assertGreaterThan(150, $x("<table><tr><td style=\"width: 50%\">A</td><td>B</td></tr><tr><td>A</td><td>$long</td></tr></table>") - $start);
         // Inside another table as well
         self::assertLessThan($start + 30, $x("<table><tr><td><table><tr><td>A</td></tr></table></td><td>B</td></tr></table>"));
         self::assertGreaterThan($start + 100, $x('<table><tr><td><div style="width: 100pt">A</div></td><td>B</td></tr></table>'));
+    }
+
+    /**
+     * @param array{float, float, float, float} $expected Left and upper edge of the first cell, and the distances to the next ones
+     */
+    #[DataProvider('provideTableSpacing')]
+    public function testSpaceBetweenCells(string $attributes, array $expected): void
+    {
+        $row = '<tr><td bgcolor="#ff0000" width="100pt">A</td><td bgcolor="#ff0000" width="100pt">B</td></tr>';
+        $content = self::convert("<table $attributes>$row$row</table>")->getPages()[0]?->getRenderedContent() ?? '';
+
+        self::assertSame(4, preg_match_all('/^1\.0000 0\.0000 0\.0000 rg\n([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) re\nf/m', $content, $match));
+        [$x, $y, $width, $height] = [1, 2, 3, 4];
+        self::assertEqualsWithDelta($expected[0], (float) $match[$x][0] - 50, 0.01);
+        self::assertEqualsWithDelta($expected[1], 792 - (float) $match[$y][0] - (float) $match[$height][0], 0.01);
+        self::assertEqualsWithDelta($expected[2], (float) $match[$x][1] - (float) $match[$x][0] - (float) $match[$width][0], 0.01);
+        self::assertEqualsWithDelta($expected[3], (float) $match[$y][0] - (float) $match[$y][2] - (float) $match[$height][2], 0.01);
+    }
+
+    /**
+     * @return array<string, array{string, array{float, float, float, float}}>
+     */
+    public static function provideTableSpacing(): array
+    {
+        return [
+            'default' => ['', [1.5, 1.5, 1.5, 1.5]],
+            'cellspacing 0' => ['cellspacing="0"', [0.0, 0.0, 0.0, 0.0]],
+            'cellspacing' => ['cellspacing="8"', [6.0, 6.0, 6.0, 6.0]],
+            'style wins over the attribute' => ['cellspacing="8" style="border-spacing: 4pt"', [4.0, 4.0, 4.0, 4.0]],
+            'two values' => ['style="border-spacing: 4pt 10pt"', [4.0, 10.0, 4.0, 10.0]],
+            'collapsed' => ['cellspacing="8" style="border-collapse: collapse"', [0.0, 0.0, 0.0, 0.0]],
+            'frame and padding' => ['cellspacing="0" style="border: 2pt solid #00f; padding: 3pt"', [5.0, 5.0, 0.0, 0.0]],
+            'unusable value' => ['style="border-spacing: wide"', [0.0, 0.0, 0.0, 0.0]],
+        ];
+    }
+
+    public function testSeparateBordersAreInsideOfTheirBoxes(): void
+    {
+        $content = self::convert(
+            '<table width="200pt" cellspacing="0" style="border: 4pt solid #00f"><tr><td style="border: 2pt solid #f00">A</td></tr></table>',
+        )->getPages()[0]?->getRenderedContent() ?? '';
+
+        preg_match('/0\.0000 0\.0000 1\.0000 RG\n([\d.]+) [\d.]+ ([\d.]+) [\d.]+ re/', $content, $frame);
+        preg_match('/1\.0000 0\.0000 0\.0000 RG\n([\d.]+) [\d.]+ ([\d.]+) [\d.]+ re/', $content, $cell);
+        self::assertSame(['52.0000', '196.0000'], array_slice($frame, 1), $content);
+        self::assertSame(['55.0000', '190.0000'], array_slice($cell, 1), $content);
+    }
+
+    public function testNeighboringCellsAreReadAsSeparateWords(): void
+    {
+        $pdf = self::convert('<table><tr><td>Name</td><td>Test</td></tr></table>')->render();
+
+        self::assertMatchesRegularExpression('/^Name\s+Test$/', trim(TextExtractor::fromString($pdf)->extractText(0)));
+    }
+
+    public function testCellOverSeveralColumnsIncludesTheSpaceBetweenThem(): void
+    {
+        $x = static fn(string $cell): float => DrawnText::find(
+            self::convert("<table cellspacing=\"40\"><tr><td>a</td><td>B</td></tr><tr>$cell</tr></table>"),
+            'B',
+        )->x;
+
+        // The text fits into the space, so no column becomes wider.
+        self::assertSame($x('<td>a</td><td>a</td>'), $x('<td colspan="2">wide</td>'));
+    }
+
+    public function testTooMuchSpaceDoesNotPushCellsOffThePage(): void
+    {
+        $cells = '';
+        for ($i = 0; $i < 30; $i++) {
+            $cells .= "<td>c$i</td>";
+        }
+        foreach (DrawnText::read(self::convert("<table cellspacing=\"100\"><tr>$cells</tr></table>"))[0] as $text) {
+            self::assertLessThan(545, $text->x);
+        }
+    }
+
+    public function testSpaceAfterATableDoesNotAddAPage(): void
+    {
+        // The page has room for 742 points.
+        foreach (['', 'style="border: 1px solid #000"'] as $attributes) {
+            for ($height = 735; $height <= 743; $height += 0.5) {
+                $pages = self::convert("<p style=\"margin: 0\"></p><table $attributes><tr style=\"height: {$height}pt\"><td>x</td></tr></table>")->getPages();
+                self::assertCount(1, $pages, "$height $attributes");
+            }
+        }
     }
 
     public function testLinesOfANarrowTableAreNotBroken(): void

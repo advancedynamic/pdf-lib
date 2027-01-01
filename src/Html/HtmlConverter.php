@@ -446,7 +446,8 @@ class HtmlConverter
                 'margin-bottom' => '4pt',
             ],
             'table' => [
-                'border-collapse' => 'collapse',
+                'border-collapse' => 'separate',
+                'border-spacing' => '2px',
                 'margin-bottom' => '10pt',
             ],
             'th' => [

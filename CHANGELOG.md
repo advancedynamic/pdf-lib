@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.9.2] - 2027-01-01
+
+### Changed
+- HTML table cells have a space of 2 pixels between them, like in browsers, unless the document sets `border-collapse: collapse`, `border-spacing` or the `cellspacing` attribute. Borders of separate cells take up room inside the cell, and the padding of such a table is used.
+
+### Fixed
+- Text in neighboring HTML table cells without padding was read and copied as one word, because nothing separated the cells.
+
 ## [0.9.1] - 2027-01-01
 
 ### Changed
