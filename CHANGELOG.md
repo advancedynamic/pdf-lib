@@ -4,7 +4,9 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
-Read the section [Breaking changes](#breaking-changes) before you upgrade.
+## [0.9.0] - 2027-01-01
+
+First tagged release, published on Packagist as `advancedynamic/pdf-lib`. If you used an earlier copy of the repository, read the section [Breaking changes](#breaking-changes) first.
 
 ### Added
 
