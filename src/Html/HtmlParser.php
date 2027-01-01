@@ -47,9 +47,6 @@ class HtmlParser
             'inherit', 'initial',
         ],
         'transform' => ['none'],
-        'opacity' => ['1', '100%'],
-        'border-radius' => ['0', '0px'],
-        'letter-spacing' => ['normal', '0', '0px'],
         'word-spacing' => ['normal', '0', '0px'],
         'box-shadow' => ['none'],
         'background-image' => ['none'],
@@ -492,7 +489,12 @@ class HtmlParser
             if (in_array($value, self::UNSUPPORTED[$property], true) || ($tagName === 'img' && $property === 'max-width')) {
                 continue;
             }
-            $name = in_array($property, ['display', 'position'], true) ? "$property: " . mb_strimwidth(mb_scrub($value, 'UTF-8'), 0, 30) : $property;
+            if ($property === 'transform' && Transform::parse($value, 1.0, 1.0, 1.0, 1.0) !== null) {
+                continue;
+            }
+            $name = in_array($property, ['display', 'position', 'transform'], true)
+                ? "$property: " . mb_strimwidth(mb_scrub($value, 'UTF-8'), 0, 30)
+                : $property;
             if (count($this->unsupported) < 30) {
                 $this->unsupported[$name] = true;
             }

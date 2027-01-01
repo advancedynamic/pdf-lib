@@ -323,14 +323,14 @@ final class HtmlPageTest extends TestCase
         $converter = HtmlConverter::create();
         $converter->convert(
             '<style>@page{size:A4;margin:1cm} a:hover{color:red} a[href]{color:red} .x{float:left;color:red} @page :first{margin:0}</style>'
-            . '<p class="x" style="opacity:.5;letter-spacing:0">a</p><p style="position:absolute;width:calc(100% - 1px)">b</p>',
+            . '<p class="x" style="box-shadow:0 0 2px #000;letter-spacing:1px;opacity:.5;transform:rotate(1deg)">a</p><p style="transform:spin(1deg)">c</p><p style="position:absolute;width:calc(100% - 1px)">b</p>',
         );
         $warnings = implode("\n", $converter->getWarnings());
 
-        foreach (['float', 'opacity', 'position: absolute', 'calc()', 'a[href]', '@page :first'] as $name) {
+        foreach (['float', 'box-shadow', 'transform: spin(1deg)', 'position: absolute', 'calc()', 'a[href]', '@page :first'] as $name) {
             self::assertStringContainsString($name, $warnings);
         }
-        foreach (['hover', 'letter-spacing', 'color'] as $name) {
+        foreach (['hover', 'letter-spacing', 'color', 'opacity', 'rotate'] as $name) {
             self::assertStringNotContainsString($name, $warnings);
         }
 

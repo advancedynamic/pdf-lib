@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PdfLib\Html;
 
+use PdfLib\Content\ContentStream;
 use PdfLib\Color\RgbColor;
 use PdfLib\Content\Image\Image;
 use PdfLib\Content\Text\TextStyle;
@@ -49,6 +50,57 @@ final class LayoutRenderer
     }
 
     public function renderElement(Page $page, LayoutElement $element): void
+    {
+        $transform = $element->getTransform();
+        $clip = $element->getExtraValue('clip');
+        if ($element->getOpacity() >= 1 && $transform === null && !is_array($clip)) {
+            $this->drawElement($page, $element);
+            return;
+        }
+
+        $stream = $page->getContentStream();
+        $stream->saveState();
+        if ($element->getOpacity() < 1) {
+            $page->applyOpacity($element->getOpacity());
+        }
+        if ($transform !== null) {
+            $stream->transform(...Transform::moveTo($transform, $element->getX(), $element->getY()));
+        }
+        if (is_array($clip)) {
+            [$x, $y, $width, $height, $radii] = $clip;
+            self::addRoundedPath($stream, $element->getX() + $x, $element->getY() + $y, $width, $height, $radii);
+            $stream->clip()->endPath();
+        }
+        $this->drawElement($page, $element);
+        $stream->restoreState();
+    }
+
+    /**
+     * Add a rectangle with round corners to the current path.
+     *
+     * @param list<float> $radii Radii from the upper left corner, clockwise
+     */
+    private static function addRoundedPath(ContentStream $stream, float $x, float $y, float $width, float $height, array $radii): void
+    {
+        [$upperLeft, $upperRight, $lowerRight, $lowerLeft] = $radii;
+        $right = $x + $width;
+        $top = $y + $height;
+        // Distance of the control points from a corner, for a curve close to a circle
+        $k = 1 - 0.5523;
+
+        $stream->moveTo($x + $upperLeft, $top)
+            ->lineTo($right - $upperRight, $top)
+            ->curveTo($right - $k * $upperRight, $top, $right, $top - $k * $upperRight, $right, $top - $upperRight)
+            ->lineTo($right, $y + $lowerRight)
+            ->curveTo($right, $y + $k * $lowerRight, $right - $k * $lowerRight, $y, $right - $lowerRight, $y)
+            ->lineTo($x + $lowerLeft, $y)
+            ->curveTo($x + $k * $lowerLeft, $y, $x, $y + $k * $lowerLeft, $x, $y + $lowerLeft)
+            ->lineTo($x, $top - $upperLeft)
+            ->curveTo($x, $top - $k * $upperLeft, $x + $k * $upperLeft, $top, $x + $upperLeft, $top)
+            ->closePath();
+    }
+
+    private function drawElement(Page $page, LayoutElement $element): void
     {
         switch ($element->getType()) {
             case 'text':
@@ -102,14 +154,36 @@ final class LayoutRenderer
         // Documents may come from anywhere, so schemes that open files or run code are left out.
         if (preg_match('/^(?:https?|mailto|tel):./i', $uri) === 1) {
             $descent = $element->getType() === 'text' ? $element->getHeight() * 0.25 : 0.0;
-            $page->addLink(
-                $element->getX(),
-                $element->getY() - $descent,
-                $element->getWidth(),
-                $element->getHeight() + $descent,
-                $uri,
-            );
+            [$x, $y, $width, $height] = self::getArea($element, $descent);
+            if ($width > 0 && $height > 0) {
+                $page->addLink($x, $y, $width, $height, $uri);
+            }
         }
+    }
+
+    /**
+     * Get the rectangle around an element after its transformations.
+     *
+     * @return array{float, float, float, float}
+     */
+    private static function getArea(LayoutElement $element, float $descent): array
+    {
+        $left = $element->getX();
+        $bottom = $element->getY() - $descent;
+        $right = $left + $element->getWidth();
+        $top = $element->getY() + $element->getHeight();
+        $corners = [[$left, $bottom], [$right, $bottom], [$right, $top], [$left, $top]];
+        $transform = $element->getTransform();
+        if ($transform !== null) {
+            [$a, $b, $c, $d, $e, $f] = Transform::moveTo($transform, $element->getX(), $element->getY());
+            foreach ($corners as $index => [$x, $y]) {
+                $corners[$index] = [$a * $x + $c * $y + $e, $b * $x + $d * $y + $f];
+            }
+        }
+        $xs = array_column($corners, 0);
+        $ys = array_column($corners, 1);
+
+        return [min($xs), min($ys), max($xs) - min($xs), max($ys) - min($ys)];
     }
 
     private function renderText(Page $page, LayoutElement $element): void
@@ -129,6 +203,11 @@ final class LayoutRenderer
             $style = $style->withStrikethrough(true, $color);
         }
 
+        $spacing = $element->getExtraValue('letterSpacing');
+        if (is_float($spacing)) {
+            $style = $style->withCharacterSpacing($spacing);
+        }
+
         $page->addText($element->getContent(), $element->getX(), $element->getY(), $style);
     }
 
@@ -137,6 +216,20 @@ final class LayoutRenderer
         $background = $element->getBackgroundColor();
         $border = $element->getBorderColor();
         if ($background === null && $border === null) {
+            return;
+        }
+
+        $radii = $element->getExtraValue('radii');
+        if (is_array($radii) && count($radii) === 4 && array_sum($radii) > 0) {
+            /** @var list<float> $radii */
+            $stream = $page->getContentStream()->saveState();
+            self::addRoundedPath($stream, $element->getX(), $element->getY(), $element->getWidth(), $element->getHeight(), $radii);
+            if ($background !== null) {
+                $stream->setFillColor(new RgbColor(...$background))->fill();
+            } else {
+                $stream->setStrokeColor(new RgbColor(...$border))->setLineWidth($element->getLineWidth())->stroke();
+            }
+            $stream->restoreState();
             return;
         }
 

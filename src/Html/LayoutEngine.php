@@ -19,7 +19,8 @@ use PdfLib\Page\PageSize;
  * @phpstan-type TableCells array<int, list<array{column: int, columns: int, rows: int, style: ComputedStyle,
  *     children: list<HtmlElement>, background: array{float, float, float}|null,
  *     borders: array<string, array{float, array{float, float, float}}>,
- *     padding: array<string, float>, align: string, width: string, height: float}>>
+ *     padding: array<string, float>, align: string, width: string, height: float,
+ *     radii: list<array{float, bool}>}>>
  * @phpstan-type TableSpacing array{separate: bool, horizontal: float, vertical: float, top: float, right: float, bottom: float, left: float}
  * @phpstan-type TableGrid array{TableCells, list<float>, int, TableSpacing, int}
  */
@@ -493,9 +494,17 @@ class LayoutEngine
         }
 
         $this->pendingMargin = max($this->pendingMargin, $length('margin-top'));
+        $opacity = self::parseOpacity($css['opacity'] ?? '');
+        $isTransformed = !in_array(strtolower(trim($css['transform'] ?? 'none')), ['none', ''], true);
+        if ($isTransformed) {
+            $this->applyMargin();
+        }
+        $effectStart = $this->canvas->mark();
+        $effectTop = $this->y;
+        $radii = self::getRadii($css, $style);
 
         if ($grid !== null) {
-            $this->layoutTable($element, $grid, $style, $x + $left, $available, $background, $borders);
+            $this->layoutTable($element, $grid, $style, $x + $left, $available, $background, $borders, $radii);
         } else {
             $box = null;
             $paddingTop = $length('padding-top') + ($borders['top'][0] ?? 0.0);
@@ -508,7 +517,7 @@ class LayoutEngine
             }
             $top = $this->y;
             if ($isDecorated) {
-                $box = new BoxDecoration($x + $left, $top, $available, $background, $borders);
+                $box = new BoxDecoration($x + $left, $top, $available, $background, $borders, $radii);
                 $this->canvas->addDecoration($box);
                 $this->keepFrom ??= $top;
             }
@@ -545,6 +554,25 @@ class LayoutEngine
             }
             if ($element->isHeading()) {
                 $this->keepFrom = $top;
+            }
+        }
+
+        if ($isTransformed || $opacity < 1) {
+            $boxHeight = $this->y - $effectTop;
+            $matrix = $isTransformed
+                ? Transform::parse($css['transform'] ?? '', $available, $boxHeight, $style->fontSize, $style->rootSize)
+                : null;
+            [$originX, $originY] = Transform::parseOrigin($css['transform-origin'] ?? '', $available, $boxHeight, $style->fontSize, $style->rootSize);
+            $this->canvas->addEffect(
+                $effectStart,
+                $this->canvas->mark(),
+                $opacity,
+                $matrix,
+                $x + $left + $originX,
+                $effectTop + $originY,
+            );
+            if ($matrix !== null) {
+                $this->canvas->keepTogether($effectTop, $this->y);
             }
         }
 
@@ -616,12 +644,20 @@ class LayoutEngine
 
             foreach ($line->segments as $segment) {
                 array_push($elements, ...self::createSegment($segment, $offset, $baseline));
+                $run = $segment['run'];
+                if ($run->box?->isText === true && $run->box->canvas !== null) {
+                    // The box reaches over the edges of the line, but must not be cut from it at the end of a page.
+                    $boxTop = $top + $line->getBoxTop($run, $run->box);
+                    foreach ($run->box->canvas->getElements($offset + $segment['x'], 0.0) as $element) {
+                        $elements[] = $element->setY($boxTop - $element->getY());
+                    }
+                }
             }
             $height = min($line->getHeight(), $this->contentHeight);
             $this->canvas->addAtom($top, $top + $height, $elements);
             $hasBoxes = false;
             foreach ($line->segments as ['run' => $run, 'x' => $start]) {
-                if ($run->box?->canvas !== null) {
+                if ($run->box?->canvas !== null && !$run->box->isText) {
                     $hasBoxes = true;
                     // A box that is higher than a page continues on the next one.
                     $height = $line->getHeight();
@@ -726,8 +762,77 @@ class LayoutEngine
                 continue;
             }
 
+            $badge = $this->hasInlineFrame($css, $child) ? $this->createFramedRun($element, $css, $style, $child, $width, $measure) : null;
+            if ($badge !== null) {
+                $runs[] = $badge;
+                $space = false;
+                continue;
+            }
+
             $this->collectRuns($this->getChildren($element, $child), $child, $width, $runs, $space, $measure);
         }
+    }
+
+    /**
+     * Check if inline text needs a box around it.
+     *
+     * @param array<string, string> $css
+     */
+    private function hasInlineFrame(array $css, ComputedStyle $style): bool
+    {
+        $horizontal = self::getSpace($css, $style, ['margin-left', 'margin-right', 'padding-left', 'padding-right'], 0.0);
+        $vertical = self::getSpace($css, $style, ['padding-top', 'padding-bottom'], 0.0);
+        $hasBackground = CssColor::parse($css['background-color'] ?? '') !== null;
+
+        return $horizontal > 0 || $this->getBorders($css, $style) !== []
+            || ($hasBackground && ($vertical > 0 || self::getRadii($css, $style) !== []));
+    }
+
+    /**
+     * Layout inline text with padding, borders or round corners, if it fits on one line.
+     *
+     * @param array<string, string> $css
+     */
+    private function createFramedRun(
+        HtmlElement $element,
+        array $css,
+        ComputedStyle $parent,
+        ComputedStyle $style,
+        float $width,
+        bool $measure,
+    ): ?TextRun {
+        [$minimum, $maximum] = $this->measureBlock($element, $parent, $width);
+        if ($maximum + 0.01 > $width || $style->preservesSpaces() || self::hasLineBreak($element)) {
+            return null;
+        }
+        if ($measure) {
+            return $this->createRun('', $style, new InlineBox($minimum, $maximum));
+        }
+
+        // The box is as high as the letters. Neither it nor its padding make the line higher.
+        $id = spl_object_id($element);
+        $declarations = $this->getCss($element);
+        $this->cssCache[$id] = array_replace($declarations, ['line-height' => '1.15', 'margin-top' => '0', 'margin-bottom' => '0']);
+        $outside = clone $parent;
+        $outside->background = null;
+        $outside->rise -= $style->rise;
+        $margins = self::getSpace($css, $style, ['margin-left', 'margin-right'], $width);
+        $outer = $maximum + 0.01;
+        [$canvas, $height, $baseline] = $this->layoutSeparately($element, $outside, $outer, max(0.0, $outer - $margins));
+        $this->cssCache[$id] = $declarations;
+
+        return $this->createRun('', $style, new InlineBox($minimum, $outer, $height, $baseline, '', $canvas, true));
+    }
+
+    private static function hasLineBreak(HtmlElement $element): bool
+    {
+        foreach ($element->getChildren() as $child) {
+            if ($child->getTagName() === 'br' || self::hasLineBreak($child)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -804,6 +909,33 @@ class LayoutEngine
             && strtolower(trim($css['box-sizing'] ?? '')) !== 'border-box';
 
         return $isContent ? $width + $this->getFrameWidth($css, $style) : $width;
+    }
+
+    private static function parseOpacity(string $value): float
+    {
+        $value = trim($value);
+        $number = str_ends_with($value, '%') ? substr($value, 0, -1) : $value;
+
+        return is_numeric($number) ? max(0.0, min(1.0, (float) $number / ($number === $value ? 1 : 100))) : 1.0;
+    }
+
+    /**
+     * @param array<string, string> $css
+     * @return list<array{float, bool}> Radius by corner and whether it is a part of the size, empty without round corners
+     */
+    private static function getRadii(array $css, ComputedStyle $style): array
+    {
+        $radii = [];
+        $isRound = false;
+        foreach (['top-left', 'top-right', 'bottom-right', 'bottom-left'] as $corner) {
+            $value = explode(' ', trim($css["border-$corner-radius"] ?? '0'))[0];
+            $isPart = str_ends_with($value, '%');
+            $radius = max(0.0, Css::length($value, $style->fontSize, $style->rootSize, 1.0) ?? 0.0);
+            $isRound = $isRound || $radius > 0;
+            $radii[] = [$radius, $isPart];
+        }
+
+        return $isRound ? $radii : [];
     }
 
     /**
@@ -910,6 +1042,7 @@ class LayoutEngine
             $style->rise,
             $style->preservesSpaces(),
             box: $box,
+            letterSpacing: $style->letterSpacing,
         );
     }
 
@@ -966,6 +1099,9 @@ class LayoutEngine
         if ($run->href !== null) {
             $element->setExtra('href', $run->href);
         }
+        if ($run->letterSpacing !== 0.0) {
+            $element->setExtra('letterSpacing', $run->letterSpacing);
+        }
 
         return $element;
     }
@@ -976,6 +1112,7 @@ class LayoutEngine
      * @param TableGrid $grid
      * @param array{float, float, float}|null $background
      * @param array<string, array{float, array{float, float, float}}> $borders
+     * @param list<array{float, bool}> $radii
      */
     private function layoutTable(
         HtmlElement $element,
@@ -985,6 +1122,7 @@ class LayoutEngine
         float $width,
         ?array $background,
         array $borders,
+        array $radii,
     ): void {
         if (++$this->tableDepth > self::MAX_NESTED_TABLES) {
             throw new ConversionException('More than ' . self::MAX_NESTED_TABLES . ' tables are nested');
@@ -1024,6 +1162,7 @@ class LayoutEngine
                 max(0.0, $tableWidth - $left - $inset($borders, 'right')),
                 $background,
                 $borders,
+                $isSeparate ? $radii : [],
             );
             $this->canvas->addDecoration($box);
         }
@@ -1064,6 +1203,7 @@ class LayoutEngine
                     max(0.0, $cellWidth - $left - $inset($cell['borders'], 'right')),
                     $cell['background'],
                     $cell['borders'],
+                    $isSeparate ? $cell['radii'] : [],
                 );
                 $this->canvas->addDecoration($decoration);
 
@@ -1337,6 +1477,7 @@ class LayoutEngine
                     'children' => $cell !== null ? $this->getChildren($cell, $style) : $this->completeTables($content),
                     'background' => CssColor::parse($css['background-color'] ?? '') ?? $rowBackground,
                     'borders' => $borders,
+                    'radii' => self::getRadii($css, $style),
                     'padding' => $padding,
                     'align' => in_array($align, ['middle', 'bottom'], true) ? $align : 'top',
                     'width' => $css['width'] ?? self::pixels($cell?->getAttribute('width')),

@@ -18,6 +18,7 @@ final class InlineBox
      * @param float $ascent Distance from the top to the line on which the box stands
      * @param string $align Value of vertical-align
      * @param Canvas|null $canvas Content, null if the box is only measured
+     * @param bool $isText Whether the line is only as high as its text
      */
     public function __construct(
         public readonly float $minimumWidth,
@@ -26,5 +27,6 @@ final class InlineBox
         public readonly float $ascent = 0.0,
         public readonly string $align = 'baseline',
         public readonly ?Canvas $canvas = null,
+        public readonly bool $isText = false,
     ) {}
 }
