@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.11.0] - 2027-01-01
+
 ### Added
 - HTML: `transform`, `transform-origin`, `opacity`, `border-radius` and `letter-spacing`.
 - HTML: margin, padding, borders and round corners of inline text that fits on one line, for example for badges.
