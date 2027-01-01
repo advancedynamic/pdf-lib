@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.13.0] - 2027-01-01
+
 ### Added
 - HTML: `float` and `clear`. Lines, tables and blocks with `overflow: hidden` are placed next to the floats.
 - HTML: `position: absolute`, relative to the nearest positioned block or to the page.
