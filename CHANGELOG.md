@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+- HTML: `transform`, `transform-origin`, `opacity`, `border-radius` and `letter-spacing`.
+- HTML: margin, padding, borders and round corners of inline text that fits on one line, for example for badges.
+
 ## [0.10.0] - 2027-01-01
 
 ### Added
@@ -15,8 +19,6 @@ All notable changes to this project are documented in this file. The format foll
 - HTML: `::before` and `::after` with text, `attr()`, and in fixed elements `counter(page)` and `counter(pages)`.
 - HTML: `:first-child`, `:last-child`, `:only-child`, `:nth-child()`, `:nth-last-child()` and the same for `of-type`.
 - HTML: the `<thead>` of a table is repeated on each page on which the table continues.
-- HTML: `transform`, `transform-origin`, `opacity`, `border-radius` and `letter-spacing`.
-- HTML: margin, padding, borders and round corners of inline text that fits on one line, for example for badges.
 
 ### Changed
 - `HtmlConverter::getWarnings()` also names CSS that has no effect.
