@@ -48,6 +48,7 @@ class HtmlConverter
     private string $defaultFontFamily = 'Helvetica';
     private float $defaultFontSize = 12;
     private string $defaultEncoding = 'UTF-8';
+    private string $mediaType = 'print';
 
     private int $maxPages = 2000;
 
@@ -152,7 +153,7 @@ class HtmlConverter
      */
     private function convertHtml(string $html, string $encoding, ?string $baseUrl, array $imageDirectories): PdfDocument
     {
-        $parser = new HtmlParser($html, $encoding);
+        $parser = new HtmlParser($html, $encoding, $this->mediaType);
         $elements = $parser->parse();
         $images = new ImageLoader($imageDirectories, $baseUrl, $this->allowRemoteImages ? $this->fetcher : null);
 
@@ -369,6 +370,24 @@ class HtmlConverter
     public function setEncoding(string $encoding): self
     {
         $this->defaultEncoding = $encoding;
+
+        return $this;
+    }
+
+    /**
+     * Set the media type for "@media" rules and style elements with a media attribute.
+     *
+     * The default is "print". With "screen", rules for print are ignored, like
+     * dompdf does by default. Rules for all media always apply. Conditions such as
+     * "(max-width: 600px)" are never met for other types than "print".
+     */
+    public function setMediaType(string $type): self
+    {
+        $type = strtolower(trim($type));
+        if (preg_match('/^[a-z]+$/D', $type) !== 1 || in_array($type, ['all', 'not', 'only', 'and'], true)) {
+            throw new \InvalidArgumentException('The media type must be a word such as "print" or "screen"');
+        }
+        $this->mediaType = $type;
 
         return $this;
     }

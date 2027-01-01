@@ -75,12 +75,13 @@ class HtmlParser
 
     /**
      * @param string $encoding Encoding for HTML that has no byte order mark or charset declaration
+     * @param string $media Media type for "@media" rules
      */
-    public function __construct(string $html, string $encoding = 'UTF-8')
+    public function __construct(string $html, string $encoding = 'UTF-8', private readonly string $media = 'print')
     {
         $this->html = $html;
         $this->encoding = $encoding;
-        $this->styleSheet = new StyleSheet();
+        $this->styleSheet = new StyleSheet($this->media);
     }
 
     /**
@@ -95,7 +96,7 @@ class HtmlParser
             throw new ConversionException('The HTML is larger than ' . self::MAX_BYTES . ' bytes');
         }
 
-        $this->styleSheet = new StyleSheet();
+        $this->styleSheet = new StyleSheet($this->media);
         $this->count = $this->textBytes = 0;
         $this->rootStyles = $this->pageStyles = $this->unsupported = $this->warnings = [];
 
@@ -119,7 +120,7 @@ class HtmlParser
         foreach ($dom->getElementsByTagName('style') as $style) {
             $css = mb_decode_numericentity($style->textContent, [0x80, 0x10FFFF, 0, 0x1FFFFF], 'UTF-8');
             $this->findFunctions($css);
-            $this->styleSheet->add($css);
+            $this->styleSheet->add($css, $style->getAttribute('media'));
         }
 
         $root = $dom->documentElement;
@@ -141,7 +142,7 @@ class HtmlParser
         if ($this->styleSheet->getIgnored() !== []) {
             $this->warnings[] = 'CSS rules without effect: ' . implode(', ', $this->styleSheet->getIgnored());
         }
-        $this->styleSheet = new StyleSheet();
+        $this->styleSheet = new StyleSheet($this->media);
 
         return $elements;
     }

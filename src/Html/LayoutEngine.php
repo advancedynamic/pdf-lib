@@ -17,8 +17,8 @@ use PdfLib\Page\PageSize;
  * normal blocks.
  *
  * @phpstan-type TableCells array<int, list<array{column: int, columns: int, rows: int, style: ComputedStyle,
- *     children: list<HtmlElement>, background: array{float, float, float}|null,
- *     borders: array<string, array{float, array{float, float, float}}>,
+ *     children: list<HtmlElement>, background: array{0: float, 1: float, 2: float, 3?: float}|null,
+ *     borders: array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}>,
  *     padding: array<string, float>, align: string, width: string, height: float,
  *     radii: list<array{float, bool}>}>>
  * @phpstan-type TableSpacing array{separate: bool, horizontal: float, vertical: float, top: float, right: float, bottom: float, left: float}
@@ -30,6 +30,7 @@ class LayoutEngine
     private const MAX_NESTED_TABLES = 20;
     private const MINIMUM_WIDTH = 24.0;
     private const MAX_REPEATED = 500_000;
+    private const MAX_SHARED_BORDERS = 200_000;
 
     private PageSize $pageSize;
     private float $marginTop;
@@ -745,7 +746,7 @@ class LayoutEngine
                 continue;
             }
             $child = $style->derive($tag, $css, $this->getHref($element), $this->getMaxFontSize());
-            $child->background = CssColor::parse($css['background-color'] ?? '') ?? $style->background;
+            $child->background = CssColor::over(CssColor::parse($css['background-color'] ?? ''), $style->background);
 
             if ($tag === 'img') {
                 $run = $this->createImageRun($element, $css, $child, $width);
@@ -1110,8 +1111,8 @@ class LayoutEngine
      * Layout a table.
      *
      * @param TableGrid $grid
-     * @param array{float, float, float}|null $background
-     * @param array<string, array{float, array{float, float, float}}> $borders
+     * @param array{0: float, 1: float, 2: float, 3?: float}|null $background
+     * @param array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}> $borders
      * @param list<array{float, bool}> $radii
      */
     private function layoutTable(
@@ -1151,6 +1152,9 @@ class LayoutEngine
         // Borders are drawn on the edge of a box. Separate ones belong inside of it.
         $isSeparate = $spacing['separate'];
         $inset = static fn(array $borders, string $side): float => $isSeparate ? ($borders[$side][0] ?? 0.0) / 2 : 0.0;
+        if (!$isSeparate) {
+            $borders = self::removeCoveredBorders($borders, $cells, count($rows), count($columns));
+        }
         $start = $this->y;
         $tableWidth = (float) end($offsets) + $spacing['right'] * $scale;
         $box = null;
@@ -1185,6 +1189,7 @@ class LayoutEngine
             }
         }
 
+        $places = $isSeparate ? [] : self::getTransparentBorders($cells);
         foreach ($rows as $index => $minimumHeight) {
             $top = $this->y;
             if ($index === $headerCount) {
@@ -1197,14 +1202,16 @@ class LayoutEngine
                 $cellX = $x + $offsets[$cell['column']];
                 $cellWidth = $offsets[$cell['column'] + $cell['columns']] - $offsets[$cell['column']] - $gap;
                 $left = $inset($cell['borders'], 'left');
+                $shared = $isSeparate ? [] : self::getSharedBorders($cell, $index, $places);
                 $decoration = new BoxDecoration(
                     $cellX + $left,
                     $top + $inset($cell['borders'], 'top'),
                     max(0.0, $cellWidth - $left - $inset($cell['borders'], 'right')),
                     $cell['background'],
-                    $cell['borders'],
+                    array_diff_key($cell['borders'], $shared),
                     $isSeparate ? $cell['radii'] : [],
                 );
+                $decoration->shared = $shared;
                 $this->canvas->addDecoration($decoration);
 
                 $this->y = $top + $cell['padding']['top'];
@@ -1266,7 +1273,7 @@ class LayoutEngine
      * Parts that are missing between "display: table" and its content are added.
      *
      * @return array{list<array{HtmlElement|null, list<array{HtmlElement|null, list<HtmlElement>}>, ComputedStyle,
-     *     array{float, float, float}|null, string}>, int} Row, cells with the content of those that have no element,
+     *     array{0: float, 1: float, 2: float, 3?: float}|null, string}>, int} Row, cells with the content of those that have no element,
      *     and the style, background and vertical alignment of the section; and the number of rows in the header
      */
     private function collectRows(HtmlElement $table, ComputedStyle $tableStyle): array
@@ -1431,7 +1438,7 @@ class LayoutEngine
         foreach ($rows as $index => [$row, $rowCells, $sectionStyle, $sectionBackground, $sectionAlign]) {
             $css = $row === null ? [] : $this->getCss($row);
             $rowStyle = $sectionStyle->derive('tr', $css, $row === null ? null : $this->getHref($row), $this->getMaxFontSize());
-            $rowBackground = CssColor::parse($css['background-color'] ?? '') ?? $sectionBackground;
+            $rowBackground = CssColor::over(CssColor::parse($css['background-color'] ?? ''), $sectionBackground);
             $heights[] = max(0.0, min($largestHeight, Css::length($css['height'] ?? '', $rowStyle->fontSize, $rowStyle->rootSize) ?? 0.0));
             $rowAlign = $css['vertical-align'] ?? $sectionAlign;
             $column = 0;
@@ -1475,7 +1482,7 @@ class LayoutEngine
                     'rows' => $rowspan,
                     'style' => $style,
                     'children' => $cell !== null ? $this->getChildren($cell, $style) : $this->completeTables($content),
-                    'background' => CssColor::parse($css['background-color'] ?? '') ?? $rowBackground,
+                    'background' => CssColor::over(CssColor::parse($css['background-color'] ?? ''), $rowBackground),
                     'borders' => $borders,
                     'radii' => self::getRadii($css, $style),
                     'padding' => $padding,
@@ -1542,6 +1549,103 @@ class LayoutEngine
         }
 
         return $spacing;
+    }
+
+    /**
+     * Get the places where a cell starts with a transparent border on its left or upper side.
+     *
+     * @param TableCells $cells
+     * @return array<string, array<string, true>> Sides by row and column, such as "2-0"
+     */
+    private static function getTransparentBorders(array $cells): array
+    {
+        $places = [];
+        $count = 0;
+        foreach ($cells as $index => $row) {
+            foreach ($row as $cell) {
+                // Cells can span any number of places. Without the list, both borders are drawn.
+                $count += $cell['rows'] + $cell['columns'];
+                if ($count > self::MAX_SHARED_BORDERS) {
+                    return [];
+                }
+                if (isset($cell['borders']['left'][1][3])) {
+                    for ($i = $index; $i < $index + $cell['rows']; $i++) {
+                        $places["$i-{$cell['column']}"]['left'] = true;
+                    }
+                }
+                if (isset($cell['borders']['top'][1][3])) {
+                    for ($i = $cell['column']; $i < $cell['column'] + $cell['columns']; $i++) {
+                        $places["$index-$i"]['top'] = true;
+                    }
+                }
+            }
+        }
+
+        return $places;
+    }
+
+    /**
+     * Remove transparent borders of a table where all cells along them have their own.
+     *
+     * @param array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}> $borders
+     * @param TableCells $cells
+     * @return array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}>
+     */
+    private static function removeCoveredBorders(array $borders, array $cells, int $rowCount, int $columnCount): array
+    {
+        $transparent = array_filter($borders, static fn(array $border): bool => isset($border[1][3]));
+        if ($transparent === [] || $cells === []) {
+            return $borders;
+        }
+
+        $open = [];
+        foreach ($cells as $index => $row) {
+            foreach ($row as $cell) {
+                $edges = [
+                    'top' => $index === 0,
+                    'right' => $cell['column'] + $cell['columns'] >= $columnCount,
+                    'bottom' => $index + $cell['rows'] >= $rowCount,
+                    'left' => $cell['column'] === 0,
+                ];
+                foreach ($edges as $side => $isEdge) {
+                    if ($isEdge && !isset($cell['borders'][$side])) {
+                        $open[$side] = true;
+                    }
+                }
+            }
+        }
+
+        return array_diff_key($borders, array_diff_key($transparent, $open));
+    }
+
+    /**
+     * Get the transparent borders that the next cells draw too. Drawn twice, they would be darker.
+     *
+     * @param array{column: int, columns: int, rows: int, borders: array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}>, ...} $cell
+     * @param array<string, array<string, true>> $places Result of getTransparentBorders()
+     * @return array<string, float> Widths by side
+     */
+    private static function getSharedBorders(array $cell, int $index, array $places): array
+    {
+        $shared = [];
+        $column = $cell['column'] + $cell['columns'];
+        $row = $index + $cell['rows'];
+        $borders = $cell['borders'];
+
+        for ($i = $index; isset($borders['right'][1][3], $places["$i-$column"]['left']); $i++) {
+            if ($i === $row - 1) {
+                $shared['right'] = $borders['right'][0];
+                break;
+            }
+        }
+        for ($i = $cell['column']; isset($borders['bottom'][1][3], $places["$row-$i"]['top']); $i++) {
+            if ($i === $column - 1) {
+                $shared['bottom'] = $borders['bottom'][0];
+                break;
+            }
+        }
+
+        return $shared;
     }
 
     /**
@@ -1664,11 +1768,12 @@ class LayoutEngine
         $scale = $unused > 0 ? max(0.0, min(1.0, ($tableWidth - $width) / $unused)) : 1.0;
         $maximumSum = array_sum($maximum);
         $result = [];
+        $limit = $minimumSum > $width ? self::getLimit($minimum, $width) : INF;
 
         foreach ($minimum as $column => $min) {
             $max = $maximum[$column];
             if ($minimumSum >= $width) {
-                $result[] = $min * $width / $minimumSum;
+                $result[] = min($min, $limit);
             } elseif ($maximumSum > $width) {
                 $result[] = $min + ($width - $minimumSum) * ($max - $min) / ($maximumSum - $minimumSum);
             } elseif (count($fixed) < $count) {
@@ -1681,6 +1786,27 @@ class LayoutEngine
         }
 
         return [$result, $scale];
+    }
+
+    /**
+     * Get the largest width with which columns that are too wide fit next to the others.
+     *
+     * Only the columns with the longest words get less than they need.
+     *
+     * @param non-empty-list<float> $widths
+     */
+    private static function getLimit(array $widths, float $available): float
+    {
+        sort($widths);
+        $count = count($widths);
+        foreach ($widths as $index => $width) {
+            if ($width * ($count - $index) >= $available) {
+                return $available / ($count - $index);
+            }
+            $available -= $width;
+        }
+
+        return INF;
     }
 
     /**
@@ -1855,7 +1981,7 @@ class LayoutEngine
 
     /**
      * @param array<string, string> $css
-     * @return array<string, array{float, array{float, float, float}}> Width and color by side
+     * @return array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}> Width and color by side
      */
     private function getBorders(array $css, ComputedStyle $style): array
     {

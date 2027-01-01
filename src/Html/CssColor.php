@@ -54,9 +54,7 @@ final class CssColor
     /**
      * Get the components from 0 to 1, or null if the value is not a visible color.
      *
-     * Transparency is mixed with white, because pages are white by default.
-     *
-     * @return array{float, float, float}|null
+     * @return array{0: float, 1: float, 2: float, 3?: float}|null Red, green and blue, and the opacity if it is below 1
      */
     public static function parse(string $value): ?array
     {
@@ -70,7 +68,7 @@ final class CssColor
             }
             $parts = array_map(static fn(string $pair): float => hexdec($pair) / 255, str_split($hex, 2));
 
-            return self::blend($parts[0], $parts[1], $parts[2], $parts[3] ?? 1.0);
+            return self::create($parts[0], $parts[1], $parts[2], $parts[3] ?? 1.0);
         }
 
         $number = '([\d.]+)(%?)';
@@ -78,7 +76,7 @@ final class CssColor
         if (preg_match($pattern, $value, $match) === 1) {
             $alpha = isset($match[7]) ? (float) $match[7] / (($match[8] ?? '') === '%' ? 100 : 1) : 1.0;
 
-            return self::blend(
+            return self::create(
                 (float) $match[1] / ($match[2] === '%' ? 100 : 255),
                 (float) $match[3] / ($match[4] === '%' ? 100 : 255),
                 (float) $match[5] / ($match[6] === '%' ? 100 : 255),
@@ -90,19 +88,49 @@ final class CssColor
     }
 
     /**
+     * Get a color on a white background.
+     *
      * @return array{float, float, float}|null
      */
-    private static function blend(float $red, float $green, float $blue, float $alpha): ?array
+    public static function parseOpaque(string $value): ?array
+    {
+        $color = self::parse($value);
+
+        return $color === null ? null : array_slice(self::over($color, [1.0, 1.0, 1.0]), 0, 3);
+    }
+
+    /**
+     * Lay a color over another one that covers the same area.
+     *
+     * @param array{0: float, 1: float, 2: float, 3?: float}|null $top
+     * @param array{0: float, 1: float, 2: float, 3?: float}|null $bottom
+     * @return ($top is null ? array{0: float, 1: float, 2: float, 3?: float}|null : array{0: float, 1: float, 2: float, 3?: float})
+     */
+    public static function over(?array $top, ?array $bottom): ?array
+    {
+        if ($top === null || $bottom === null || !isset($top[3])) {
+            return $top ?? $bottom;
+        }
+
+        $rest = ($bottom[3] ?? 1.0) * (1 - $top[3]);
+        $alpha = $top[3] + $rest;
+        $mix = static fn(float $a, float $b): float => ($a * $top[3] + $b * $rest) / $alpha;
+
+        return self::create($mix($top[0], $bottom[0]), $mix($top[1], $bottom[1]), $mix($top[2], $bottom[2]), $alpha);
+    }
+
+    /**
+     * @return array{0: float, 1: float, 2: float, 3?: float}|null
+     */
+    private static function create(float $red, float $green, float $blue, float $alpha): ?array
     {
         $alpha = max(0.0, min(1.0, $alpha));
         if ($alpha === 0.0) {
             return null;
         }
 
-        return [
-            1 - $alpha * (1 - min(1.0, $red)),
-            1 - $alpha * (1 - min(1.0, $green)),
-            1 - $alpha * (1 - min(1.0, $blue)),
-        ];
+        $color = [min(1.0, $red), min(1.0, $green), min(1.0, $blue)];
+
+        return $alpha > 0.999 ? $color : [...$color, $alpha];
     }
 }

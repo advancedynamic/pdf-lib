@@ -17,8 +17,8 @@ final class TextRun
     public readonly string $text;
 
     /**
-     * @param array{float, float, float} $color
-     * @param array{float, float, float}|null $background
+     * @param array{0: float, 1: float, 2: float, 3?: float} $color
+     * @param array{0: float, 1: float, 2: float, 3?: float}|null $background
      * @param float $lineHeight Line height as a multiple of the font size
      * @param float $rise Distance above the baseline
      * @param bool $preserve Keep spaces at the start of a line

@@ -411,13 +411,22 @@ final class Canvas
             $height + 2 * $widest,
             array_map(static fn(float $radius): float => $radius > 0 ? $radius + $widest : 0.0, $radii),
         ];
+        $above = $isFirst ? ($borders['top'][0] ?? 0.0) / 2 : 0.0;
+        $below = $isLast ? ($borders['bottom'][0] ?? $box->shared['bottom'] ?? 0.0) / 2 : 0.0;
         foreach ($borders as $side => [$width, $color]) {
             $half = $width / 2;
+            // The corners belong to the upper and lower border. Drawn twice, they would be darker.
+            [$lower, $length] = isset($color[3]) ? [$y + $below, max(0.0, $height - $above - $below)] : [$y, $height];
+            [$before, $after] = [$half, $half];
+            if (isset($color[3])) {
+                $before = ($borders['left'][0] ?? $width) / 2;
+                $after = isset($box->shared['right']) ? -$box->shared['right'] / 2 : ($borders['right'][0] ?? $width) / 2;
+            }
             $line = match ($side) {
-                'top' => $isFirst ? [$box->x - $half, $y + $height - $half, $box->width + $width, $width] : null,
-                'bottom' => $isLast ? [$box->x - $half, $y - $half, $box->width + $width, $width] : null,
-                'left' => [$box->x - $half, $y, $width, $height],
-                default => [$box->x + $box->width - $half, $y, $width, $height],
+                'top' => $isFirst ? [$box->x - $before, $y + $height - $half, max(0.0, $box->width + $before + $after), $width] : null,
+                'bottom' => $isLast ? [$box->x - $before, $y - $half, max(0.0, $box->width + $before + $after), $width] : null,
+                'left' => [$box->x - $half, $lower, $width, $length],
+                default => [$box->x + $box->width - $half, $lower, $width, $length],
             };
             if ($line !== null) {
                 $elements[] = LayoutElement::rectangle(...$line)->setBackgroundColor($color)->setExtra('clip', $clip === null

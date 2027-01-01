@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+- HTML: `:not()` with one or more simple selectors.
+- `HtmlConverter::setMediaType()` for `@media` rules, for example `screen` for templates written for dompdf.
+
+### Changed
+- HTML: a `<style>` element with a `media` attribute for other media is ignored.
+
+### Fixed
+- HTML: colors with transparency show what is behind them. They were mixed with white, so white text on a transparent background could disappear.
+- HTML: a very long word in a table no longer breaks the words in the other columns.
+
 ## [0.11.0] - 2027-01-01
 
 ### Added

@@ -6,6 +6,7 @@ namespace PdfLib\Tests\Html;
 
 use PdfLib\Document\PdfDocument;
 use PdfLib\Extraction\TextExtractor;
+use PdfLib\Html\CssColor;
 use PdfLib\Html\HtmlConverter;
 use PdfLib\Html\Transform;
 use PdfLib\Tests\Support\QpdfAssertions;
@@ -250,5 +251,103 @@ final class HtmlDecorationTest extends TestCase
     private static function getContent(string $html): string
     {
         return self::convert($html)->getPages()[0]?->getRenderedContent() ?? '';
+    }
+
+    /**
+     * @param array<int, float>|null $expected
+     */
+    #[DataProvider('provideColors')]
+    public function testColorsKeepTheirOpacity(string $value, ?array $expected): void
+    {
+        self::assertEquals($expected, CssColor::parse($value));
+    }
+
+    /**
+     * @return array<string, array{string, array<int, float>|null}>
+     */
+    public static function provideColors(): array
+    {
+        return [
+            'opaque' => ['rgba(255, 0, 0, 1)', [1.0, 0.0, 0.0]],
+            'transparent white' => ['rgba(255, 255, 255, 0.25)', [1.0, 1.0, 1.0, 0.25]],
+            'percent' => ['rgb(0 0 255 / 50%)', [0.0, 0.0, 1.0, 0.5]],
+            'hex' => ['#00ff0033', [0.0, 1.0, 0.0, 0.2]],
+            'invisible' => ['rgba(1, 2, 3, 0)', null],
+        ];
+    }
+
+    public function testTransparentColorsShowWhatIsBehind(): void
+    {
+        $content = self::draw('<div style="background:#2563eb;color:#fff"><div style="background:rgba(255,255,255,0.15)">TEXT</div></div>'
+            . '<p style="color:rgba(0,0,0,0.5)">grey</p>');
+
+        self::assertSame(1, preg_match('~/GS150 gs\nq\n1.0000 1.0000 1.0000 rg\n~', $content), $content);
+        self::assertSame(1, preg_match('~/GS500 gs(?:(?!\bQ\b).)*\(grey\)~s', $content), $content);
+        self::assertSame(2, substr_count($content, ' gs'), 'The text on the box is opaque');
+    }
+
+    public function testOpacityAndTransparentColorsAreCombined(): void
+    {
+        self::assertStringContainsString('/GS250 gs', self::draw('<div style="opacity:0.5;background:rgba(0,0,0,0.5)">x</div>'));
+    }
+
+    public function testACellIsMixedWithItsRow(): void
+    {
+        $content = self::draw('<table><tr style="background:#000"><td style="background:rgba(255,255,255,0.5)">x</td></tr></table>');
+
+        self::assertStringContainsString('0.5000 0.5000 0.5000 rg', $content);
+        self::assertStringNotContainsString(' gs', $content);
+    }
+
+    #[DataProvider('provideTransparentBorders')]
+    public function testTransparentBordersDoNotOverlap(string $html, int $lines): void
+    {
+        $content = self::draw($html);
+
+        self::assertSame($lines, preg_match_all('/([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) re/', $content, $matches, PREG_SET_ORDER));
+        $areas = array_map(static fn(array $match): array => array_map(floatval(...), array_slice($match, 1)), $matches);
+        foreach ($areas as $i => [$x, $y, $width, $height]) {
+            foreach (array_slice($areas, $i + 1) as [$otherX, $otherY, $otherWidth, $otherHeight]) {
+                $common = [min($x + $width, $otherX + $otherWidth) - max($x, $otherX), min($y + $height, $otherY + $otherHeight) - max($y, $otherY)];
+                self::assertLessThan(0.01, min($common));
+            }
+        }
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function provideTransparentBorders(): array
+    {
+        $table = '<style>table{border-collapse:collapse} td{border:3pt solid rgba(0,0,0,0.5)}</style><table>';
+
+        return [
+            'box' => ['<div style="width:100pt;height:50pt;border:4pt solid rgba(0,0,0,0.5);border-left-width:8pt"></div>', 4],
+            'table' => [$table . '<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>', 9],
+            'table with its own border' => [
+                '<style>table{border-collapse:collapse} table,td{border:3pt solid rgba(0,0,0,0.5)}</style>'
+                . '<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>',
+                9,
+            ],
+            'cells over several rows' => [$table . '<tr><td rowspan="2">a</td><td>b</td></tr><tr><td>c</td></tr></table>', 7],
+        ];
+    }
+
+    public function testBordersOfVeryWideCellsNeedLittleMemory(): void
+    {
+        if (!function_exists('memory_reset_peak_usage')) {
+            self::markTestSkipped('Needs PHP 8.2 or later');
+        }
+        $rows = str_repeat('<tr><td colspan="1000">x</td></tr>', 2000);
+        $before = memory_get_usage();
+        memory_reset_peak_usage();
+        (new HtmlConverter())->convert("<style>table{border-collapse:collapse} td{border:1px solid rgba(0,0,0,.5)}</style><table>$rows</table>");
+
+        self::assertLessThan(120_000_000, memory_get_peak_usage() - $before);
+    }
+
+    private static function draw(string $html): string
+    {
+        return (new HtmlConverter())->convert($html)->getPage(0)?->getRenderedContent() ?? '';
     }
 }
