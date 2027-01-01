@@ -88,7 +88,7 @@ final class HtmlImageTest extends TestCase
         yield ['../base2/a.png'];
         yield ['link.png'];
         yield ['{dir}/outside.png'];
-        yield ['{dir}/base/a.png'];
+        yield ['{dir}/base2/a.png'];
         yield ['file://{dir}/base/a.png'];
         yield ['php://filter/resource={dir}/base/a.png'];
         yield ['a.png%00.jpg'];
@@ -107,6 +107,44 @@ final class HtmlImageTest extends TestCase
         $converter->convert('<img src="data:image/png;base64,' . base64_encode($png) . '">');
 
         self::assertStringContainsString('pixels', $converter->getWarnings()[0]);
+    }
+
+    public function testSeveralDirectories(): void
+    {
+        $load = function (string $source, string ...$directories): bool {
+            $converter = HtmlConverter::create()->setImageDirectory(...$directories);
+            $pdf = $converter->convert("<img src=\"$source\">");
+            self::assertSame($converter->getWarnings() === [], $pdf->getPages()[0]?->getImages() !== []);
+
+            return $converter->getWarnings() === [];
+        };
+        $base = "$this->directory/base";
+        $other = "$this->directory/base2";
+        if (!is_link("$base/shared")) {
+            file_put_contents("$other/only-here.png", self::createPng());
+            symlink($other, "$base/shared");
+        }
+
+        self::assertTrue($load('only-here.png', $base, $other));
+        self::assertTrue($load('/only-here.png', $base, $other));
+        self::assertTrue($load("$other/only-here.png", $base, $other));
+        self::assertTrue($load('shared/only-here.png', $base, $other));
+        self::assertTrue($load("$base/shared/only-here.png", $base, $other));
+        self::assertTrue($load("$base/a.png", $base));
+
+        self::assertFalse($load('only-here.png', $base));
+        self::assertFalse($load('shared/only-here.png', $base));
+        self::assertFalse($load("$base/shared/only-here.png", $base));
+        self::assertFalse($load("$other/only-here.png", $base));
+        self::assertFalse($load('link.png', $base, $other));
+        self::assertFalse($load("$this->directory/outside.png", $base, $other));
+        self::assertFalse($load("$base/../outside.png", $base, $other));
+    }
+
+    public function testEachImageDirectoryMustExist(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        HtmlConverter::create()->setImageDirectory($this->directory, "$this->directory/missing");
     }
 
     public function testImagesCanBeDisabled(): void

@@ -1040,7 +1040,7 @@ for ($i = 0; $i < $count; $i++) {
 
 The converter does not read local files or contact the network unless you allow it:
 
-- `setImageDirectory()` allows images from one directory, including the directories below it. Images in data URIs always work.
+- `setImageDirectory()` allows images from one or more directories, including the directories below them. Images in data URIs always work. SVG is not supported.
 - `allowRemoteImages()` allows images over HTTP and HTTPS. They are loaded only from public addresses.
 - `setHttpFetcher()` replaces the client for images and `convertUrl()`, for example with other limits: `new HttpFetcher(maxBytes: 2_000_000, timeout: 5.0)`.
 - `setMaxPages()` limits the output. HTML that is too large, or that gives too many pages, throws a `ConversionException`.

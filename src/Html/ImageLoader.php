@@ -30,12 +30,12 @@ final class ImageLoader
     private int $pixels = 0;
 
     /**
-     * @param string|null $directory Directory that local images are confined to, null to allow none
+     * @param list<string> $directories Directories that local images are confined to, empty to allow none
      * @param string|null $baseUrl URL for relative sources
      * @param HttpFetcher|null $fetcher Null to allow no downloads
      */
     public function __construct(
-        private readonly ?string $directory,
+        private readonly array $directories,
         private readonly ?string $baseUrl,
         private readonly ?HttpFetcher $fetcher,
     ) {}
@@ -146,26 +146,15 @@ final class ImageLoader
 
     private function readFile(string $source): string
     {
-        if ($this->directory === null) {
+        if ($this->directories === []) {
             throw new ConversionException('local images are not allowed, see HtmlConverter::setImageDirectory()');
         }
         $file = rawurldecode(explode('?', $source, 2)[0]);
         if (str_contains($file, "\0") || preg_match('/^[a-z][a-z0-9+.-]*:/i', $source) === 1) {
-            throw new ConversionException('only paths below the image directory are allowed');
+            throw new ConversionException('only paths below an image directory are allowed');
         }
 
-        $directory = realpath($this->directory);
-        $path = $directory === false ? false : realpath(
-            $directory . DIRECTORY_SEPARATOR . ltrim($file, '/\\'),
-        );
-        if ($directory === false || $path === false || !is_file($path)) {
-            throw new ConversionException('file not found');
-        }
-        // realpath() has resolved links and "..", so this covers both
-        if (!str_starts_with($path, rtrim($directory, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR)) {
-            throw new ConversionException('only paths below the image directory are allowed');
-        }
-
+        $path = $this->findFile($file);
         $data = file_get_contents($path, false, null, 0, self::MAX_BYTES + 1);
         if ($data === false) {
             throw new ConversionException('the file can not be read');
@@ -175,5 +164,42 @@ final class ImageLoader
         }
 
         return $data;
+    }
+
+    /**
+     * Find a file by its path in one of the directories, or its absolute path.
+     */
+    private function findFile(string $file): string
+    {
+        $candidates = [];
+        $allowed = [];
+        foreach ($this->directories as $directory) {
+            $start = rtrim($directory, '/\\') . DIRECTORY_SEPARATOR;
+            $candidates[] = $start . ltrim($file, '/\\');
+            if (str_starts_with($file, $start)) {
+                array_unshift($candidates, $file);
+            }
+            $directory = realpath($directory);
+            if ($directory !== false) {
+                $allowed[] = rtrim($directory, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+            }
+        }
+
+        $isFound = false;
+        foreach ($candidates as $candidate) {
+            // This resolves links and "..", so a file can only be used if it is really in a directory.
+            $path = realpath($candidate);
+            if ($path === false || !is_file($path)) {
+                continue;
+            }
+            foreach ($allowed as $directory) {
+                if (str_starts_with($path, $directory)) {
+                    return $path;
+                }
+            }
+            $isFound = true;
+        }
+
+        throw new ConversionException($isFound ? 'only paths below an image directory are allowed' : 'file not found');
     }
 }
