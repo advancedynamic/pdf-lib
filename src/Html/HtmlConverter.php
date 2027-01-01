@@ -58,7 +58,8 @@ class HtmlConverter
     private HttpFetcher $fetcher;
 
     private ?string $baseUrl = null;
-    private ?string $imageDirectory = null;
+    /** @var list<string> */
+    private array $imageDirectories = [];
     private bool $allowRemoteImages = false;
     private bool $enableImages = true;
     private bool $enableLinks = true;
@@ -89,7 +90,7 @@ class HtmlConverter
      */
     public function convert(string $html): PdfDocument
     {
-        return $this->convertHtml($html, $this->defaultEncoding, $this->baseUrl, $this->imageDirectory);
+        return $this->convertHtml($html, $this->defaultEncoding, $this->baseUrl, $this->imageDirectories);
     }
 
     /**
@@ -133,7 +134,7 @@ class HtmlConverter
             }
         }
 
-        return $this->convertHtml($html, $encoding, $response['url'], null);
+        return $this->convertHtml($html, $encoding, $response['url'], []);
     }
 
     /**
@@ -146,11 +147,14 @@ class HtmlConverter
         return $this->warnings;
     }
 
-    private function convertHtml(string $html, string $encoding, ?string $baseUrl, ?string $imageDirectory): PdfDocument
+    /**
+     * @param list<string> $imageDirectories
+     */
+    private function convertHtml(string $html, string $encoding, ?string $baseUrl, array $imageDirectories): PdfDocument
     {
         $parser = new HtmlParser($html, $encoding);
         $elements = $parser->parse();
-        $images = new ImageLoader($imageDirectory, $baseUrl, $this->allowRemoteImages ? $this->fetcher : null);
+        $images = new ImageLoader($imageDirectories, $baseUrl, $this->allowRemoteImages ? $this->fetcher : null);
 
         $this->warnings = $parser->getWarnings();
         [$pageSize, $margins] = $this->getPageLayout($parser->getPageStyles());
@@ -391,17 +395,22 @@ class HtmlConverter
      * Allow images from a local directory and the directories below it.
      *
      * Without this call the HTML can not read local files. Image sources are
-     * taken relative to the directory, also if they start with a slash. Paths
-     * and links that lead out of it are refused.
+     * taken relative to the directory, also if they start with a slash. Absolute
+     * paths of files in it work too. Paths and links that lead out of it are
+     * refused, unless they lead to another one of the directories.
      *
      * @param string|null $directory Null to allow no local images, which is the default
+     * @param string ...$others More directories, in which an image is searched after the first one
      */
-    public function setImageDirectory(?string $directory): self
+    public function setImageDirectory(?string $directory, string ...$others): self
     {
-        if ($directory !== null && !is_dir($directory)) {
-            throw new \InvalidArgumentException("Image directory not found: $directory");
+        $directories = $directory === null ? [] : [$directory, ...array_values($others)];
+        foreach ($directories as $path) {
+            if (!is_dir($path)) {
+                throw new \InvalidArgumentException("Image directory not found: $path");
+            }
         }
-        $this->imageDirectory = $directory;
+        $this->imageDirectories = $directories;
 
         return $this;
     }
