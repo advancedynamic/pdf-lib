@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 - DOCX to PDF: a long list marker that many paragraphs repeat did not count as text and could use all time and memory. Update if you convert DOCX files from others.
+- DOCX to PDF: a list with a very large first number caused a `TypeError`.
 - PDF/A: veraPDF refused documents with some accented letters, for example "À" in DejaVu Sans, because of a wrong `CIDSet`.
 - PDF/A: malformed numbers in raw page content, such as `1e5`, are refused.
 - PDF to DOCX: lines before a word with accented or other non-ASCII letters were sometimes joined although they are separate.

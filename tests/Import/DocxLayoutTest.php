@@ -168,6 +168,20 @@ final class DocxLayoutTest extends TestCase
         DocxToPdfConverter::create()->setLimits(new OfficeLimits(maxTextBytes: 15_000))->toPdfDocument($file);
     }
 
+    public function testListWithAVeryLargeStart(): void
+    {
+        $item = '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>';
+        $file = OfficeFile::docx(str_repeat($item, 2), [
+            'word/numbering.xml' => OfficeFile::numbering(
+                '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="99999999999999999999"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum>'
+                . '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>',
+            ),
+            'word/_rels/document.xml.rels' => OfficeFile::relationships(['rId1' => 'numbering|numbering.xml']),
+        ]);
+
+        self::assertSame(['2147483647|x|2147483648|x'], DrawnText::readStrings(DocxToPdfConverter::create()->toPdfDocument($file)));
+    }
+
     public function testTableWithMergedCells(): void
     {
         $cell = static fn(string $text, string $properties = ''): string => "<w:tc><w:tcPr>$properties</w:tcPr>" . self::p($text) . '</w:tc>';

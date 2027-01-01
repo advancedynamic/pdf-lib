@@ -124,7 +124,7 @@ final class DocxReader
                 $levels[$index] = [
                     'format' => self::value($level, 'numFmt') ?? 'decimal',
                     'text' => self::value($level, 'lvlText') ?? '',
-                    'start' => (int) (self::value($level, 'start') ?? 1),
+                    'start' => self::readStart(self::value($level, 'start') ?? '1'),
                     'left' => $left === '' ? 36.0 * ($index + 1) : (float) $left / 20,
                 ];
             }
@@ -137,7 +137,7 @@ final class DocxReader
                 $index = (int) self::attribute($override, 'ilvl');
                 $start = self::value($override, 'startOverride');
                 if (isset($levels[$index]) && $start !== null) {
-                    $levels[$index]['start'] = (int) $start;
+                    $levels[$index]['start'] = self::readStart($start);
                 }
             }
             $this->numbering[self::attribute($node, 'numId')] = $levels;
@@ -722,6 +722,14 @@ final class DocxReader
         }
 
         return $style;
+    }
+
+    /**
+     * Read the first number of a list, which is a 32-bit number. Larger ones could not be counted up.
+     */
+    private static function readStart(string $value): int
+    {
+        return max(-2147483648, min(2147483647, (int) $value));
     }
 
     private function countText(string $text): void
