@@ -10,4 +10,7 @@
 .env.*.local
 composer.lock
 phpunit.result.cache
+.phpunit.result.cache
+/phpunit.xml
+/phpstan.neon
 .php-cs-fixer.cache
