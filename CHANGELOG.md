@@ -19,6 +19,7 @@ All notable changes to this project are documented in this file. The format foll
 - HTML: an image with `display: table-cell` or similar showed its address as text.
 - HTML: an element with `position: fixed` and `display: table-cell` or similar was a part of the text instead of being on each page.
 - HTML: a rotated watermark with `left: 50%` and `white-space: nowrap` was broken into two lines.
+- HTML: an empty page at the end of a document when only the margin inside of the last box did not fit. A box whose last margin or border does not fit is closed on the page of its last line.
 
 ## [0.12.0] - 2027-01-01
 

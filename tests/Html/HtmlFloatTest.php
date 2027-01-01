@@ -264,6 +264,43 @@ final class HtmlFloatTest extends TestCase
         }
     }
 
+    public function testEmptySpaceAtTheEndOfABoxMakesNoPage(): void
+    {
+        $counts = [];
+        for ($height = 810; $height < 870; $height += 3) {
+            $pdf = self::convert("<body style=\"margin:0;padding:30px 40px;font-size:12px\"><div style=\"height:{$height}px\">a</div>"
+                . '<div style="margin-top:40px;padding-top:12px;border-top:1px solid #ccc">x<p>y</p></div>');
+            $counts[] = count($pdf->getPages());
+            foreach (DrawnText::read($pdf) as $texts) {
+                self::assertNotSame([], $texts, "height $height");
+            }
+        }
+
+        self::assertSame([1, 2], array_values(array_unique($counts)));
+    }
+
+    public function testBoxIsClosedOnThePageOfItsLastLine(): void
+    {
+        $closed = 0;
+        for ($height = 660; $height < 720; $height += 2) {
+            $pdf = self::convert("<body style=\"margin:0\"><div style=\"height:{$height}pt\">a</div>"
+                . '<div style="border:1pt solid red;border-radius:4pt;padding:5pt"><p style="margin:0 0 12pt">box</p></div><p>after</p>');
+            $pages = $pdf->getPages();
+            $onFirst = str_contains(DrawnText::readStrings($pdf)[0], 'box');
+            self::assertSame($onFirst ? 1 : 0, substr_count($pages[0]?->getRenderedContent() ?? '', '1 0 0 RG') + substr_count($pages[0]?->getRenderedContent() ?? '', '1.0000 0.0000 0.0000 RG'), "height $height");
+            $closed += $onFirst && count($pages) === 2 ? 1 : 0;
+        }
+
+        self::assertGreaterThan(5, $closed);
+    }
+
+    public function testLargeSpaceInABoxIsNotLeftOut(): void
+    {
+        $pages = self::convert('<body style="margin:0"><div style="height:700pt">a</div><div style="background:#eee"><p style="margin:0 0 80pt">sign</p><div style="border-top:1pt solid red"></div></div>')->getPages();
+
+        self::assertCount(2, $pages);
+    }
+
     public function testDashedAndDottedBorders(): void
     {
         $content = static fn(string $style): string => self::convert("<div style=\"width:100pt;$style\">a</div>")->getPages()[0]?->getRenderedContent() ?? '';
