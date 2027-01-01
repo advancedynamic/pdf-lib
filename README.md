@@ -1022,6 +1022,22 @@ For documents with several pages:
 - `content: "Page " counter(page) " of " counter(pages)` in `::before` or `::after` shows page numbers inside of such elements.
 - The `<thead>` of a table is repeated on each page on which the table continues.
 
+`opacity`, `transform` (rotate, scale, translate, skew and matrix), `border-radius` and `letter-spacing` work too, for example for a watermark: `position: fixed; top: 40%; left: 20%; transform: rotate(-45deg); opacity: 0.15`.
+
+You can also draw on the pages after the conversion:
+
+```php
+$pdf = $converter->convert($html);
+$logo = ImageFactory::fromFile('logo.png');
+$count = $pdf->getPageCount();
+
+for ($i = 0; $i < $count; $i++) {
+    $page = $pdf->getPage($i);
+    $page->drawImage($logo, 50, $page->getHeight() - 60, 200, 50);      // Lower left corner
+    $page->addText('Page ' . ($i + 1) . " of $count", 50, 30);          // Baseline of the text
+}
+```
+
 The converter does not read local files or contact the network unless you allow it:
 
 - `setImageDirectory()` allows images from one directory, including the directories below it. Images in data URIs always work.

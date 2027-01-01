@@ -33,6 +33,7 @@ final class ComputedStyle
     public string $align = 'left';
     public float $lineHeight = 1.4;
     public float $rise = 0.0;
+    public float $letterSpacing = 0.0;
     public string $whiteSpace = 'normal';
     public string $transform = 'none';
     public ?string $listType = null;
@@ -109,6 +110,11 @@ final class ComputedStyle
         $style->transform = isset($css['text-transform']) ? strtolower($css['text-transform']) : $style->transform;
         $style->listType = isset($css['list-style-type']) ? strtolower($css['list-style-type']) : $style->listType;
         $style->href = $href ?? $style->href;
+
+        if (isset($css['letter-spacing'])) {
+            $spacing = Css::length($css['letter-spacing'], $style->fontSize, $style->rootSize) ?? 0.0;
+            $style->letterSpacing = max(-$style->fontSize / 4, min(200.0, $spacing));
+        }
 
         if (isset($css['line-height'])) {
             $value = trim($css['line-height']);

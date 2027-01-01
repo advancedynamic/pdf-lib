@@ -24,6 +24,8 @@ final class TextRun
      * @param bool $preserve Keep spaces at the start of a line
      * @param float $width Width of the image
      * @param float $height Height of the image
+     * @param InlineBox|null $box Box that is shown instead of the text
+     * @param float $letterSpacing Space after each character
      */
     public function __construct(
         string $text,
@@ -44,6 +46,7 @@ final class TextRun
         public readonly float $width = 0.0,
         public readonly float $height = 0.0,
         public readonly ?InlineBox $box = null,
+        public readonly float $letterSpacing = 0.0,
     ) {
         $this->text = self::clean($text);
     }

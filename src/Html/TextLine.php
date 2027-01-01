@@ -39,7 +39,7 @@ final class TextLine
     public function include(TextRun $run): void
     {
         $box = $run->box;
-        if ($box !== null) {
+        if ($box !== null && !$box->isText) {
             if ($box->align === 'top' || $box->align === 'bottom') {
                 if ($box->height > $this->minimumHeight) {
                     $this->minimumHeight = $box->height;
@@ -80,6 +80,10 @@ final class TextLine
      */
     public function getBoxTop(TextRun $run, InlineBox $box): float
     {
+        if ($box->isText) {
+            return $this->ascent - $box->ascent - $run->rise;
+        }
+
         return match ($box->align) {
             'top' => 0.0,
             'bottom' => $this->getHeight() - $box->height,

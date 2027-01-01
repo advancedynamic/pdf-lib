@@ -140,6 +140,18 @@ final class Css
                     }
                     break;
 
+                case 'border-radius':
+                    // Corners with two different radii get the horizontal one.
+                    $parts = self::tokens(explode('/', $value, 2)[0]);
+                    if ($parts === []) {
+                        break;
+                    }
+                    $result['border-top-left-radius'] = $parts[0];
+                    $result['border-top-right-radius'] = $parts[1] ?? $parts[0];
+                    $result['border-bottom-right-radius'] = $parts[2] ?? $parts[0];
+                    $result['border-bottom-left-radius'] = $parts[3] ?? $parts[1] ?? $parts[0];
+                    break;
+
                 case 'background':
                     $result['background-color'] = 'transparent';
                     foreach (self::tokens($value) as $token) {

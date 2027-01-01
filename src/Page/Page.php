@@ -808,6 +808,16 @@ final class Page
     }
 
     /**
+     * Make everything transparent that is drawn until the graphics state is restored.
+     *
+     * @internal
+     */
+    public function applyOpacity(float $opacity): void
+    {
+        $this->getContentStream()->raw('/' . $this->getLayer()->registerOpacity(max(0.0, min(1.0, $opacity))) . ' gs');
+    }
+
+    /**
      * Add a paragraph with word wrapping.
      */
     public function addParagraph(

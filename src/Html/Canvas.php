@@ -54,6 +54,31 @@ final class Canvas
     }
 
     /**
+     * Make the content between two marks transparent, or transform it.
+     *
+     * @param array{int, int, int, int} $from
+     * @param array{int, int, int, int} $to
+     * @param array{float, float, float, float, float, float}|null $matrix
+     * @param float $x Point that stays in place
+     * @param float $y Point that stays in place
+     */
+    public function addEffect(array $from, array $to, float $opacity, ?array $matrix, float $x, float $y): void
+    {
+        for ($i = $from[0]; $i < $to[0]; $i++) {
+            foreach ($this->atoms[$i][2] as $element) {
+                $element->addEffect($opacity, $matrix, $x - $element->getX(), $element->getY() - $y);
+            }
+        }
+        for ($i = $from[1]; $i < $to[1]; $i++) {
+            $box = $this->decorations[$i];
+            $box->opacity *= $opacity;
+            if ($matrix !== null) {
+                $box->transform = Transform::append($box->transform, $matrix, $x - $box->x, $box->top - $y);
+            }
+        }
+    }
+
+    /**
      * Add the content of another canvas. It must not be used afterwards.
      */
     public function merge(self $other, float $x, float $y): void
@@ -348,22 +373,44 @@ final class Canvas
         $y = $contentTop - ($bottom - $start);
         $height = $bottom - $top + $extra;
 
-        if ($box->background !== null) {
-            $page->addElement(LayoutElement::rectangle($box->x, $y, $box->width, $height)->setBackgroundColor($box->background));
-        }
-
+        $radii = $box->getRadii($box->bottom - $box->top);
         $borders = $box->borders;
         $isFirst = $box->top >= $start - self::EPSILON;
         $isLast = $box->bottom <= $end + self::EPSILON;
+        if ($radii !== []) {
+            // Only the real ends of a box are round, not where a page cuts it.
+            $radii = [
+                $isFirst ? $radii[0] : 0.0,
+                $isFirst ? $radii[1] : 0.0,
+                $isLast ? $radii[2] : 0.0,
+                $isLast ? $radii[3] : 0.0,
+            ];
+        }
+
+        $elements = [];
+        if ($box->background !== null) {
+            $elements[] = LayoutElement::rectangle($box->x, $y, $box->width, $height)
+                ->setBackgroundColor($box->background)
+                ->setExtra('radii', $radii);
+        }
 
         if ($isFirst && $isLast && count($borders) === 4 && count(array_unique(array_map('serialize', $borders))) === 1) {
             [$width, $color] = $borders['top'] ?? [0.0, [0.0, 0.0, 0.0]];
-            $page->addElement(
-                LayoutElement::rectangle($box->x, $y, $box->width, $height)->setBorderColor($color)->setLineWidth($width),
-            );
-            return;
+            $elements[] = LayoutElement::rectangle($box->x, $y, $box->width, $height)
+                ->setBorderColor($color)
+                ->setLineWidth($width)
+                ->setExtra('radii', $radii);
+            $borders = [];
         }
 
+        $widest = $borders === [] ? 0.0 : max(array_column($borders, 0)) / 2;
+        $clip = $radii === [] || $borders === [] ? null : [
+            $box->x - $widest,
+            $y - $widest,
+            $box->width + 2 * $widest,
+            $height + 2 * $widest,
+            array_map(static fn(float $radius): float => $radius > 0 ? $radius + $widest : 0.0, $radii),
+        ];
         foreach ($borders as $side => [$width, $color]) {
             $half = $width / 2;
             $line = match ($side) {
@@ -373,8 +420,20 @@ final class Canvas
                 default => [$box->x + $box->width - $half, $y, $width, $height],
             };
             if ($line !== null) {
-                $page->addElement(LayoutElement::rectangle(...$line)->setBackgroundColor($color));
+                $elements[] = LayoutElement::rectangle(...$line)->setBackgroundColor($color)->setExtra('clip', $clip === null
+                    ? null
+                    : [$clip[0] - $line[0], $clip[1] - $line[1], $clip[2], $clip[3], $clip[4]]);
             }
+        }
+
+        foreach ($elements as $element) {
+            $element->addEffect(
+                $box->opacity,
+                $box->transform,
+                $box->x - $element->getX(),
+                $contentTop - ($box->top - $start) - $element->getY(),
+            );
+            $page->addElement($element);
         }
     }
 }

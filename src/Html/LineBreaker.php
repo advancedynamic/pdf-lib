@@ -147,11 +147,12 @@ final class LineBreaker
         }
 
         $width = 0.0;
-        foreach (mb_str_split($text, 1, 'UTF-8') as $char) {
+        $characters = mb_str_split($text, 1, 'UTF-8');
+        foreach ($characters as $char) {
             $width += $this->widths[$font][$char] ??= $this->measureCharacter($run->font, $char);
         }
 
-        return $width * $run->fontSize;
+        return max(0.0, $width * $run->fontSize + count($characters) * $run->letterSpacing);
     }
 
     /**

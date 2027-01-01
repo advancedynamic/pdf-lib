@@ -35,6 +35,11 @@ class LayoutElement
 
     private float $lineWidth = 1;
 
+    private float $opacity = 1.0;
+
+    /** @var array{float, float, float, float, float, float}|null */
+    private ?array $transform = null;
+
     /** @var array<string, mixed> */
     private array $extra = [];
 
@@ -414,6 +419,45 @@ class LayoutElement
     public function getExtraValue(string $key, mixed $default = null): mixed
     {
         return $this->extra[$key] ?? $default;
+    }
+
+    /**
+     * Make the element transparent, or transform it around a point.
+     *
+     * @internal
+     *
+     * @param array{float, float, float, float, float, float}|null $matrix
+     * @param float $x Distance of the point from the position of the element, to the right
+     * @param float $y Distance of the point from the position of the element, upwards
+     */
+    public function addEffect(float $opacity, ?array $matrix, float $x, float $y): self
+    {
+        $this->opacity *= $opacity;
+        if ($matrix !== null) {
+            $this->transform = Transform::append($this->transform, $matrix, $x, $y);
+        }
+
+        return $this;
+    }
+
+    /**
+     * @internal
+     */
+    public function getOpacity(): float
+    {
+        return $this->opacity;
+    }
+
+    /**
+     * Get the transformation around the position of the element.
+     *
+     * @internal
+     *
+     * @return array{float, float, float, float, float, float}|null
+     */
+    public function getTransform(): ?array
+    {
+        return $this->transform;
     }
 
     /**
