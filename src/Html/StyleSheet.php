@@ -9,25 +9,71 @@ use DOMElement;
 /**
  * Rules from style elements.
  *
- * Supported are type, class, ID and universal selectors, combined with the
- * descendant and child combinators. Rules with other selectors are ignored, so
- * are all at-rules except "@media" for print or all media.
+ * Supported are type, class, ID and universal selectors, ":nth-child()" and the
+ * like, "::before" and "::after", combined with the descendant and child
+ * combinators. Rules with other selectors are ignored, so are all at-rules
+ * except "@page" and "@media" for print or all media.
  *
  * @internal
+ *
+ * A position is: counted from the end, only the same type, and a and b of "an+b".
+ *
+ * @phpstan-type Position array{bool, bool, int, int}
+ * @phpstan-type Compound array{string, ?string, list<string>, list<string>, list<Position>}
  */
 final class StyleSheet
 {
     private const MAX_RULES = 20000;
+    private const MAX_SELECTOR_BYTES = 2000;
     private const MAX_COMPARISONS = 3_000_000;
 
     /**
      * Rules by the last part of the selector, for example "#id", ".class", "p" or "*".
      *
-     * @var array<string, list<array{list<array{string, ?string, list<string>, list<string>}>, int, int, array<string, string>, array<string, string>}>>
+     * @var array<string, list<array{list<Compound>, int, int, array<string, string>, array<string, string>}>>
      */
     private array $rules = [];
     private int $count = 0;
     private int $comparisons = 0;
+
+    /** @var array<string, string> Declarations of "@page" */
+    private array $page = [];
+
+    /** @var array<string, true> */
+    private array $ignored = [];
+
+    private bool $hasPseudoElements = false;
+
+    /** @var \SplObjectStorage<DOMElement, array{int, int, int, int}> Place among the siblings and those of the same type, from both ends */
+    private \SplObjectStorage $positions;
+
+    public function __construct()
+    {
+        $this->positions = new \SplObjectStorage();
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    public function getPageStyles(): array
+    {
+        return $this->page;
+    }
+
+    /**
+     * Get selectors and at-rules that are not supported.
+     *
+     * @return list<string>
+     */
+    public function getIgnored(): array
+    {
+        return array_map(strval(...), array_keys($this->ignored));
+    }
+
+    public function hasPseudoElements(): bool
+    {
+        return $this->hasPseudoElements;
+    }
 
     /**
      * Add the rules of a style sheet.
@@ -41,9 +87,10 @@ final class StyleSheet
     /**
      * Get the declarations that apply to an element.
      *
+     * @param string $pseudo "before" or "after" for the declarations of a pseudo-element
      * @return array{array<string, string>, array<string, string>} Normal and !important declarations
      */
-    public function match(DOMElement $element): array
+    public function match(DOMElement $element, string $pseudo = ''): array
     {
         $keys = ['*', strtolower($element->tagName)];
         if ($element->hasAttribute('id')) {
@@ -55,7 +102,7 @@ final class StyleSheet
 
         $matches = [];
         foreach ($keys as $key) {
-            foreach ($this->rules[$key] ?? [] as $rule) {
+            foreach ($this->rules[$pseudo . $key] ?? [] as $rule) {
                 if ($this->matches($rule[0], $element)) {
                     $matches[] = $rule;
                 }
@@ -101,7 +148,23 @@ final class StyleSheet
                 $this->addRule($prelude, $body);
             } elseif ($depth < 3 && preg_match('/^@media\b(?!.*\bnot\b).*\b(?:print|all)\b/is', $prelude) === 1) {
                 $this->parse($body, $depth + 1);
+            } elseif (preg_match('/^@page$/i', $prelude) === 1) {
+                // Boxes in the margins are at-rules inside of the rule.
+                [$normal, $important] = Css::parseDeclarations(preg_replace('/@[\w-]+\s*\{[^}]*\}?/', '', $body, -1, $boxes) ?? '');
+                $this->page = array_replace($this->page, $normal, $important);
+                if ($boxes > 0) {
+                    $this->ignore('@page margin boxes');
+                }
+            } elseif (preg_match('/^@(?:media|font-face|charset|import|(?:-\w+-)?keyframes)\b/i', $prelude) !== 1) {
+                $this->ignore($prelude);
             }
+        }
+    }
+
+    private function ignore(string $name): void
+    {
+        if (count($this->ignored) < 10) {
+            $this->ignored[mb_strimwidth(mb_scrub(preg_replace('/\s+/', ' ', trim($name)) ?? '', 'UTF-8'), 0, 80, '...', 'UTF-8')] = true;
         }
     }
 
@@ -109,18 +172,33 @@ final class StyleSheet
     {
         [$normal, $important] = Css::parseDeclarations($body);
 
-        foreach (explode(',', $selectors) as $selector) {
-            $parts = self::parseSelector($selector);
-            if ($parts === null) {
+        foreach (Css::split($selectors, ',') as $selector) {
+            if (strlen($selector) > self::MAX_SELECTOR_BYTES) {
+                $this->ignore(substr($selector, 0, 100));
                 continue;
             }
+            $pseudo = '';
+            $plain = preg_replace_callback('/::?(before|after)\s*$/i', static function (array $match) use (&$pseudo): string {
+                $pseudo = strtolower($match[1]);
+
+                return '';
+            }, $selector) ?? '';
+            $parts = self::parseSelector($pseudo !== '' && preg_match('/(?:^|[\s>])$/', $plain) === 1 ? "$plain*" : $plain);
+            if ($parts === null) {
+                // Nothing in a PDF is pointed at, so these are not missed.
+                if (trim($selector) !== '' && preg_match('/:(?:hover|focus|active|visited|focus-\w+)\b/i', $selector) !== 1) {
+                    $this->ignore($selector);
+                }
+                continue;
+            }
+            $this->hasPseudoElements = $this->hasPseudoElements || $pseudo !== '';
             if (++$this->count > self::MAX_RULES) {
                 throw new ConversionException('The style sheets have more than ' . self::MAX_RULES . ' rules');
             }
 
             $specificity = 0;
-            foreach ($parts as [, $tag, $ids, $classes]) {
-                $specificity += count($ids) * 1_000_000 + count($classes) * 1000 + ($tag !== null ? 1 : 0);
+            foreach ($parts as [, $tag, $ids, $classes, $positions]) {
+                $specificity += count($ids) * 1_000_000 + (count($classes) + count($positions)) * 1000 + ($tag !== null ? 1 : 0);
             }
 
             [, $tag, $ids, $classes] = $parts[0];
@@ -129,17 +207,23 @@ final class StyleSheet
                 $classes !== [] => '.' . $classes[0],
                 default => $tag ?? '*',
             };
-            $this->rules[$key][] = [$parts, $specificity, $this->count, $normal, $important];
+            $this->rules[$pseudo . $key][] = [$parts, $specificity, $this->count, $normal, $important];
         }
     }
 
     /**
      * Parse a selector, last compound first.
      *
-     * @return list<array{string, ?string, list<string>, list<string>}>|null Combinator on the right, type, IDs and classes
+     * @return list<Compound>|null Combinator on the right, type, IDs and classes
      */
     private static function parseSelector(string $selector): ?array
     {
+        // Spaces inside of brackets do not separate anything.
+        $selector = preg_replace_callback(
+            '/\([^)]*\)/',
+            static fn(array $match): string => preg_replace('/\s+/', '', $match[0]) ?? '',
+            str_ireplace(':root', 'html', $selector),
+        ) ?? '';
         $selector = trim(preg_replace('/\s*>\s*/', ' > ', $selector) ?? '');
         $parts = [];
         $combinator = ' ';
@@ -149,14 +233,20 @@ final class StyleSheet
                 $combinator = '>';
                 continue;
             }
-            if (preg_match('/^(\*|[a-z][\w-]*)?((?:[.#][\w\x80-\xFF-]+)*)$/iD', $compound, $match) !== 1 || $match[0] === '') {
+            if (preg_match('/^(\*|[a-z][\w-]*)?((?:[.#][\w\x80-\xFF-]+|:[a-z-]+(?:\([^()]*\))?)*)$/iD', $compound, $match) !== 1 || $match[0] === '') {
                 return null;
             }
 
-            preg_match_all('/([.#])([^.#]+)/', $match[2], $simple, PREG_SET_ORDER);
-            $ids = $classes = [];
+            preg_match_all('/([.#:])([^.#:]+)/', $match[2], $simple, PREG_SET_ORDER);
+            $ids = $classes = $positions = [];
             foreach ($simple as [, $type, $name]) {
-                if ($type === '#') {
+                if ($type === ':') {
+                    $position = self::parsePosition(strtolower($name));
+                    if ($position === null) {
+                        return null;
+                    }
+                    array_push($positions, ...$position);
+                } elseif ($type === '#') {
                     $ids[] = $name;
                 } else {
                     $classes[] = $name;
@@ -164,7 +254,7 @@ final class StyleSheet
             }
 
             $tag = in_array($match[1], ['', '*'], true) ? null : strtolower($match[1]);
-            $parts[] = [$combinator, $tag, $ids, $classes];
+            $parts[] = [$combinator, $tag, $ids, $classes, $positions];
             $combinator = ' ';
         }
 
@@ -172,7 +262,73 @@ final class StyleSheet
     }
 
     /**
-     * @param list<array{string, ?string, list<string>, list<string>}> $parts
+     * Parse a pseudo-class that depends on the place among the siblings.
+     *
+     * @return list<Position>|null
+     */
+    private static function parsePosition(string $name): ?array
+    {
+        if (preg_match('/^(first|last|only)-(child|of-type)$/D', $name, $match) === 1) {
+            $isType = $match[2] === 'of-type';
+
+            return match ($match[1]) {
+                'first' => [[false, $isType, 0, 1]],
+                'last' => [[true, $isType, 0, 1]],
+                default => [[false, $isType, 0, 1], [true, $isType, 0, 1]],
+            };
+        }
+        if (preg_match('/^nth-(last-)?(child|of-type)\((.+)\)$/D', $name, $match) !== 1) {
+            return null;
+        }
+
+        $formula = ['odd' => '2n+1', 'even' => '2n'][$match[3]] ?? $match[3];
+        if (preg_match('/^([+-]?\d{0,6})n([+-]\d{1,6})?$/D', $formula, $numbers) === 1) {
+            $step = in_array($numbers[1], ['', '+', '-'], true) ? (int) ($numbers[1] . '1') : (int) $numbers[1];
+            $start = (int) ($numbers[2] ?? 0);
+        } elseif (preg_match('/^[+-]?\d{1,6}$/D', $formula) === 1) {
+            [$step, $start] = [0, (int) $formula];
+        } else {
+            return null;
+        }
+
+        return [[$match[1] !== '', $match[2] === 'of-type', $step, $start]];
+    }
+
+    /**
+     * @param Position $position
+     */
+    private function matchesPosition(array $position, DOMElement $element): bool
+    {
+        if (!$this->positions->offsetExists($element)) {
+            $this->countSiblings($element);
+        }
+        [$fromEnd, $isType, $step, $start] = $position;
+        $distance = $this->positions[$element][($isType ? 2 : 0) + ($fromEnd ? 1 : 0)] - $start;
+
+        return $step === 0 ? $distance === 0 : $distance % $step === 0 && intdiv($distance, $step) >= 0;
+    }
+
+    /**
+     * Count all siblings at once, since a table can have thousands of rows.
+     */
+    private function countSiblings(DOMElement $element): void
+    {
+        $siblings = $types = [];
+        foreach ($element->parentNode->childNodes ?? [$element] as $sibling) {
+            if ($sibling instanceof DOMElement) {
+                $type = strtolower($sibling->tagName);
+                $types[$type] = ($types[$type] ?? 0) + 1;
+                $siblings[] = [$sibling, $types[$type], $type];
+            }
+        }
+        $count = count($siblings);
+        foreach ($siblings as $index => [$sibling, $typeIndex, $type]) {
+            $this->positions[$sibling] = [$index + 1, $count - $index, $typeIndex, $types[$type] - $typeIndex + 1];
+        }
+    }
+
+    /**
+     * @param list<Compound> $parts
      */
     private function matches(array $parts, DOMElement $element): bool
     {
@@ -200,7 +356,7 @@ final class StyleSheet
     }
 
     /**
-     * @param array{string, ?string, list<string>, list<string>} $part
+     * @param Compound $part
      */
     private function matchesCompound(array $part, DOMElement $element): bool
     {
@@ -208,7 +364,7 @@ final class StyleSheet
             throw new ConversionException('The style sheets are too complex');
         }
 
-        [, $tag, $ids, $classes] = $part;
+        [, $tag, $ids, $classes, $positions] = $part;
         if ($tag !== null && strtolower($element->tagName) !== $tag) {
             return false;
         }
@@ -218,7 +374,16 @@ final class StyleSheet
             }
         }
 
-        return $classes === [] || array_diff($classes, self::classes($element)) === [];
+        if ($classes !== [] && array_diff($classes, self::classes($element)) !== []) {
+            return false;
+        }
+        foreach ($positions as $position) {
+            if (!$this->matchesPosition($position, $element)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

@@ -12,21 +12,23 @@ use PdfLib\Page\PageSize;
  *
  * Blocks are placed below each other and text is wrapped with the widths of the
  * fonts. Blocks with "display: inline-block" are placed in lines like words.
- * Floats, positioning, flexbox and grid are not supported: their content is laid
- * out as normal blocks.
+ * Blocks with "position: fixed" are repeated on each page. Floats, other
+ * positioning, flexbox and grid are not supported: their content is laid out as
+ * normal blocks.
  *
  * @phpstan-type TableCells array<int, list<array{column: int, columns: int, rows: int, style: ComputedStyle,
  *     children: list<HtmlElement>, background: array{float, float, float}|null,
  *     borders: array<string, array{float, array{float, float, float}}>,
  *     padding: array<string, float>, align: string, width: string, height: float}>>
  * @phpstan-type TableSpacing array{separate: bool, horizontal: float, vertical: float, top: float, right: float, bottom: float, left: float}
- * @phpstan-type TableGrid array{TableCells, list<float>, int, TableSpacing}
+ * @phpstan-type TableGrid array{TableCells, list<float>, int, TableSpacing, int}
  */
 class LayoutEngine
 {
     private const MAX_COLUMNS = 1000;
     private const MAX_NESTED_TABLES = 20;
     private const MINIMUM_WIDTH = 24.0;
+    private const MAX_REPEATED = 500_000;
 
     private PageSize $pageSize;
     private float $marginTop;
@@ -62,6 +64,17 @@ class LayoutEngine
     private array $markers = [];
 
     private int $tableDepth = 0;
+
+    /** @var array<int, array{HtmlElement, ComputedStyle, float}> Elements for each page, with the style around them and their place, by object ID */
+    private array $fixed = [];
+
+    /** Object ID of the fixed element that is placed right now */
+    private ?int $placed = null;
+
+    /** Numbers for page counters, null if they are not known */
+    private ?int $pageNumber = null;
+    private int $pageCount = 0;
+    private bool $hasLostCounter = false;
 
     /** Baselines of the first and the last line, to align a box with the text around it */
     private ?float $firstBaseline = null;
@@ -190,17 +203,37 @@ class LayoutEngine
         $this->keepFrom = null;
         $this->markers = [];
         $this->tableDepth = 0;
-        $this->cssCache = $this->blockCache = $this->measureCache = $this->childrenCache = [];
+        $this->cssCache = $this->blockCache = $this->measureCache = $this->childrenCache = $this->fixed = [];
+        $this->placed = $this->pageNumber = null;
+        $this->hasLostCounter = false;
 
         $style = new ComputedStyle();
         $style->fontFamily = $this->defaultFontFamily;
         $style->fontSize = $style->rootSize = $this->defaultFontSize;
-        $style = $style->derive('body', array_replace($this->defaultStyles['body'] ?? [], $this->rootStyles), null, $this->getMaxFontSize());
+        $css = array_replace($this->defaultStyles['body'] ?? [], $this->rootStyles);
+        $style = $style->derive('body', $css, null, $this->getMaxFontSize());
 
-        $this->layoutChildren($this->completeTables(array_values($elements)), $style, 0.0, $this->contentWidth);
-        $this->cssCache = $this->blockCache = $this->measureCache = $this->childrenCache = [];
+        $left = self::getSpace($css, $style, ['margin-left', 'padding-left'], $this->contentWidth);
+        $right = self::getSpace($css, $style, ['margin-right', 'padding-right'], $this->contentWidth);
+        if ($this->contentWidth - $left - $right < self::MINIMUM_WIDTH) {
+            $left = $right = 0.0;
+        }
+        $top = min($this->contentHeight / 2, self::getSpace($css, $style, ['padding-top'], $this->contentWidth));
+        $margin = min($this->contentHeight / 2, self::getSpace($css, $style, ['margin-top'], $this->contentWidth));
+        if ($top > 0) {
+            $this->y = $margin + $top;
+        } else {
+            $this->pendingMargin = $margin;
+        }
 
-        return $this->canvas->paginate(
+        $this->layoutChildren(
+            $this->completeTables(array_values($elements)),
+            $style,
+            $left,
+            $this->contentWidth - $left - $right,
+        );
+
+        $pages = $this->canvas->paginate(
             $this->pageSize->getWidth(),
             $this->pageSize->getHeight(),
             $this->marginLeft,
@@ -208,6 +241,150 @@ class LayoutEngine
             $this->contentHeight,
             $this->maxPages,
         );
+        $this->addFixedElements($pages, $left);
+        $this->cssCache = $this->blockCache = $this->measureCache = $this->childrenCache = $this->fixed = [];
+
+        return $pages;
+    }
+
+    /**
+     * Get messages about parts of the last document that could not be shown.
+     *
+     * @return list<string>
+     */
+    public function getWarnings(): array
+    {
+        return $this->hasLostCounter ? ['CSS without effect: counter(page) outside of "position: fixed"'] : [];
+    }
+
+    /**
+     * Draw the elements with "position: fixed" on all pages.
+     *
+     * @param list<LayoutPage> $pages
+     */
+    private function addFixedElements(array $pages, float $left): void
+    {
+        $this->pageCount = count($pages);
+        $contentHeight = $this->contentHeight;
+        $count = 0;
+        // More can be found inside of the ones that are placed.
+        for ($index = 0; $index < count($this->fixed); $index++) {
+            [$element, $style, $y] = array_values($this->fixed)[$index];
+            $hasCounter = self::hasCounter($element);
+            $isBehind = (int) ($this->getCss($element)['z-index'] ?? 0) < 0;
+            $drawn = null;
+
+            foreach ($pages as $page) {
+                if ($drawn === null || $hasCounter) {
+                    $this->pageNumber = $page->getPageNumber();
+                    // The space for page numbers depends on their digits.
+                    $this->measureCache = [];
+                    $this->contentHeight = $this->pageSize->getHeight();
+                    $drawn = $this->layoutFixed($element, $style, $left, $y, $contentHeight);
+                    $this->contentHeight = $contentHeight;
+                }
+                $count += count($drawn);
+                if ($count > self::MAX_REPEATED) {
+                    throw new ConversionException('The elements with "position: fixed" are repeated too often');
+                }
+                if ($isBehind) {
+                    $page->addElementsBehind($drawn);
+                } else {
+                    array_map($page->addElement(...), $drawn);
+                }
+            }
+        }
+        $this->placed = $this->pageNumber = null;
+    }
+
+    /**
+     * @param float $left Place if the element has no "left" or "right"
+     * @param float $top Place if the element has no "top" or "bottom"
+     * @param float $height Height of the area that positions refer to
+     * @return array<LayoutElement>
+     */
+    private function layoutFixed(HtmlElement $element, ComputedStyle $parent, float $left, float $top, float $height): array
+    {
+        $id = $this->placed = spl_object_id($element);
+        unset($this->blockCache[$id]);
+        $css = $this->getCss($element);
+        $style = $parent->derive($element->getTagName(), $css, $this->getHref($element), $this->getMaxFontSize());
+        $width = $this->contentWidth;
+        $position = static fn(string $side, float $percentOf): ?float => Css::length(
+            $css[$side] ?? '',
+            $style->fontSize,
+            $style->rootSize,
+            $percentOf,
+        );
+        $sides = [
+            'left' => $position('left', $width),
+            'right' => $position('right', $width),
+            'top' => $position('top', $height),
+            'bottom' => $position('bottom', $height),
+        ];
+
+        [$minimum, $maximum] = $this->measureBlock($element, $parent, $width);
+        $margins = self::getSpace($css, $style, ['margin-left', 'margin-right'], $width);
+        $room = $width - ($sides['left'] ?? 0.0) - ($sides['right'] ?? 0.0);
+        $wanted = $element->isImage() ? null : $this->getGivenWidth($element, $css, $style, $width);
+        $outer = match (true) {
+            $wanted !== null => $wanted + $margins,
+            $element->isImage() => $maximum + $margins,
+            $sides['left'] !== null && $sides['right'] !== null => $room,
+            default => min(max($minimum, $room), $maximum + 0.01),
+        };
+        $outer = max(1.0, min($outer, $this->pageSize->getWidth()));
+
+        // Percentages refer to the page here, not to the box around the element.
+        if ($element->isImage()) {
+            $this->cssCache[$id]['width'] = "{$maximum}pt";
+        }
+        $given = Css::length($css['height'] ?? '', $style->fontSize, $style->rootSize, $height);
+        if ($given !== null) {
+            $this->cssCache[$id]['height'] = "{$given}pt";
+        } elseif (!$element->isImage() && $sides['top'] !== null && $sides['bottom'] !== null) {
+            $space = $height - $sides['top'] - $sides['bottom'] - self::getSpace($css, $style, ['margin-top', 'margin-bottom'], $width);
+            $this->cssCache[$id]['height'] = max(0.0, $space) . 'pt';
+        }
+
+        $box = $this->layoutSeparately($element, $parent, $outer, $outer - $margins);
+        $x = match (true) {
+            $sides['left'] !== null && $sides['right'] !== null
+                && strtolower($css['margin-left'] ?? '') === 'auto' && strtolower($css['margin-right'] ?? '') === 'auto'
+                => $sides['left'] + ($room - $outer) / 2,
+            $sides['left'] !== null => $sides['left'],
+            $sides['right'] !== null => $width - $sides['right'] - $outer,
+            default => $left,
+        };
+        $y = match (true) {
+            $sides['top'] !== null => $sides['top'],
+            $sides['bottom'] !== null => $height - $sides['bottom'] - $box[1],
+            default => $top,
+        };
+
+        return $box[0]->getElements($this->marginLeft + $x, $this->pageSize->getHeight() - $this->marginTop - $y);
+    }
+
+    private static function hasCounter(HtmlElement $element): bool
+    {
+        if ($element->getTagName() === HtmlParser::COUNTER) {
+            return true;
+        }
+        foreach ($element->getChildren() as $child) {
+            if (self::hasCounter($child)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Check if an element is taken out of the text and placed on each page.
+     */
+    private function isFixed(HtmlElement $element): bool
+    {
+        return strtolower($this->getCss($element)['position'] ?? '') === 'fixed' && spl_object_id($element) !== $this->placed;
     }
 
     /**
@@ -324,7 +501,7 @@ class LayoutEngine
             $paddingTop = $length('padding-top') + ($borders['top'][0] ?? 0.0);
             $paddingBottom = $length('padding-bottom') + ($borders['bottom'][0] ?? 0.0);
             $isDecorated = $background !== null || $borders !== [];
-            $height = min($this->contentHeight, $length('height'));
+            $height = min($this->contentHeight, max(0.0, Css::length($css['height'] ?? '', $style->fontSize, $style->rootSize) ?? 0.0));
 
             if ($isDecorated || $paddingTop > 0 || $height > 0) {
                 $this->applyMargin();
@@ -502,6 +679,16 @@ class LayoutEngine
                 continue;
             }
 
+            if ($tag === HtmlParser::COUNTER) {
+                if ($this->pageNumber === null) {
+                    $this->hasLostCounter = true;
+                } else {
+                    $runs[] = $this->createRun((string) ($element->getContent() === 'pages' ? $this->pageCount : $this->pageNumber), $style);
+                    $space = false;
+                }
+                continue;
+            }
+
             if ($tag === 'br') {
                 $runs[] = $this->createRun("\n", $style);
                 $space = true;
@@ -510,6 +697,15 @@ class LayoutEngine
 
             $css = $this->getCss($element);
             if (strtolower($css['display'] ?? '') === 'none') {
+                continue;
+            }
+            if ($this->isFixed($element)) {
+                if (!$measure) {
+                    $y = $this->y + $this->pendingMargin;
+                    $outside = clone $style;
+                    $outside->background = null;
+                    $this->fixed[spl_object_id($element)] ??= [$element, $outside, $y < $this->contentHeight ? $y : 0.0];
+                }
                 continue;
             }
             $child = $style->derive($tag, $css, $this->getHref($element), $this->getMaxFontSize());
@@ -558,24 +754,37 @@ class LayoutEngine
         $outer = $wanted !== null ? $wanted + $margins : $maximum + 0.01;
         $outer = max(1.0, min($outer, $width));
 
+        $outside = clone $parent;
+        $outside->background = null;
+        $outside->rise -= $style->rise;
+        [$canvas, $height, $baseline] = $this->layoutSeparately($element, $outside, $outer, max(0.0, $outer - $margins));
+        $align = strtolower(trim($css['vertical-align'] ?? ''));
+
+        return $this->createRun('', $style, new InlineBox($minimum, $outer, $height, $baseline, $align, $canvas));
+    }
+
+    /**
+     * Layout an element on a canvas of its own.
+     *
+     * @param float $outer Width with margins
+     * @param float $width Width without margins
+     * @return array{Canvas, float, float} Content, height, and the baseline of the text
+     */
+    private function layoutSeparately(HtmlElement $element, ComputedStyle $parent, float $outer, float $width): array
+    {
         $state = [$this->canvas, $this->y, $this->pendingMargin, $this->keepFrom, $this->markers, $this->firstBaseline, $this->lastBaseline];
         $canvas = $this->canvas = new Canvas();
         $this->y = $this->pendingMargin = 0.0;
         $this->keepFrom = $this->firstBaseline = $this->lastBaseline = null;
         $this->markers = [];
 
-        $outside = clone $parent;
-        $outside->background = null;
-        $outside->rise -= $style->rise;
-        $this->layoutBlock($element, $outside, 0.0, $outer, 1, max(0.0, $outer - $margins));
+        $this->layoutBlock($element, $parent, 0.0, $outer, 1, $width);
         $this->applyMargin();
         $height = $this->y;
         $baseline = ($this->isTable($element) ? $this->firstBaseline : $this->lastBaseline) ?? $height;
         [$this->canvas, $this->y, $this->pendingMargin, $this->keepFrom, $this->markers, $this->firstBaseline, $this->lastBaseline] = $state;
 
-        $align = strtolower(trim($css['vertical-align'] ?? ''));
-
-        return $this->createRun('', $style, new InlineBox($minimum, $outer, $height, $baseline, $align, $canvas));
+        return [$canvas, $height, $baseline];
     }
 
     /**
@@ -591,7 +800,7 @@ class LayoutEngine
             return null;
         }
         // Blocks and tables include their padding and borders in the width.
-        $isContent = $this->isInlineBox($element) && !$this->isTable($element)
+        $isContent = ($this->isInlineBox($element) || spl_object_id($element) === $this->placed) && !$this->isTable($element)
             && strtolower(trim($css['box-sizing'] ?? '')) !== 'border-box';
 
         return $isContent ? $width + $this->getFrameWidth($css, $style) : $width;
@@ -787,7 +996,7 @@ class LayoutEngine
             }
         }
 
-        [$cells, $rows, , $spacing] = $grid;
+        [$cells, $rows, , $spacing, $headerCount] = $grid;
         if ($cells === []) {
             $this->tableDepth--;
             return;
@@ -820,14 +1029,29 @@ class LayoutEngine
         }
         $this->y += $spacing['top'] + $spacing['vertical'];
 
-        /** @var array<int, list<array{float, float, string, BoxDecoration, array{int, int, int}, array{int, int, int}}>> $open Cells by the row they end in */
+        /** @var array<int, list<array{float, float, string, BoxDecoration, array{int, int, int, int}, array{int, int, int, int}}>> $open Cells by the row they end in */
         $open = [];
         $markers = $this->markers;
         $this->markers = [];
         $keepFrom = $this->keepFrom;
 
+        $headerStart = $headerEnd = $this->canvas->mark();
+        $headerTop = $headerBottom = $lastBottom = $this->y;
+        foreach ($cells as $index => $row) {
+            foreach ($row as $cell) {
+                if ($index < $headerCount && $index + $cell['rows'] > $headerCount) {
+                    // The header is not complete without the rows below it.
+                    $headerCount = 0;
+                }
+            }
+        }
+
         foreach ($rows as $index => $minimumHeight) {
             $top = $this->y;
+            if ($index === $headerCount) {
+                $headerEnd = $this->canvas->mark();
+                $headerBottom = $top;
+            }
             $bottom = $top + $minimumHeight;
 
             foreach ($cells[$index] ?? [] as $cell) {
@@ -871,15 +1095,20 @@ class LayoutEngine
             }
             unset($open[$index]);
 
+            $lastBottom = $bottom;
             $this->y = $bottom + $spacing['vertical'];
             if ($index === array_key_last($rows)) {
                 $this->y += $spacing['bottom'];
             }
             // The frame of the table stays with its first and last row.
             $this->canvas->keepTogether(
-                $index === 0 ? $keepFrom ?? $start : $top,
+                $index === 0 || $index === $headerCount ? $keepFrom ?? $start : $top,
                 $box !== null && $index === array_key_last($rows) ? $this->y : $bottom,
             );
+        }
+
+        if ($headerCount > 0 && $headerCount < count($rows)) {
+            $this->canvas->repeatHeader($headerStart, $headerEnd, $headerTop, $headerBottom, $lastBottom);
         }
 
         if ($box !== null) {
@@ -896,9 +1125,9 @@ class LayoutEngine
      *
      * Parts that are missing between "display: table" and its content are added.
      *
-     * @return list<array{HtmlElement|null, list<array{HtmlElement|null, list<HtmlElement>}>, ComputedStyle,
-     *     array{float, float, float}|null, string}> Row, cells with the content of those that have no element,
-     *     and the style, background and vertical alignment of the section
+     * @return array{list<array{HtmlElement|null, list<array{HtmlElement|null, list<HtmlElement>}>, ComputedStyle,
+     *     array{float, float, float}|null, string}>, int} Row, cells with the content of those that have no element,
+     *     and the style, background and vertical alignment of the section; and the number of rows in the header
      */
     private function collectRows(HtmlElement $table, ComputedStyle $tableStyle): array
     {
@@ -938,7 +1167,7 @@ class LayoutEngine
         }
         $addLoose();
 
-        return array_merge($sections['thead'], $sections['tbody'], $sections['tfoot']);
+        return [array_merge($sections['thead'], $sections['tbody'], $sections['tfoot']), count($sections['thead'])];
     }
 
     /**
@@ -1041,11 +1270,12 @@ class LayoutEngine
     /**
      * Assign table cells to rows and columns.
      *
-     * @return TableGrid Cells by row, minimum row heights, the number of columns, and the space around the cells
+     * @return TableGrid Cells by row, minimum row heights, the number of columns, the space around the cells,
+     *     and the number of header rows
      */
     private function buildGrid(HtmlElement $table, ComputedStyle $tableStyle): array
     {
-        $rows = $this->collectRows($table, $tableStyle);
+        [$rows, $headerCount] = $this->collectRows($table, $tableStyle);
 
         $cells = $heights = [];
         /** @var array<int, int> $occupied Row in which a column is free again */
@@ -1139,7 +1369,7 @@ class LayoutEngine
             }
         }
 
-        return [$cells, $heights, count($starts), $spacing];
+        return [$cells, $heights, count($starts), $spacing, $headerCount];
     }
 
     /**
@@ -1433,13 +1663,13 @@ class LayoutEngine
         $display = strtolower($css['display'] ?? '');
         $result = match (true) {
             $display === 'none' => false,
-            $this->isInlineBox($element) => false,
+            $this->isFixed($element), $this->isInlineBox($element) => false,
             in_array($display, ['block', 'list-item', 'flex', 'grid', 'table', 'flow-root'], true) => true,
             str_starts_with($display, 'table-') => true,
             str_starts_with($display, 'inline') && !$element->isTable() => false,
             default => $element->isBlock() || $element->isTable(),
         };
-        foreach ($result || $tag === 'img' || $display === 'none' || $this->isInlineBox($element) ? [] : $element->getChildren() as $child) {
+        foreach ($result || $tag === 'img' || $display === 'none' || $this->isInlineBox($element) || $this->isFixed($element) ? [] : $element->getChildren() as $child) {
             if ($this->isBlockLevel($child)) {
                 $result = true;
                 break;

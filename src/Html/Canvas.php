@@ -15,6 +15,7 @@ namespace PdfLib\Html;
 final class Canvas
 {
     private const EPSILON = 0.001;
+    private const MAX_REPEATED = 500_000;
 
     /** @var list<array{float, float, list<LayoutElement>}> Top, bottom and content of parts that are never cut */
     private array $atoms = [];
@@ -24,6 +25,14 @@ final class Canvas
 
     /** @var list<array{float, float}> Areas that stay on one page if they fit */
     private array $keeps = [];
+
+    /**
+     * Headers of tables, to repeat on the following pages: marks around the
+     * content, top, bottom, and the end of the table.
+     *
+     * @var list<array{array{int, int, int, int}, array{int, int, int, int}, float, float, float}>
+     */
+    private array $headers = [];
 
     /** @var list<float> Positions of forced page breaks */
     private array $breaks = [];
@@ -49,7 +58,14 @@ final class Canvas
      */
     public function merge(self $other, float $x, float $y): void
     {
-        $other->shift([0, 0, 0], $other->mark(), $y);
+        $other->shift([0, 0, 0, 0], $other->mark(), $y);
+        $mark = $this->mark();
+        $move = static fn(array $position): array => [
+            $position[0] + $mark[0], $position[1] + $mark[1], $position[2] + $mark[2], $position[3] + $mark[3],
+        ];
+        foreach ($other->headers as [$from, $to, $top, $bottom, $end]) {
+            $this->headers[] = [$move($from), $move($to), $top, $bottom, $end];
+        }
         foreach ($other->atoms as $atom) {
             foreach ($atom[2] as $element) {
                 $element->setX($element->getX() + $x);
@@ -68,6 +84,18 @@ final class Canvas
         $this->keeps[] = [$top, $bottom];
     }
 
+    /**
+     * Repeat the content between two marks on each page on which a table continues.
+     *
+     * @param array{int, int, int, int} $from
+     * @param array{int, int, int, int} $to
+     * @param float $end End of the last row of the table
+     */
+    public function repeatHeader(array $from, array $to, float $top, float $bottom, float $end): void
+    {
+        $this->headers[] = [$from, $to, $top, $bottom, $end];
+    }
+
     public function addPageBreak(float $top): void
     {
         $this->breaks[] = $top;
@@ -76,18 +104,18 @@ final class Canvas
     /**
      * Get the current end of the content, for shift().
      *
-     * @return array{int, int, int}
+     * @return array{int, int, int, int}
      */
     public function mark(): array
     {
-        return [count($this->atoms), count($this->decorations), count($this->keeps)];
+        return [count($this->atoms), count($this->decorations), count($this->keeps), count($this->headers)];
     }
 
     /**
      * Move the content between two marks down.
      *
-     * @param array{int, int, int} $from
-     * @param array{int, int, int} $to
+     * @param array{int, int, int, int} $from
+     * @param array{int, int, int, int} $to
      */
     public function shift(array $from, array $to, float $distance): void
     {
@@ -106,6 +134,36 @@ final class Canvas
             $this->keeps[$i][0] += $distance;
             $this->keeps[$i][1] += $distance;
         }
+        for ($i = $from[3]; $i < $to[3]; $i++) {
+            $this->headers[$i][2] += $distance;
+            $this->headers[$i][3] += $distance;
+            $this->headers[$i][4] += $distance;
+        }
+    }
+
+    /**
+     * Get everything as if the page had no end. The canvas must not be used afterwards.
+     *
+     * @param float $left Distance from the left
+     * @param float $top PDF coordinate of the upper end
+     * @return array<LayoutElement>
+     */
+    public function getElements(float $left, float $top): array
+    {
+        $page = new LayoutPage(1, 0.0, 0.0);
+        foreach ($this->decorations as $box) {
+            if ($box->bottom - $box->top > self::EPSILON) {
+                $box->x += $left;
+                $this->drawBox($page, $box, 0.0, PHP_FLOAT_MAX, $top);
+            }
+        }
+        foreach ($this->atoms as [, , $elements]) {
+            foreach ($elements as $element) {
+                $page->addElement($element->setX($left + $element->getX())->setY($top - $element->getY()));
+            }
+        }
+
+        return $page->getElements();
     }
 
     /**
@@ -121,6 +179,19 @@ final class Canvas
         foreach ($this->decorations as $box) {
             $box->x += $contentLeft;
         }
+
+        // Elements are moved when they are placed, so headers need a copy.
+        $headers = [];
+        foreach ($this->headers as [$from, $to, $top, $bottom, $end]) {
+            $elements = [];
+            for ($i = $from[0]; $i < $to[0]; $i++) {
+                foreach ($this->atoms[$i][2] as $element) {
+                    $elements[] = clone $element;
+                }
+            }
+            $headers[] = [$from[1], $to[1], $top, $bottom, $end, $elements];
+        }
+        usort($headers, static fn(array $a, array $b): int => $a[3] <=> $b[3]);
 
         $atoms = $this->atoms;
         usort($atoms, static fn(array $a, array $b): int => $a[0] <=> $b[0]);
@@ -145,7 +216,9 @@ final class Canvas
         sort($breaks);
 
         $pages = [];
-        $atomIndex = $rangeIndex = $boxIndex = $breakIndex = 0;
+        $atomIndex = $rangeIndex = $boxIndex = $breakIndex = $headerIndex = $repeated = 0;
+        /** @var array<int, true> $openHeaders */
+        $openHeaders = [];
         /** @var array<int, true> $active */
         $active = [];
         $start = 0.0;
@@ -156,7 +229,24 @@ final class Canvas
             }
             $page = new LayoutPage(count($pages) + 1, $pageWidth, $pageHeight);
             $pages[] = $page;
-            $end = $start + $contentHeight;
+
+            // Headers of the tables that continue here take up the top of the page.
+            for (; isset($headers[$headerIndex]) && $headers[$headerIndex][3] <= $start + self::EPSILON; $headerIndex++) {
+                $openHeaders[$headerIndex] = true;
+            }
+            $pageHeaders = [];
+            $reserved = 0.0;
+            foreach (array_keys($openHeaders) as $index) {
+                [, , $top, $bottom, $tableEnd] = $headers[$index];
+                if ($tableEnd <= $start + self::EPSILON) {
+                    unset($openHeaders[$index]);
+                } elseif ($reserved + $bottom - $top <= $contentHeight / 2) {
+                    $pageHeaders[] = [...$headers[$index], $reserved];
+                    $reserved += $bottom - $top;
+                }
+            }
+            $pageTop = $contentTop - $reserved;
+            $end = $start + $contentHeight - $reserved;
 
             while (isset($breaks[$breakIndex]) && $breaks[$breakIndex] <= $start + self::EPSILON) {
                 $breakIndex++;
@@ -186,7 +276,15 @@ final class Canvas
             ksort($active);
             $split = false;
             foreach (array_keys($active) as $index) {
-                $this->drawBox($page, $boxes[$index], $start, $end, $contentTop);
+                $box = $boxes[$index];
+                $extra = 0.0;
+                foreach ($box->top < $start - self::EPSILON ? $pageHeaders : [] as [$first, , $top, $bottom]) {
+                    // A box around the whole table is also around its header.
+                    if ($index < $first && $box->top <= $top + self::EPSILON && $box->bottom >= $bottom - self::EPSILON) {
+                        $extra += $bottom - $top;
+                    }
+                }
+                $this->drawBox($page, $box, $start, $end, $pageTop, $extra);
                 if ($boxes[$index]->bottom <= $end + self::EPSILON) {
                     unset($active[$index]);
                 } else {
@@ -194,10 +292,28 @@ final class Canvas
                 }
             }
 
+            foreach ($pageHeaders as [$first, $last, $top, , , $elements, $offset]) {
+                $repeated += $last - $first + count($elements);
+                if ($repeated > self::MAX_REPEATED) {
+                    throw new ConversionException('The headers of the tables are repeated too often');
+                }
+                for ($i = $first; $i < $last; $i++) {
+                    if ($this->decorations[$i]->bottom - $this->decorations[$i]->top > self::EPSILON) {
+                        $this->drawBox($page, $this->decorations[$i], $top, PHP_FLOAT_MAX, $contentTop - $offset);
+                    }
+                }
+                foreach ($elements as $element) {
+                    $element = clone $element;
+                    $element->setX($contentLeft + $element->getX());
+                    $element->setY($contentTop - $offset - ($element->getY() - $top));
+                    $page->addElement($element);
+                }
+            }
+
             for (; isset($atoms[$atomIndex]) && $atoms[$atomIndex][0] < $end - self::EPSILON; $atomIndex++) {
                 foreach ($atoms[$atomIndex][2] as $element) {
                     $element->setX($contentLeft + $element->getX());
-                    $element->setY($contentTop - ($element->getY() - $start));
+                    $element->setY($pageTop - ($element->getY() - $start));
                     $page->addElement($element);
                 }
             }
@@ -216,12 +332,21 @@ final class Canvas
         return $pages;
     }
 
-    private function drawBox(LayoutPage $page, BoxDecoration $box, float $start, float $end, float $contentTop): void
-    {
+    /**
+     * @param float $extra Height to add above a box that continues from the page before
+     */
+    private function drawBox(
+        LayoutPage $page,
+        BoxDecoration $box,
+        float $start,
+        float $end,
+        float $contentTop,
+        float $extra = 0.0,
+    ): void {
         $top = max($box->top, $start);
         $bottom = min($box->bottom, $end);
         $y = $contentTop - ($bottom - $start);
-        $height = $bottom - $top;
+        $height = $bottom - $top + $extra;
 
         if ($box->background !== null) {
             $page->addElement(LayoutElement::rectangle($box->x, $y, $box->width, $height)->setBackgroundColor($box->background));

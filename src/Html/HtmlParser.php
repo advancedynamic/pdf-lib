@@ -37,8 +37,44 @@ class HtmlParser
     private int $count = 0;
     private int $textBytes = 0;
 
+    /** Properties that have no effect, with the values that do not need one */
+    private const UNSUPPORTED = [
+        'float' => ['none'],
+        'position' => ['static', 'relative', 'fixed'],
+        'display' => [
+            'none', 'inline', 'block', 'list-item', 'flow-root', 'inline-block', 'table', 'inline-table', 'table-row', 'table-cell',
+            'table-caption', 'table-header-group', 'table-row-group', 'table-footer-group', 'table-column', 'table-column-group',
+            'inherit', 'initial',
+        ],
+        'transform' => ['none'],
+        'opacity' => ['1', '100%'],
+        'border-radius' => ['0', '0px'],
+        'letter-spacing' => ['normal', '0', '0px'],
+        'word-spacing' => ['normal', '0', '0px'],
+        'box-shadow' => ['none'],
+        'background-image' => ['none'],
+        'column-count' => ['auto', '1'],
+        'writing-mode' => ['horizontal-tb'],
+        'min-width' => ['auto', '0', '0px'],
+        'max-width' => ['none', '100%'],
+        'min-height' => ['auto', '0', '0px'],
+        'max-height' => ['none', '100%'],
+    ];
+
+    /** Tag name of a page number. HTML can not contain it. */
+    public const COUNTER = '::counter';
+
     /** @var array<string, string> */
     private array $rootStyles = [];
+
+    /** @var array<string, string> */
+    private array $pageStyles = [];
+
+    /** @var array<string, true> Declarations without effect */
+    private array $unsupported = [];
+
+    /** @var list<string> */
+    private array $warnings = [];
 
     /**
      * @param string $encoding Encoding for HTML that has no byte order mark or charset declaration
@@ -64,7 +100,7 @@ class HtmlParser
 
         $this->styleSheet = new StyleSheet();
         $this->count = $this->textBytes = 0;
-        $this->rootStyles = [];
+        $this->rootStyles = $this->pageStyles = $this->unsupported = $this->warnings = [];
 
         $html = $this->prepareHtml();
         $dom = new DOMDocument();
@@ -84,7 +120,9 @@ class HtmlParser
         }
 
         foreach ($dom->getElementsByTagName('style') as $style) {
-            $this->styleSheet->add(mb_decode_numericentity($style->textContent, [0x80, 0x10FFFF, 0, 0x1FFFFF], 'UTF-8'));
+            $css = mb_decode_numericentity($style->textContent, [0x80, 0x10FFFF, 0, 0x1FFFFF], 'UTF-8');
+            $this->findFunctions($css);
+            $this->styleSheet->add($css);
         }
 
         $root = $dom->documentElement;
@@ -98,7 +136,46 @@ class HtmlParser
             $this->rootStyles = array_replace($this->rootStyles, $this->getStyles($body));
         }
 
-        return $this->parseNode($body, true);
+        $elements = $this->parseNode($body, true);
+        $this->pageStyles = $this->styleSheet->getPageStyles();
+        if ($this->unsupported !== []) {
+            $this->warnings[] = 'CSS without effect: ' . implode(', ', array_keys($this->unsupported));
+        }
+        if ($this->styleSheet->getIgnored() !== []) {
+            $this->warnings[] = 'CSS rules without effect: ' . implode(', ', $this->styleSheet->getIgnored());
+        }
+        $this->styleSheet = new StyleSheet();
+
+        return $elements;
+    }
+
+    /**
+     * Get the declarations of "@page". Available after parse().
+     *
+     * @return array<string, string>
+     */
+    public function getPageStyles(): array
+    {
+        return $this->pageStyles;
+    }
+
+    /**
+     * Get messages about styles that are not supported. Available after parse().
+     *
+     * @return list<string>
+     */
+    public function getWarnings(): array
+    {
+        return $this->warnings;
+    }
+
+    private function findFunctions(string $css): void
+    {
+        foreach (['var', 'calc'] as $function) {
+            if (stripos($css, "$function(") !== false) {
+                $this->unsupported["$function()"] = true;
+            }
+        }
     }
 
     /**
@@ -376,9 +453,11 @@ class HtmlParser
                 $element->setAttribute($name, $node->getAttribute($name));
             }
         }
-        foreach ($this->getStyles($node) as $property => $value) {
+        $styles = $this->getStyles($node);
+        foreach ($styles as $property => $value) {
             $element->setStyle($property, $value);
         }
+        $this->findUnsupported($styles, $tagName);
 
         if ($tagName === 'br') {
             $element->setContent("\n");
@@ -386,12 +465,97 @@ class HtmlParser
             $element->setContent($node->getAttribute('src'));
         } else {
             $isBlock = $tagName !== 'pre' && ($element->isBlock() || in_array($tagName, ['td', 'th', 'thead', 'tbody', 'tfoot'], true));
+            $hasPseudoElements = $this->styleSheet->hasPseudoElements();
+            $before = $hasPseudoElements ? $this->createPseudoElement($node, 'before') : null;
+            if ($before !== null) {
+                $element->addChild($before);
+            }
             foreach ($this->parseNode($node, $isBlock) as $child) {
                 $element->addChild($child);
+            }
+            $after = $hasPseudoElements ? $this->createPseudoElement($node, 'after') : null;
+            if ($after !== null) {
+                $element->addChild($after);
             }
         }
 
         return $element;
+    }
+
+    /**
+     * @param array<string, string> $styles
+     */
+    private function findUnsupported(array $styles, string $tagName): void
+    {
+        foreach (array_intersect_key($styles, self::UNSUPPORTED) as $property => $value) {
+            $value = strtolower(trim($value));
+            if (in_array($value, self::UNSUPPORTED[$property], true) || ($tagName === 'img' && $property === 'max-width')) {
+                continue;
+            }
+            $name = in_array($property, ['display', 'position'], true) ? "$property: " . mb_strimwidth(mb_scrub($value, 'UTF-8'), 0, 30) : $property;
+            if (count($this->unsupported) < 30) {
+                $this->unsupported[$name] = true;
+            }
+        }
+    }
+
+    /**
+     * Create the element for "::before" or "::after", if the style sheets have content for it.
+     */
+    private function createPseudoElement(DOMElement $node, string $name): ?HtmlElement
+    {
+        [$normal, $important] = $this->styleSheet->match($node, $name);
+        $styles = array_replace($normal, $important);
+        $content = trim($styles['content'] ?? '');
+        if ($content === '' || in_array(strtolower($content), ['none', 'normal'], true)) {
+            return null;
+        }
+        unset($styles['content']);
+
+        $element = new HtmlElement('span');
+        foreach ($styles as $property => $value) {
+            $element->setStyle($property, $value);
+        }
+        $this->findUnsupported($styles, 'span');
+
+        $pattern = '/\G\s*(?:"((?:[^"\\\\]|\\\\.)*+)"|\'((?:[^\'\\\\]|\\\\.)*+)\'|counter\(\s*(pages?)\s*(?:,[^)]*)?\)|attr\(\s*([\w-]+)\s*\)|(\S+))/is';
+        preg_match_all($pattern, $content, $parts, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL);
+        foreach ($parts as $part) {
+            if (($part[5] ?? null) !== null) {
+                $this->unsupported['content: ' . mb_strimwidth(mb_scrub($part[5], 'UTF-8'), 0, 30)] = true;
+                continue;
+            }
+            if (($part[3] ?? null) !== null) {
+                $child = new HtmlElement(self::COUNTER, strtolower($part[3]));
+            } else {
+                $text = ($part[4] ?? null) !== null ? $node->getAttribute($part[4]) : self::unescape($part[1] ?? $part[2] ?? '');
+                $this->textBytes += strlen($text);
+                if ($this->textBytes > self::MAX_TEXT_BYTES) {
+                    throw new ConversionException('The HTML has more than ' . self::MAX_TEXT_BYTES . ' bytes of text');
+                }
+                $child = new HtmlElement('text', $text);
+            }
+            if (++$this->count > self::MAX_ELEMENTS) {
+                throw new ConversionException('The HTML has more than ' . self::MAX_ELEMENTS . ' elements');
+            }
+            $element->addChild($child);
+        }
+
+        return $element;
+    }
+
+    /**
+     * Replace the escape sequences of a CSS string.
+     */
+    private static function unescape(string $text): string
+    {
+        return preg_replace_callback(
+            '/\\\\(?:([0-9a-f]{1,6})\s?|(.))/isu',
+            static fn(array $match): string => ($match[2] ?? '') !== ''
+                ? $match[2]
+                : (mb_chr((int) hexdec($match[1]), 'UTF-8') ?: "\u{FFFD}"),
+            mb_scrub($text, 'UTF-8'),
+        ) ?? '';
     }
 
     /**
@@ -402,7 +566,9 @@ class HtmlParser
     private function getStyles(DOMElement $node): array
     {
         [$normal, $important] = $this->styleSheet->match($node);
-        [$inline, $inlineImportant] = Css::parseDeclarations($node->getAttribute('style'));
+        $style = $node->getAttribute('style');
+        $this->findFunctions($style);
+        [$inline, $inlineImportant] = Css::parseDeclarations($style);
 
         return array_replace(self::getAttributeStyles($node), $normal, $inline, $important, $inlineImportant);
     }

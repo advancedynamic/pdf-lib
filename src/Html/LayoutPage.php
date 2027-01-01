@@ -58,6 +58,18 @@ class LayoutPage
     }
 
     /**
+     * Add elements below all others.
+     *
+     * @param array<LayoutElement> $elements
+     */
+    public function addElementsBehind(array $elements): self
+    {
+        $this->elements = [...array_values($elements), ...$this->elements];
+
+        return $this;
+    }
+
+    /**
      * Get all elements.
      *
      * @return array<LayoutElement>

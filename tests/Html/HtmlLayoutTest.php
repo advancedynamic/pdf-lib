@@ -637,7 +637,7 @@ final class HtmlLayoutTest extends TestCase
             . '<style>p:before{content:"<p>"} p{color:red}</style><p>3 < 4 & 5 > 1</p><!-- open <p>no</p>',
         );
 
-        self::assertSame('one|two|3 < 4 & 5 > 1', DrawnText::readStrings($pdf)[0]);
+        self::assertSame('<p>|one|<p>|two|<p>|3 < 4 & 5 > 1', DrawnText::readStrings($pdf)[0]);
         self::assertStringStartsWith('1.0000 0.0000 0.0', DrawnText::find($pdf, 'one')->color);
     }
 
