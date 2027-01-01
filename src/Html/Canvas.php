@@ -16,6 +16,8 @@ final class Canvas
 {
     private const EPSILON = 0.001;
     private const MAX_REPEATED = 500_000;
+    /** Empty space inside of a box that may be left out at the end of a page */
+    private const MAX_CUT = 24.0;
 
     /** @var list<array{float, float, list<LayoutElement>}> Top, bottom and content of parts that are never cut */
     private array $atoms = [];
@@ -359,6 +361,7 @@ final class Canvas
             for (; isset($spaces[$spaceIndex]) && $spaces[$spaceIndex][0] < $end - self::EPSILON; $spaceIndex++) {
                 $openSpaces[] = $spaces[$spaceIndex];
             }
+            $limit = $end;
             $space = 0.0;
             foreach ($openSpaces as $index => [, $bottom, $height]) {
                 if ($bottom <= $start + self::EPSILON) {
@@ -375,6 +378,7 @@ final class Canvas
             if (isset($breaks[$breakIndex]) && $breaks[$breakIndex] < $end) {
                 $end = $breaks[$breakIndex];
             }
+            $limit = min($limit, $breaks[$breakIndex] ?? $limit);
 
             // Move the end up until it cuts nothing that has to stay whole
             $candidates = [];
@@ -395,9 +399,22 @@ final class Canvas
                 $active[$boxOrder[$boxIndex]] = true;
             }
             ksort($active);
+            $closed = [];
+            $last = null;
+            $overhang = false;
+            for ($i = $atomIndex; isset($atoms[$i]) && $atoms[$i][0] < $end - self::EPSILON; $i++) {
+                $last = $atoms[$i][0];
+                $overhang = $overhang || $atoms[$i][1] > $end + self::EPSILON;
+            }
+            for ($j = $layerIndex; isset($layers[$j]) && $layers[$j][2] < $end - self::EPSILON; $j++);
+            if ($last !== null && !$overhang) {
+                $next = min($atoms[$i][0] ?? INF, $layers[$j][2] ?? INF, isset($boxOrder[$boxIndex]) ? $boxes[$boxOrder[$boxIndex]]->top : INF);
+                $closed = self::closeBoxes($boxes, array_keys($active), $end, $limit, $last, $next);
+            }
             $split = false;
             foreach (array_keys($active) as $index) {
                 $box = $boxes[$index];
+                $boxEnd = isset($closed[$index]) ? max($end, $box->bottom) : $end;
                 $extra = 0.0;
                 foreach ($box->top < $start - self::EPSILON ? $pageHeaders : [] as [$first, , $top, $bottom]) {
                     // A box around the whole table is also around its header.
@@ -405,8 +422,8 @@ final class Canvas
                         $extra += $bottom - $top;
                     }
                 }
-                $this->drawBox($page, $box, $start, $end, $contentTopOfPage, $extra);
-                if ($boxes[$index]->bottom <= $end + self::EPSILON) {
+                $this->drawBox($page, $box, $start, $boxEnd, $contentTopOfPage, $extra);
+                if ($box->bottom <= $boxEnd + self::EPSILON) {
                     unset($active[$index]);
                 } else {
                     $split = true;
@@ -458,6 +475,39 @@ final class Canvas
         } while ($split || $next !== []);
 
         return $pages;
+    }
+
+    /**
+     * End boxes on a page if only empty space would be left of them on the next one.
+     *
+     * @param array<int, BoxDecoration> $boxes
+     * @param list<int> $active Numbers of the boxes on the page, from the outside to the inside
+     * @param float $end End of the page
+     * @param float $limit Where boxes on the page may end
+     * @param float $last Top of the last content on the page
+     * @param float $next Top of the next content
+     * @return array<int, true> Numbers of the boxes that were made smaller
+     */
+    private static function closeBoxes(array $boxes, array $active, float $end, float $limit, float $last, float $next): array
+    {
+        $closed = [];
+        foreach (array_reverse($active) as $index) {
+            $box = $boxes[$index];
+            if ($box->bottom <= $end + self::EPSILON) {
+                continue;
+            }
+            $isInvisible = $box->background === null && array_diff(array_keys($box->borders), ['top']) === [];
+            if ($last < $box->top - self::EPSILON || $next < $box->bottom - self::EPSILON
+                || (!$isInvisible && $box->bottom - $limit > self::MAX_CUT)
+            ) {
+                // The boxes around this one have to stay open as well.
+                break;
+            }
+            $box->bottom = min($box->bottom, max($end, $limit));
+            $closed[$index] = true;
+        }
+
+        return $closed;
     }
 
     /**
