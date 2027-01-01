@@ -5,14 +5,23 @@ declare(strict_types=1);
 namespace PdfLib\Html;
 
 use PdfLib\Document\PdfDocument;
-use PdfLib\Page\Page;
+use PdfLib\Font\Font;
 use PdfLib\Page\PageSize;
 
 /**
  * HTML to PDF Converter.
  *
  * Converts HTML content to PDF documents using pure PHP.
- * Supports common HTML elements and CSS styling.
+ * Supports common HTML elements and CSS styling, but not floats, positioning,
+ * flexbox and grid.
+ *
+ * Safe for untrusted HTML: it can not read local files or reach the network
+ * unless setImageDirectory() or allowRemoteImages() permits it. Images in data
+ * URIs always work. JPEG and PNG are supported. An image that can not be loaded
+ * is replaced by its alternative text, and getWarnings() tells why. HTML above 10
+ * MB, 5 MB of text or 100000 elements, nested too deeply or with more pages than
+ * setMaxPages() allows is refused with a ConversionException. Documents close to
+ * these limits need several hundred MB of memory.
  *
  * @example
  * ```php
@@ -40,19 +49,28 @@ class HtmlConverter
     private float $defaultFontSize = 12;
     private string $defaultEncoding = 'UTF-8';
 
-    /** @var array<string, mixed> */
+    private int $maxPages = 2000;
+
+    /** @var array<string, array<string, mixed>> */
     private array $defaultStyles = [];
 
-    /** @var array<string, string> */
-    private array $fonts = [];
+    private FontResolver $fonts;
+    private HttpFetcher $fetcher;
 
     private ?string $baseUrl = null;
+    private ?string $imageDirectory = null;
+    private bool $allowRemoteImages = false;
     private bool $enableImages = true;
     private bool $enableLinks = true;
+
+    /** @var list<string> */
+    private array $warnings = [];
 
     public function __construct()
     {
         $this->pageSize = PageSize::a4();
+        $this->fonts = new FontResolver();
+        $this->fetcher = new HttpFetcher();
         $this->initDefaultStyles();
     }
 
@@ -66,33 +84,22 @@ class HtmlConverter
 
     /**
      * Convert HTML string to PDF.
+     *
+     * @throws ConversionException If the HTML exceeds a limit
      */
     public function convert(string $html): PdfDocument
     {
-        $parser = new HtmlParser($html, $this->defaultEncoding);
-        $elements = $parser->parse();
-
-        $layoutEngine = new LayoutEngine(
-            $this->pageSize,
-            $this->marginTop,
-            $this->marginRight,
-            $this->marginBottom,
-            $this->marginLeft
-        );
-        $layoutEngine->setDefaultFont($this->defaultFontFamily, $this->defaultFontSize);
-        $layoutEngine->setDefaultStyles($this->defaultStyles);
-
-        $pages = $layoutEngine->layout($elements);
-
-        return $this->renderPages($pages);
+        return $this->convertHtml($html, $this->defaultEncoding, $this->baseUrl, $this->imageDirectory);
     }
 
     /**
      * Convert HTML file to PDF.
+     *
+     * Images next to the file are only loaded if setImageDirectory() allows it.
      */
     public function convertFile(string $path): PdfDocument
     {
-        if (!file_exists($path)) {
+        if (!is_file($path)) {
             throw new \InvalidArgumentException("HTML file not found: $path");
         }
 
@@ -101,35 +108,71 @@ class HtmlConverter
             throw new \RuntimeException("Could not read HTML file: $path");
         }
 
-        // Set base URL for relative resources
-        if ($this->baseUrl === null) {
-            $this->baseUrl = dirname(realpath($path));
-        }
-
         return $this->convert($html);
     }
 
     /**
      * Convert HTML from URL to PDF.
+     *
+     * Only public http and https servers are allowed, also after redirects, see
+     * HttpFetcher for the limits. Images of the page are only downloaded after
+     * allowRemoteImages(). Local images are never loaded for such a page.
+     *
+     * @throws ConversionException If the download is refused, fails or exceeds a limit
      */
     public function convertUrl(string $url): PdfDocument
     {
-        $context = stream_context_create([
-            'http' => [
-                'method' => 'GET',
-                'header' => "User-Agent: PdfLib/1.0\r\n",
-                'timeout' => 30,
-            ],
-        ]);
+        $response = $this->fetcher->fetch($url);
 
-        $html = file_get_contents($url, false, $context);
-        if ($html === false) {
-            throw new \RuntimeException("Could not fetch URL: $url");
+        $html = $response['body'];
+        $encoding = $this->defaultEncoding;
+        if (preg_match('/;\s*charset\s*=\s*"?([\w.:-]+)/i', $response['contentType'], $match) === 1) {
+            $converted = HtmlParser::decode($html, $match[1]);
+            if ($converted !== null) {
+                $html = "\xEF\xBB\xBF" . $converted;
+            }
         }
 
-        $this->baseUrl = dirname($url);
+        return $this->convertHtml($html, $encoding, $response['url'], null);
+    }
 
-        return $this->convert($html);
+    /**
+     * Get messages about images and characters that are missing in the last document.
+     *
+     * @return list<string>
+     */
+    public function getWarnings(): array
+    {
+        return $this->warnings;
+    }
+
+    private function convertHtml(string $html, string $encoding, ?string $baseUrl, ?string $imageDirectory): PdfDocument
+    {
+        $parser = new HtmlParser($html, $encoding);
+        $elements = $parser->parse();
+        $images = new ImageLoader($imageDirectory, $baseUrl, $this->allowRemoteImages ? $this->fetcher : null);
+
+        $layoutEngine = new LayoutEngine(
+            $this->pageSize,
+            $this->marginTop,
+            $this->marginRight,
+            $this->marginBottom,
+            $this->marginLeft,
+        );
+        $layoutEngine->setDefaultFont($this->defaultFontFamily, $this->defaultFontSize)
+            ->setDefaultStyles($this->enableLinks ? $this->defaultStyles : array_diff_key($this->defaultStyles, ['a' => true]))
+            ->setRootStyles($parser->getRootStyles())
+            ->setFontResolver($this->fonts)
+            ->setMaxPages($this->maxPages)
+            ->setImageLoader($this->enableImages ? $images->load(...) : null);
+
+        $pages = $layoutEngine->layout($elements);
+        $this->warnings = [
+            ...$images->getWarnings(),
+            ...FontResolver::describeMissing($layoutEngine->getMissingCharacters()),
+        ];
+
+        return (new LayoutRenderer($this->fonts, $this->enableLinks, $baseUrl))->render($pages, $this->pageSize);
     }
 
     /**
@@ -174,7 +217,7 @@ class HtmlConverter
         float $top,
         float $right,
         float $bottom,
-        float $left
+        float $left,
     ): self {
         $this->marginTop = $top;
         $this->marginRight = $right;
@@ -204,7 +247,35 @@ class HtmlConverter
     }
 
     /**
-     * Set character encoding.
+     * Register a font for a family name used in the HTML.
+     *
+     * Other families are mapped to Helvetica, Times or Courier. These only have
+     * the characters of Western European languages.
+     */
+    public function registerFont(
+        string $family,
+        Font $regular,
+        ?Font $bold = null,
+        ?Font $italic = null,
+        ?Font $boldItalic = null,
+    ): self {
+        $this->fonts->register($family, $regular, $bold, $italic, $boldItalic);
+
+        return $this;
+    }
+
+    /**
+     * Set the number of pages after which the conversion stops with an exception.
+     */
+    public function setMaxPages(int $pages): self
+    {
+        $this->maxPages = $pages;
+
+        return $this;
+    }
+
+    /**
+     * Set the encoding of HTML that does not declare one.
      */
     public function setEncoding(string $encoding): self
     {
@@ -215,10 +286,60 @@ class HtmlConverter
 
     /**
      * Set base URL for relative resources.
+     *
+     * A http or https URL is used for relative image sources. They are only
+     * downloaded after allowRemoteImages(). A directory is the same as
+     * setImageDirectory().
      */
     public function setBaseUrl(string $url): self
     {
-        $this->baseUrl = rtrim($url, '/');
+        if (preg_match('~^https?://~i', $url) !== 1) {
+            return $this->setImageDirectory($url);
+        }
+
+        $this->baseUrl = str_ends_with($url, '/') ? $url : $url . '/';
+
+        return $this;
+    }
+
+    /**
+     * Allow images from a local directory and the directories below it.
+     *
+     * Without this call the HTML can not read local files. Image sources are
+     * taken relative to the directory, also if they start with a slash. Paths
+     * and links that lead out of it are refused.
+     *
+     * @param string|null $directory Null to allow no local images, which is the default
+     */
+    public function setImageDirectory(?string $directory): self
+    {
+        if ($directory !== null && !is_dir($directory)) {
+            throw new \InvalidArgumentException("Image directory not found: $directory");
+        }
+        $this->imageDirectory = $directory;
+
+        return $this;
+    }
+
+    /**
+     * Allow images to be downloaded. They are not by default.
+     *
+     * The limits of HttpFetcher apply: public http and https servers only, and
+     * a limited size and time. At most 100 images are downloaded.
+     */
+    public function allowRemoteImages(bool $allow = true): self
+    {
+        $this->allowRemoteImages = $allow;
+
+        return $this;
+    }
+
+    /**
+     * Set the limits for convertUrl() and remote images.
+     */
+    public function setHttpFetcher(HttpFetcher $fetcher): self
+    {
+        $this->fetcher = $fetcher;
 
         return $this;
     }
@@ -234,7 +355,11 @@ class HtmlConverter
     }
 
     /**
-     * Enable or disable link handling.
+     * Show links with their own style and make them clickable, or show them like
+     * the text around them.
+     *
+     * Only http, https, mailto and tel links can be clicked. Relative ones need
+     * setBaseUrl(). Links to other places in the same document are only drawn.
      */
     public function enableLinks(bool $enable = true): self
     {
@@ -244,13 +369,15 @@ class HtmlConverter
     }
 
     /**
-     * Set a CSS style default.
+     * Set default styles by tag name. Properties that are not given are kept.
      *
-     * @param array<string, mixed> $styles
+     * @param array<string, array<string, mixed>> $styles
      */
     public function setDefaultStyles(array $styles): self
     {
-        $this->defaultStyles = array_merge($this->defaultStyles, $styles);
+        foreach ($styles as $tag => $declarations) {
+            $this->defaultStyles[$tag] = array_merge($this->defaultStyles[$tag] ?? [], $declarations);
+        }
 
         return $this;
     }
@@ -262,8 +389,6 @@ class HtmlConverter
     {
         $this->defaultStyles = [
             'body' => [
-                'font-family' => 'Helvetica',
-                'font-size' => '12pt',
                 'line-height' => '1.4',
                 'color' => '#000000',
             ],
@@ -380,162 +505,28 @@ class HtmlConverter
             'img' => [
                 'max-width' => '100%',
             ],
+            'dd' => [
+                'margin-left' => '20pt',
+            ],
+            'figure' => [
+                'margin-bottom' => '10pt',
+            ],
+            'mark' => [
+                'background-color' => '#ffff00',
+            ],
+            'caption' => [
+                'text-align' => 'center',
+                'margin-bottom' => '4pt',
+            ],
+            'kbd' => [
+                'font-family' => 'Courier',
+            ],
+            'samp' => [
+                'font-family' => 'Courier',
+            ],
+            'tt' => [
+                'font-family' => 'Courier',
+            ],
         ];
-    }
-
-    /**
-     * Render layout pages to PDF document.
-     *
-     * @param array<LayoutPage> $pages
-     */
-    private function renderPages(array $pages): PdfDocument
-    {
-        $pdf = PdfDocument::create();
-
-        foreach ($pages as $layoutPage) {
-            $page = new Page($this->pageSize);
-            $this->renderLayoutPage($page, $layoutPage);
-            $pdf->addPageObject($page);
-        }
-
-        return $pdf;
-    }
-
-    /**
-     * Render a layout page to a PDF page.
-     */
-    private function renderLayoutPage(Page $page, LayoutPage $layoutPage): void
-    {
-        foreach ($layoutPage->getElements() as $element) {
-            $this->renderElement($page, $element);
-        }
-    }
-
-    /**
-     * Render a layout element to the page.
-     */
-    private function renderElement(Page $page, LayoutElement $element): void
-    {
-        switch ($element->getType()) {
-            case 'text':
-                $this->renderText($page, $element);
-                break;
-            case 'image':
-                $this->renderImage($page, $element);
-                break;
-            case 'line':
-                $this->renderLine($page, $element);
-                break;
-            case 'rectangle':
-                $this->renderRectangle($page, $element);
-                break;
-        }
-    }
-
-    /**
-     * Render text element.
-     */
-    private function renderText(Page $page, LayoutElement $element): void
-    {
-        $options = [
-            'fontSize' => $element->getFontSize(),
-            'fontFamily' => $element->getFontFamily(),
-        ];
-
-        if ($element->isBold()) {
-            $options['fontWeight'] = 'bold';
-        }
-
-        if ($element->isItalic()) {
-            $options['fontStyle'] = 'italic';
-        }
-
-        $color = $element->getColor();
-        if ($color !== null) {
-            $options['color'] = $color;
-        }
-
-        $page->addText(
-            $element->getContent(),
-            $element->getX(),
-            $element->getY(),
-            $options
-        );
-    }
-
-    /**
-     * Render image element.
-     */
-    private function renderImage(Page $page, LayoutElement $element): void
-    {
-        if (!$this->enableImages) {
-            return;
-        }
-
-        $src = $element->getContent();
-
-        // Handle relative URLs
-        if ($this->baseUrl !== null && !preg_match('#^https?://#i', $src)) {
-            $src = $this->baseUrl . '/' . ltrim($src, '/');
-        }
-
-        try {
-            $page->addImage(
-                $src,
-                $element->getX(),
-                $element->getY(),
-                $element->getWidth(),
-                $element->getHeight()
-            );
-        } catch (\Exception $e) {
-            // Skip images that can't be loaded
-        }
-    }
-
-    /**
-     * Render line element (for hr, borders).
-     */
-    private function renderLine(Page $page, LayoutElement $element): void
-    {
-        // Lines are rendered as part of the content stream
-        $page->addLine(
-            $element->getX(),
-            $element->getY(),
-            $element->getX() + $element->getWidth(),
-            $element->getY(),
-            [
-                'color' => $element->getColor() ?? [0, 0, 0],
-                'lineWidth' => $element->getLineWidth(),
-            ]
-        );
-    }
-
-    /**
-     * Render rectangle element (for backgrounds, borders).
-     */
-    private function renderRectangle(Page $page, LayoutElement $element): void
-    {
-        $options = [];
-
-        $bgColor = $element->getBackgroundColor();
-        if ($bgColor !== null) {
-            $options['fill'] = $bgColor;
-        }
-
-        $borderColor = $element->getBorderColor();
-        if ($borderColor !== null) {
-            $options['stroke'] = $borderColor;
-            $options['lineWidth'] = $element->getLineWidth();
-        }
-
-        if (!empty($options)) {
-            $page->addRectangle(
-                $element->getX(),
-                $element->getY(),
-                $element->getWidth(),
-                $element->getHeight(),
-                $options
-            );
-        }
     }
 }

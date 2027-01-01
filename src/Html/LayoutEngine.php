@@ -4,69 +4,85 @@ declare(strict_types=1);
 
 namespace PdfLib\Html;
 
+use PdfLib\Content\Image\Image;
 use PdfLib\Page\PageSize;
 
 /**
  * Calculates element positions and handles page breaks.
+ *
+ * Blocks are placed below each other and text is wrapped with the widths of the
+ * fonts. Floats, positioning, flexbox and grid are not supported: their content
+ * is laid out as normal blocks.
  */
 class LayoutEngine
 {
+    private const MAX_COLUMNS = 1000;
+    private const MAX_NESTED_TABLES = 20;
+    private const MINIMUM_WIDTH = 24.0;
+
     private PageSize $pageSize;
     private float $marginTop;
-    private float $marginRight;
-    private float $marginBottom;
     private float $marginLeft;
+    private float $contentWidth;
+    private float $contentHeight;
 
     private string $defaultFontFamily = 'Helvetica';
     private float $defaultFontSize = 12;
+    private int $maxPages = 2000;
 
-    /** @var array<string, array<string, mixed>> */
+    /** @var array<string, array<string, string>> */
     private array $defaultStyles = [];
 
-    // Current position tracking
-    private float $currentX;
-    private float $currentY;
-    private float $contentWidth;
-    private float $contentHeight;
-    private float $lineHeight;
+    /** @var array<string, string> */
+    private array $rootStyles = [];
 
-    // Page tracking
-    private int $currentPageNumber = 1;
+    /** @var (\Closure(string): ?Image)|null */
+    private ?\Closure $imageLoader = null;
 
-    /** @var array<LayoutPage> */
-    private array $pages = [];
+    private FontResolver $fonts;
+    private LineBreaker $breaker;
+    private Canvas $canvas;
 
-    private ?LayoutPage $currentPage = null;
+    // Current position, downwards from the top of the canvas
+    private float $y = 0.0;
+    private float $pendingMargin = 0.0;
 
-    // Text style stack
-    private bool $isBold = false;
-    private bool $isItalic = false;
-    private bool $isUnderline = false;
-    private ?string $linkHref = null;
+    /** Start of the content that has to stay with the next line */
+    private ?float $keepFrom = null;
 
-    /** @var array{float, float, float}|null */
-    private ?array $currentColor = null;
+    /** @var list<array{TextRun, float}> List markers waiting for the next line, with their right edge */
+    private array $markers = [];
 
-    // List tracking
-    private int $listDepth = 0;
-    private int $listItemNumber = 0;
-    private string $listType = 'ul';
+    private int $tableDepth = 0;
+
+    /** @var array<int, array<string, string>> Declarations by object ID of the element */
+    private array $cssCache = [];
+
+    /** @var array<int, bool> */
+    private array $blockCache = [];
+
+    /** @var array<string, array{float, float}> */
+    private array $measureCache = [];
 
     public function __construct(
         PageSize $pageSize,
         float $marginTop = 50,
         float $marginRight = 50,
         float $marginBottom = 50,
-        float $marginLeft = 50
+        float $marginLeft = 50,
     ) {
         $this->pageSize = $pageSize;
         $this->marginTop = $marginTop;
-        $this->marginRight = $marginRight;
-        $this->marginBottom = $marginBottom;
         $this->marginLeft = $marginLeft;
-
         $this->contentWidth = $pageSize->getWidth() - $marginLeft - $marginRight;
         $this->contentHeight = $pageSize->getHeight() - $marginTop - $marginBottom;
+        $this->fonts = new FontResolver();
+        $this->breaker = new LineBreaker();
+        $this->canvas = new Canvas();
+
+        if (!($this->contentWidth >= self::MINIMUM_WIDTH && $this->contentHeight >= self::MINIMUM_WIDTH)) {
+            throw new \InvalidArgumentException('The margins leave no space for content');
+        }
     }
 
     /**
@@ -81,13 +97,65 @@ class LayoutEngine
     }
 
     /**
-     * Set default styles.
+     * Set default styles by tag name.
      *
      * @param array<string, array<string, mixed>> $styles
      */
     public function setDefaultStyles(array $styles): self
     {
-        $this->defaultStyles = $styles;
+        $this->defaultStyles = [];
+        foreach ($styles as $tag => $declarations) {
+            $declarations = array_map(
+                static fn(mixed $value): string => is_scalar($value) ? (string) $value : '',
+                $declarations,
+            );
+            $this->defaultStyles[$tag] = Css::expand($declarations);
+        }
+
+        return $this;
+    }
+
+    /**
+     * Set styles of the document, which all elements inherit.
+     *
+     * @param array<string, string> $styles
+     */
+    public function setRootStyles(array $styles): self
+    {
+        $this->rootStyles = Css::expand($styles);
+
+        return $this;
+    }
+
+    /**
+     * Set the fonts to use.
+     */
+    public function setFontResolver(FontResolver $fonts): self
+    {
+        $this->fonts = $fonts;
+
+        return $this;
+    }
+
+    /**
+     * Set the function that loads images. Without it, or if it returns null, the
+     * alternative text is shown instead of an image.
+     *
+     * @param (\Closure(string): ?Image)|null $loader
+     */
+    public function setImageLoader(?\Closure $loader): self
+    {
+        $this->imageLoader = $loader;
+
+        return $this;
+    }
+
+    /**
+     * Set the number of pages after which layout stops with an exception.
+     */
+    public function setMaxPages(int $pages): self
+    {
+        $this->maxPages = $pages;
 
         return $this;
     }
@@ -97,839 +165,1024 @@ class LayoutEngine
      *
      * @param array<HtmlElement> $elements
      * @return array<LayoutPage>
+     * @throws ConversionException If the document exceeds a limit
      */
     public function layout(array $elements): array
     {
-        $this->pages = [];
-        $this->currentPageNumber = 1;
-        $this->newPage();
+        $this->canvas = new Canvas();
+        $this->breaker = new LineBreaker();
+        $this->y = $this->pendingMargin = 0.0;
+        $this->keepFrom = null;
+        $this->markers = [];
+        $this->tableDepth = 0;
+        $this->cssCache = $this->blockCache = $this->measureCache = [];
 
-        foreach ($elements as $element) {
-            $this->layoutElement($element);
-        }
+        $style = new ComputedStyle();
+        $style->fontFamily = $this->defaultFontFamily;
+        $style->fontSize = $style->rootSize = $this->defaultFontSize;
+        $style = $style->derive('body', array_replace($this->defaultStyles['body'] ?? [], $this->rootStyles), null, $this->getMaxFontSize());
 
-        return $this->pages;
-    }
+        $this->layoutChildren(array_values($elements), $style, 0.0, $this->contentWidth);
 
-    /**
-     * Create a new page.
-     */
-    private function newPage(): void
-    {
-        $this->currentPage = new LayoutPage(
-            $this->currentPageNumber,
+        return $this->canvas->paginate(
             $this->pageSize->getWidth(),
-            $this->pageSize->getHeight()
+            $this->pageSize->getHeight(),
+            $this->marginLeft,
+            $this->pageSize->getHeight() - $this->marginTop,
+            $this->contentHeight,
+            $this->maxPages,
         );
-        $this->pages[] = $this->currentPage;
-
-        $this->currentX = $this->marginLeft;
-        $this->currentY = $this->pageSize->getHeight() - $this->marginTop;
-        $this->lineHeight = $this->defaultFontSize * 1.4;
-        $this->currentPageNumber++;
     }
 
     /**
-     * Check if we need a new page.
-     */
-    private function checkPageBreak(float $requiredHeight): void
-    {
-        if ($this->currentY - $requiredHeight < $this->marginBottom) {
-            $this->newPage();
-        }
-    }
-
-    /**
-     * Layout a single element.
-     */
-    private function layoutElement(HtmlElement $element): void
-    {
-        $tagName = $element->getTagName();
-
-        // Get element styles
-        $styles = $this->getComputedStyles($element);
-
-        // Apply margins
-        $marginTop = $this->parseLength($styles['margin-top'] ?? '0');
-        $marginBottom = $this->parseLength($styles['margin-bottom'] ?? '0');
-
-        if ($marginTop > 0 && $element->isBlock()) {
-            $this->currentY -= $marginTop;
-        }
-
-        switch ($tagName) {
-            case 'text':
-                $this->layoutText($element, $styles);
-                break;
-
-            case 'p':
-                $this->layoutParagraph($element, $styles);
-                break;
-
-            case 'h1':
-            case 'h2':
-            case 'h3':
-            case 'h4':
-            case 'h5':
-            case 'h6':
-                $this->layoutHeading($element, $styles);
-                break;
-
-            case 'br':
-                $this->currentY -= $this->lineHeight;
-                $this->currentX = $this->marginLeft;
-                break;
-
-            case 'hr':
-                $this->layoutHorizontalRule($element, $styles);
-                break;
-
-            case 'ul':
-            case 'ol':
-                $this->layoutList($element, $styles);
-                break;
-
-            case 'li':
-                $this->layoutListItem($element, $styles);
-                break;
-
-            case 'table':
-                $this->layoutTable($element, $styles);
-                break;
-
-            case 'img':
-                $this->layoutImage($element, $styles);
-                break;
-
-            case 'div':
-            case 'section':
-            case 'article':
-            case 'header':
-            case 'footer':
-            case 'nav':
-            case 'aside':
-                $this->layoutBlock($element, $styles);
-                break;
-
-            case 'blockquote':
-                $this->layoutBlockquote($element, $styles);
-                break;
-
-            case 'pre':
-                $this->layoutPreformatted($element, $styles);
-                break;
-
-            case 'a':
-            case 'span':
-            case 'strong':
-            case 'b':
-            case 'em':
-            case 'i':
-            case 'u':
-            case 'code':
-                $this->layoutInline($element, $styles);
-                break;
-
-            default:
-                // Process children for unknown elements
-                foreach ($element->getChildren() as $child) {
-                    $this->layoutElement($child);
-                }
-                break;
-        }
-
-        if ($marginBottom > 0 && $element->isBlock()) {
-            $this->currentY -= $marginBottom;
-        }
-    }
-
-    /**
-     * Layout text content.
+     * Get the characters of the last document that the fonts can not show.
      *
-     * @param array<string, string> $styles
+     * @return list<string>
      */
-    private function layoutText(HtmlElement $element, array $styles): void
+    public function getMissingCharacters(): array
     {
-        $text = $element->getContent();
-        if (trim($text) === '') {
+        return $this->breaker->getMissingCharacters();
+    }
+
+    /**
+     * Layout children: text and inline elements in lines, everything else as blocks.
+     *
+     * @param list<HtmlElement> $children
+     */
+    private function layoutChildren(array $children, ComputedStyle $style, float $x, float $width, float $indent = 0.0): void
+    {
+        $inline = [];
+        $start = isset($children[0]) ? $children[0]->getParent()?->getAttribute('start') : null;
+        $itemNumber = self::parseNumber($start) ?? 1;
+
+        foreach ($children as $child) {
+            if (!$this->isBlockLevel($child)) {
+                $inline[] = $child;
+                continue;
+            }
+
+            if ($inline !== []) {
+                $this->layoutInline($inline, $style, $x, $width, $indent);
+                $inline = [];
+            }
+
+            if ($child->isListItem()) {
+                $itemNumber = self::parseNumber($child->getAttribute('value')) ?? $itemNumber;
+                $this->layoutBlock($child, $style, $x, $width, $itemNumber++);
+            } else {
+                $this->layoutBlock($child, $style, $x, $width);
+            }
+        }
+
+        if ($inline !== []) {
+            $this->layoutInline($inline, $style, $x, $width, $indent);
+        }
+    }
+
+    /**
+     * Layout a block with its margins, borders, padding and background.
+     */
+    private function layoutBlock(HtmlElement $element, ComputedStyle $parent, float $x, float $width, int $itemNumber = 1): void
+    {
+        $tag = $element->getTagName();
+        $css = $this->getCss($element);
+        if (strtolower($css['display'] ?? '') === 'none') {
             return;
         }
 
-        $fontSize = $this->parseLength($styles['font-size'] ?? $this->defaultFontSize . 'pt');
-        $fontFamily = $styles['font-family'] ?? $this->defaultFontFamily;
-        $color = $this->currentColor ?? $this->parseColor($styles['color'] ?? '#000000');
-        $lineHeight = $fontSize * 1.4;
+        $style = $parent->derive($tag, $css, $this->getHref($element), $this->getMaxFontSize());
 
-        $this->checkPageBreak($lineHeight);
-
-        $layoutElement = LayoutElement::text($text, $this->currentX, $this->currentY);
-        $layoutElement->setFontFamily($fontFamily);
-        $layoutElement->setFontSize($fontSize);
-        $layoutElement->setBold($this->isBold);
-        $layoutElement->setItalic($this->isItalic);
-        $layoutElement->setUnderline($this->isUnderline);
-        $layoutElement->setColor($color);
-
-        if ($this->linkHref !== null) {
-            $layoutElement->setExtra('href', $this->linkHref);
+        if (self::isForcedBreak($css['break-before'] ?? '')) {
+            $this->addPageBreak();
         }
 
-        $this->currentPage->addElement($layoutElement);
-
-        // Estimate text width and update position
-        $textWidth = $this->estimateTextWidth($text, $fontSize);
-        $availableWidth = $this->contentWidth - ($this->currentX - $this->marginLeft);
-
-        if ($textWidth > $availableWidth) {
-            // Word wrap needed
-            $this->wrapText($text, $fontSize, $fontFamily, $color, $lineHeight);
-        } else {
-            $this->currentX += $textWidth;
-        }
-    }
-
-    /**
-     * Word wrap text that doesn't fit on one line.
-     *
-     * @param array{float, float, float} $color
-     */
-    private function wrapText(
-        string $text,
-        float $fontSize,
-        string $fontFamily,
-        array $color,
-        float $lineHeight
-    ): void {
-        $words = preg_split('/\s+/', $text);
-        $line = '';
-        $firstLine = true;
-
-        foreach ($words as $word) {
-            $testLine = $line === '' ? $word : $line . ' ' . $word;
-            $testWidth = $this->estimateTextWidth($testLine, $fontSize);
-
-            $availableWidth = $firstLine
-                ? $this->contentWidth - ($this->currentX - $this->marginLeft)
-                : $this->contentWidth;
-
-            if ($testWidth > $availableWidth && $line !== '') {
-                // Output current line
-                if (!$firstLine) {
-                    $this->currentX = $this->marginLeft;
-                    $this->currentY -= $lineHeight;
-                    $this->checkPageBreak($lineHeight);
-                }
-
-                $layoutElement = LayoutElement::text($line, $this->currentX, $this->currentY);
-                $layoutElement->setFontFamily($fontFamily);
-                $layoutElement->setFontSize($fontSize);
-                $layoutElement->setBold($this->isBold);
-                $layoutElement->setItalic($this->isItalic);
-                $layoutElement->setColor($color);
-                $this->currentPage->addElement($layoutElement);
-
-                $line = $word;
-                $firstLine = false;
-            } else {
-                $line = $testLine;
-            }
-        }
-
-        // Output remaining text
-        if ($line !== '') {
-            if (!$firstLine) {
-                $this->currentX = $this->marginLeft;
-                $this->currentY -= $lineHeight;
-                $this->checkPageBreak($lineHeight);
-            }
-
-            $layoutElement = LayoutElement::text($line, $this->currentX, $this->currentY);
-            $layoutElement->setFontFamily($fontFamily);
-            $layoutElement->setFontSize($fontSize);
-            $layoutElement->setBold($this->isBold);
-            $layoutElement->setItalic($this->isItalic);
-            $layoutElement->setColor($color);
-            $this->currentPage->addElement($layoutElement);
-
-            $this->currentX = $this->marginLeft + $this->estimateTextWidth($line, $fontSize);
-        }
-    }
-
-    /**
-     * Layout a paragraph.
-     *
-     * @param array<string, string> $styles
-     */
-    private function layoutParagraph(HtmlElement $element, array $styles): void
-    {
-        $this->currentX = $this->marginLeft;
-        $this->lineHeight = $this->parseLength($styles['font-size'] ?? $this->defaultFontSize . 'pt') * 1.4;
-
-        // Layout content
-        $content = $element->getContent();
-        if ($content !== '' && !$element->hasChildren()) {
-            $textElement = new HtmlElement('text', $content);
-            $this->layoutText($textElement, $styles);
-        } else {
-            foreach ($element->getChildren() as $child) {
-                $this->layoutElement($child);
-            }
-        }
-
-        // Move to next line after paragraph
-        $this->currentY -= $this->lineHeight;
-        $this->currentX = $this->marginLeft;
-    }
-
-    /**
-     * Layout a heading.
-     *
-     * @param array<string, string> $styles
-     */
-    private function layoutHeading(HtmlElement $element, array $styles): void
-    {
-        $oldBold = $this->isBold;
-        $this->isBold = true;
-
-        $this->currentX = $this->marginLeft;
-        $fontSize = $this->parseLength($styles['font-size'] ?? '16pt');
-        $this->lineHeight = $fontSize * 1.4;
-
-        $this->checkPageBreak($this->lineHeight);
-
-        // Layout content
-        $content = $element->getContent();
-        if ($content !== '' && !$element->hasChildren()) {
-            $textElement = new HtmlElement('text', $content);
-            $this->layoutText($textElement, $styles);
-        } else {
-            foreach ($element->getChildren() as $child) {
-                $this->layoutElement($child);
-            }
-        }
-
-        // Move to next line
-        $this->currentY -= $this->lineHeight;
-        $this->currentX = $this->marginLeft;
-        $this->isBold = $oldBold;
-    }
-
-    /**
-     * Layout a horizontal rule.
-     *
-     * @param array<string, string> $styles
-     */
-    private function layoutHorizontalRule(HtmlElement $element, array $styles): void
-    {
-        $this->checkPageBreak(10);
-
-        $lineElement = LayoutElement::line(
-            $this->marginLeft,
-            $this->currentY - 5,
-            $this->contentWidth
+        $length = fn(string $property): float => max(
+            0.0,
+            Css::length($css[$property] ?? '0', $style->fontSize, $style->rootSize, $width) ?? 0.0,
         );
-        $lineElement->setLineWidth(1);
-        $lineElement->setColor([0, 0, 0]);
-        $this->currentPage->addElement($lineElement);
+        $borders = $this->getBorders($css, $style);
+        $background = CssColor::parse($css['background-color'] ?? '');
+        $left = $length('margin-left');
+        $right = $length('margin-right');
+        $paddingLeft = $length('padding-left') + ($borders['left'][0] ?? 0.0);
+        $paddingRight = $length('padding-right') + ($borders['right'][0] ?? 0.0);
 
-        $this->currentY -= 10;
-        $this->currentX = $this->marginLeft;
-    }
-
-    /**
-     * Layout a list.
-     *
-     * @param array<string, string> $styles
-     */
-    private function layoutList(HtmlElement $element, array $styles): void
-    {
-        $this->listDepth++;
-        $oldListType = $this->listType;
-        $this->listType = $element->getTagName();
-        $this->listItemNumber = 0;
-
-        $paddingLeft = $this->parseLength($styles['padding-left'] ?? '20pt');
-        $this->currentX += $paddingLeft;
-
-        foreach ($element->getChildren() as $child) {
-            if ($child->isListItem()) {
-                $this->listItemNumber++;
-                $this->layoutElement($child);
+        $wanted = Css::length($css['width'] ?? self::pixels($element->getAttribute('width')), $style->fontSize, $style->rootSize, $width);
+        $available = $width - $left - $right;
+        if ($wanted !== null && $wanted > 0 && $wanted < $available && $tag !== 'hr') {
+            $free = $available - $wanted;
+            $autoLeft = strtolower($css['margin-left'] ?? '') === 'auto';
+            if ($autoLeft) {
+                $left += strtolower($css['margin-right'] ?? '') === 'auto' ? $free / 2 : $free;
             }
+            $available = $wanted;
+        }
+        if ($available - $paddingLeft - $paddingRight < min(self::MINIMUM_WIDTH, $width)) {
+            // Too many nested margins: use all there is
+            $left = $paddingLeft = $paddingRight = 0.0;
+            $available = $width;
         }
 
-        $this->currentX -= $paddingLeft;
-        $this->listType = $oldListType;
-        $this->listDepth--;
-    }
+        $this->pendingMargin = max($this->pendingMargin, $length('margin-top'));
 
-    /**
-     * Layout a list item.
-     *
-     * @param array<string, string> $styles
-     */
-    private function layoutListItem(HtmlElement $element, array $styles): void
-    {
-        $fontSize = $this->parseLength($styles['font-size'] ?? $this->defaultFontSize . 'pt');
-        $this->lineHeight = $fontSize * 1.4;
-        $this->checkPageBreak($this->lineHeight);
-
-        // Add bullet or number
-        $bullet = $this->listType === 'ol'
-            ? $this->listItemNumber . '.'
-            : "\xE2\x80\xA2"; // Unicode bullet
-
-        $bulletX = $this->currentX - 15;
-        $bulletElement = LayoutElement::text($bullet, $bulletX, $this->currentY);
-        $bulletElement->setFontSize($fontSize);
-        $this->currentPage->addElement($bulletElement);
-
-        // Layout content
-        $content = $element->getContent();
-        if ($content !== '' && !$element->hasChildren()) {
-            $textElement = new HtmlElement('text', $content);
-            $this->layoutText($textElement, $styles);
+        if ($tag === 'table') {
+            $this->layoutTable($element, $style, $css, $x + $left, $available, $background, $borders);
         } else {
-            foreach ($element->getChildren() as $child) {
-                $this->layoutElement($child);
+            $box = null;
+            $paddingTop = $length('padding-top') + ($borders['top'][0] ?? 0.0);
+            $paddingBottom = $length('padding-bottom') + ($borders['bottom'][0] ?? 0.0);
+            $isDecorated = $background !== null || $borders !== [];
+            $height = min($this->contentHeight, $length('height'));
+
+            if ($isDecorated || $paddingTop > 0 || $height > 0) {
+                $this->applyMargin();
+            }
+            $top = $this->y;
+            if ($isDecorated) {
+                $box = new BoxDecoration($x + $left, $top, $available, $background, $borders);
+                $this->canvas->addDecoration($box);
+                $this->keepFrom ??= $top;
+            }
+            $this->y += $paddingTop;
+
+            if ($tag === 'img') {
+                $this->layoutInline([$element], $style, $x + $left + $paddingLeft, $available - $paddingLeft - $paddingRight, 0.0);
+            } elseif ($element->isListItem()) {
+                $this->layoutListItem($element, $style, $x + $left + $paddingLeft, $available - $paddingLeft - $paddingRight, $itemNumber);
+            } else {
+                $indent = Css::length($css['text-indent'] ?? '0', $style->fontSize, $style->rootSize, $width) ?? 0.0;
+                $this->layoutChildren(
+                    $this->getChildren($element, $style),
+                    $style,
+                    $x + $left + $paddingLeft,
+                    $available - $paddingLeft - $paddingRight,
+                    $indent,
+                );
+            }
+
+            if ($isDecorated || $paddingBottom > 0) {
+                $this->applyMargin();
+            }
+            $this->y += $paddingBottom;
+            if ($height > 0 && $this->y < $top + $height) {
+                $this->canvas->addAtom($top, $top + $height, []);
+                $this->y = $top + $height;
+            }
+            if ($box !== null) {
+                $box->bottom = $this->y;
+                if ($this->keepFrom === $top) {
+                    $this->keepFrom = null;
+                }
+            }
+            if ($element->isHeading()) {
+                $this->keepFrom = $top;
             }
         }
 
-        $this->currentY -= $this->lineHeight;
-        $this->currentX = $this->marginLeft + ($this->listDepth * 20);
+        $this->pendingMargin = max($this->pendingMargin, $length('margin-bottom'));
+
+        if (self::isForcedBreak($css['break-after'] ?? '')) {
+            $this->addPageBreak();
+        }
+    }
+
+    /**
+     * Layout a list item. The marker is drawn next to the first line.
+     */
+    private function layoutListItem(HtmlElement $element, ComputedStyle $style, float $x, float $width, int $number): void
+    {
+        $parent = $element->getParent();
+        $isOrdered = $parent !== null && $parent->getTagName() === 'ol';
+
+        $marker = $element->getAttribute('marker')
+            ?? self::formatMarker($style->listType ?? ($isOrdered ? 'decimal' : 'disc'), $number);
+        $before = count($this->markers);
+        if ($marker !== '') {
+            $this->markers[] = [$this->createRun($marker, $style), $x - 5];
+        }
+
+        $this->layoutChildren($this->getChildren($element, $style), $style, $x, $width);
+
+        if (count($this->markers) > $before) {
+            $this->layoutRuns([$this->createRun("\n", $style)], $style, $x, $width);
+        }
+    }
+
+    /**
+     * Layout text and inline elements.
+     *
+     * @param list<HtmlElement> $elements
+     */
+    private function layoutInline(array $elements, ComputedStyle $style, float $x, float $width, float $indent): void
+    {
+        $runs = [];
+        $space = true;
+        $this->collectRuns($elements, $style, $width, $runs, $space);
+        $this->layoutRuns($runs, $style, $x, $width, $indent);
+    }
+
+    /**
+     * @param list<TextRun> $runs
+     */
+    private function layoutRuns(array $runs, ComputedStyle $style, float $x, float $width, float $indent = 0.0): void
+    {
+        $lines = $this->breaker->break($runs, $width, $indent);
+        if ($lines === []) {
+            return;
+        }
+        $this->applyMargin();
+
+        foreach ($lines as $line) {
+            $top = $this->y;
+            $baseline = $top + $line->ascent;
+            $offset = $x + $line->getOffset($width, $style->align);
+            $elements = [];
+
+            foreach ($this->markers as [$run, $right]) {
+                $elements[] = self::createText($run, $run->text, max(-$this->marginLeft, $right - $this->breaker->getWidth($run, $run->text)), $baseline);
+            }
+            $this->markers = [];
+
+            foreach ($line->segments as $segment) {
+                array_push($elements, ...self::createSegment($segment, $offset, $baseline));
+            }
+            $this->y += min($line->getHeight(), $this->contentHeight);
+            $this->canvas->addAtom($top, $this->y, $elements);
+            $this->keep();
+        }
+    }
+
+    /**
+     * Collect the text of inline elements, with spaces collapsed.
+     *
+     * @param list<HtmlElement> $elements
+     * @param list<TextRun> $runs
+     * @param bool $space Whether the text so far ends with a space
+     */
+    private function collectRuns(array $elements, ComputedStyle $style, float $width, array &$runs, bool &$space): void
+    {
+        foreach ($elements as $element) {
+            $tag = $element->getTagName();
+
+            if ($tag === 'text') {
+                $text = $element->getContent();
+                if ($style->preservesSpaces()) {
+                    $text = str_replace(["\r\n", "\r"], "\n", $text);
+                    $space = false;
+                } else {
+                    if ($style->whiteSpace === 'pre-line') {
+                        $text = preg_replace(['/[ \t\f]+/', '/ ?\r?\n ?/'], [' ', "\n"], $text) ?? '';
+                    } else {
+                        $text = preg_replace('/[ \t\r\n\f]+/', ' ', $text) ?? '';
+                    }
+                    if ($space && str_starts_with($text, ' ')) {
+                        $text = substr($text, 1);
+                    }
+                    if ($text !== '') {
+                        $space = str_ends_with($text, ' ') || str_ends_with($text, "\n");
+                    }
+                }
+                if ($text !== '') {
+                    $runs[] = $this->createRun($text, $style);
+                }
+                continue;
+            }
+
+            if ($tag === 'br') {
+                $runs[] = $this->createRun("\n", $style);
+                $space = true;
+                continue;
+            }
+
+            $css = $this->getCss($element);
+            if (strtolower($css['display'] ?? '') === 'none') {
+                continue;
+            }
+            $child = $style->derive($tag, $css, $this->getHref($element), $this->getMaxFontSize());
+            $child->background = CssColor::parse($css['background-color'] ?? '') ?? $style->background;
+
+            if ($tag === 'img') {
+                $run = $this->createImageRun($element, $css, $child, $width);
+                if ($run !== null) {
+                    $runs[] = $run;
+                    $space = false;
+                }
+                continue;
+            }
+
+            $this->collectRuns($this->getChildren($element, $child), $child, $width, $runs, $space);
+        }
+    }
+
+    /**
+     * @param array<string, string> $css
+     */
+    private function createImageRun(HtmlElement $element, array $css, ComputedStyle $style, float $width): ?TextRun
+    {
+        $source = $element->getSrc() ?? $element->getContent();
+        $image = $source !== '' && $this->imageLoader !== null ? ($this->imageLoader)($source) : null;
+        if ($image === null || $image->getWidth() < 1 || $image->getHeight() < 1) {
+            $alternative = trim($element->getAttribute('alt') ?? '');
+
+            return $alternative === '' ? null : $this->createRun($alternative, $style);
+        }
+
+        $maxHeight = max(1.0, $this->contentHeight - $style->fontSize * $style->lineHeight);
+        $size = function (string $property, float $percentOf) use ($element, $css, $style): ?float {
+            $value = $css[$property] ?? null;
+            if ($value === null) {
+                $value = trim($element->getAttribute($property) ?? '');
+                $value .= is_numeric($value) ? 'px' : '';
+            }
+            $length = Css::length($value, $style->fontSize, $style->rootSize, $percentOf);
+
+            return $length !== null && $length > 0 ? $length : null;
+        };
+
+        $imageWidth = $size('width', $width);
+        $imageHeight = $size('height', $maxHeight);
+        $ratio = $image->getHeight() / $image->getWidth();
+        if ($imageWidth === null) {
+            $imageWidth = $imageHeight !== null ? $imageHeight / $ratio : $image->getWidth() * 0.75;
+        }
+        $imageHeight ??= $imageWidth * $ratio;
+
+        $scale = min(1.0, $width / $imageWidth, $maxHeight / $imageHeight, ($size('max-width', $width) ?? $width) / $imageWidth);
+
+        return new TextRun(
+            '',
+            $this->fonts->resolve($style->fontFamily),
+            $style->fontFamily,
+            $style->fontSize,
+            href: $style->href,
+            lineHeight: $style->lineHeight,
+            image: $image,
+            width: $imageWidth * $scale,
+            height: $imageHeight * $scale,
+        );
+    }
+
+    private function createRun(string $text, ComputedStyle $style): TextRun
+    {
+        $text = match ($style->transform) {
+            'uppercase' => mb_strtoupper($text, 'UTF-8'),
+            'lowercase' => mb_strtolower($text, 'UTF-8'),
+            'capitalize' => preg_replace_callback(
+                '/(?<![\p{L}\p{N}\x27\x{2019}])\p{L}/u',
+                static fn(array $match): string => mb_strtoupper($match[0], 'UTF-8'),
+                $text,
+            ) ?? $text,
+            default => $text,
+        };
+
+        return new TextRun(
+            $text,
+            $this->fonts->resolve($style->fontFamily, $style->bold, $style->italic),
+            $style->fontFamily,
+            $style->fontSize,
+            $style->bold,
+            $style->italic,
+            $style->underline,
+            $style->strike,
+            $style->color,
+            $style->background,
+            $style->href,
+            min($style->lineHeight, $this->contentHeight / $style->fontSize),
+            $style->rise,
+            $style->preservesSpaces(),
+        );
+    }
+
+    /**
+     * Create the elements that draw a part of a line.
+     *
+     * @internal Also used for presentations
+     *
+     * @param array{run: TextRun, text: string, x: float, width: float} $segment
+     * @return list<LayoutElement>
+     */
+    public static function createSegment(array $segment, float $x, float $baseline): array
+    {
+        $run = $segment['run'];
+        $x += $segment['x'];
+
+        if ($run->image !== null) {
+            $image = LayoutElement::image('', $x, $baseline, $run->width, $run->height);
+            $image->setExtra('image', $run->image);
+            if ($run->href !== null) {
+                $image->setExtra('href', $run->href);
+            }
+
+            return [$image];
+        }
+
+        $elements = [];
+        if ($run->background !== null) {
+            $elements[] = LayoutElement::rectangle($x, $baseline - $run->rise + $run->fontSize * 0.25, $segment['width'], $run->fontSize * 1.15)
+                ->setBackgroundColor($run->background);
+        }
+        if (trim($segment['text']) !== '' || $run->underline || $run->strike) {
+            $elements[] = self::createText($run, $segment['text'], $x, $baseline, $segment['width']);
+        }
+
+        return $elements;
+    }
+
+    private static function createText(TextRun $run, string $text, float $x, float $baseline, float $width = 0.0): LayoutElement
+    {
+        $element = LayoutElement::text($text, $x, $baseline - $run->rise)
+            ->setWidth($width)
+            ->setHeight($run->fontSize)
+            ->setFontFamily($run->fontFamily)
+            ->setFontSize($run->fontSize)
+            ->setBold($run->bold)
+            ->setItalic($run->italic)
+            ->setUnderline($run->underline)
+            ->setStrikethrough($run->strike)
+            ->setColor($run->color);
+        if ($run->href !== null) {
+            $element->setExtra('href', $run->href);
+        }
+
+        return $element;
     }
 
     /**
      * Layout a table.
      *
-     * @param array<string, string> $styles
+     * @param array<string, string> $css
+     * @param array{float, float, float}|null $background
+     * @param array<string, array{float, array{float, float, float}}> $borders
      */
-    private function layoutTable(HtmlElement $element, array $styles): void
-    {
-        $rows = [];
-        $this->collectTableRows($element, $rows);
+    private function layoutTable(
+        HtmlElement $element,
+        ComputedStyle $style,
+        array $css,
+        float $x,
+        float $width,
+        ?array $background,
+        array $borders,
+    ): void {
+        if (++$this->tableDepth > self::MAX_NESTED_TABLES) {
+            throw new ConversionException('More than ' . self::MAX_NESTED_TABLES . ' tables are nested');
+        }
 
-        if (empty($rows)) {
+        foreach ($element->getChildren() as $child) {
+            if ($child->getTagName() === 'caption') {
+                $this->layoutBlock($child, $style, $x, $width);
+            }
+        }
+
+        [$cells, $rows, $columnCount] = $this->buildGrid($element, $style);
+        if ($cells === []) {
+            $this->tableDepth--;
             return;
         }
 
-        // Calculate column widths
-        $columnCount = $this->getMaxColumnCount($rows);
-        $columnWidth = $this->contentWidth / max(1, $columnCount);
+        $this->applyMargin();
+        $columns = $this->getColumnWidths($cells, $columnCount, $width);
+        $offsets = [0.0];
+        foreach ($columns as $column) {
+            $offsets[] = end($offsets) + $column;
+        }
 
-        $cellPadding = $this->parseLength($styles['padding'] ?? '5pt');
-        $fontSize = $this->parseLength($styles['font-size'] ?? $this->defaultFontSize . 'pt');
-        $rowHeight = $fontSize * 1.4 + ($cellPadding * 2);
+        $box = new BoxDecoration($x, $this->y, (float) end($offsets), $background, $borders);
+        $this->canvas->addDecoration($box);
 
-        foreach ($rows as $row) {
-            $this->checkPageBreak($rowHeight);
+        /** @var array<int, list<array{float, float, string, BoxDecoration, array{int, int, int}, array{int, int, int}}>> $open Cells by the row they end in */
+        $open = [];
+        $markers = $this->markers;
+        $this->markers = [];
+        $keepFrom = $this->keepFrom;
 
-            $cellX = $this->marginLeft;
-            $cells = $row->getChildren();
+        foreach ($rows as $index => $minimumHeight) {
+            $top = $this->y;
+            $bottom = $top + $minimumHeight;
 
-            foreach ($cells as $cellIndex => $cell) {
+            foreach ($cells[$index] ?? [] as $cell) {
+                $cellX = $x + $offsets[$cell['column']];
+                $cellWidth = $offsets[$cell['column'] + $cell['columns']] - $offsets[$cell['column']];
+                $decoration = new BoxDecoration($cellX, $top, $cellWidth, $cell['background'], $cell['borders']);
+                $this->canvas->addDecoration($decoration);
+
+                $this->y = $top + $cell['padding']['top'];
+                $this->pendingMargin = 0.0;
+                $this->keepFrom = null;
+                $from = $this->canvas->mark();
+                $left = min($cell['padding']['left'], $cellWidth / 4);
+                $right = min($cell['padding']['right'], $cellWidth / 4);
+                $this->layoutChildren($cell['children'], $cell['style'], $cellX + $left, $cellWidth - $left - $right);
+                $contentBottom = max($this->y, $top + $cell['padding']['top'] + $cell['style']->fontSize) + $cell['padding']['bottom'];
+                $open[$index + $cell['rows'] - 1][] = [
+                    $top, $contentBottom, $cell['align'], $decoration, $from, $this->canvas->mark(),
+                ];
+            }
+
+            foreach ($open[$index] ?? [] as $cell) {
+                $bottom = max($bottom, $cell[1]);
+            }
+            foreach ($open[$index] ?? [] as [, $contentBottom, $align, $decoration, $from, $to]) {
+                $decoration->bottom = $bottom;
+                $free = $bottom - $contentBottom;
+                if ($free > 0 && $align !== 'top') {
+                    $this->canvas->shift($from, $to, $align === 'middle' ? $free / 2 : $free);
+                }
+            }
+            unset($open[$index]);
+
+            $this->canvas->keepTogether($index === 0 ? $keepFrom ?? $top : $top, $bottom);
+            $this->y = $bottom;
+        }
+
+        $box->bottom = $this->y;
+        $this->markers = $markers;
+        $this->pendingMargin = 0.0;
+        $this->keepFrom = null;
+        $this->tableDepth--;
+    }
+
+    /**
+     * Assign table cells to rows and columns.
+     *
+     * @return array{
+     *     array<int, list<array{column: int, columns: int, rows: int, style: ComputedStyle, children: list<HtmlElement>,
+     *         background: array{float, float, float}|null, borders: array<string, array{float, array{float, float, float}}>,
+     *         padding: array<string, float>, align: string, width: string}>>,
+     *     list<float>,
+     *     int
+     * } Cells by row, minimum row heights and the number of columns
+     */
+    private function buildGrid(HtmlElement $table, ComputedStyle $tableStyle): array
+    {
+        $sections = ['thead' => [], 'tbody' => [], 'tfoot' => []];
+        foreach ($table->getChildren() as $child) {
+            $tag = $child->getTagName();
+            if ($tag === 'tr') {
+                $sections['tbody'][] = [$child, $tableStyle, null];
+            } elseif (isset($sections[$tag])) {
+                $css = $this->getCss($child);
+                $style = $tableStyle->derive($tag, $css, null, $this->getMaxFontSize());
+                foreach ($child->getChildren() as $row) {
+                    if ($row->isTableRow()) {
+                        $sections[$tag][] = [$row, $style, CssColor::parse($css['background-color'] ?? '')];
+                    }
+                }
+            }
+        }
+        $rows = array_merge($sections['thead'], $sections['tbody'], $sections['tfoot']);
+
+        $cells = $heights = [];
+        /** @var array<int, int> $occupied Row in which a column is free again */
+        $occupied = [];
+        /** @var array<int, true> $starts Columns in which a cell starts */
+        $starts = [];
+        $tablePadding = $table->getAttribute('cellpadding');
+        $hasBorders = $table->getAttribute('border') !== '0';
+
+        foreach ($rows as $index => [$row, $sectionStyle, $sectionBackground]) {
+            $css = $this->getCss($row);
+            $rowStyle = $sectionStyle->derive('tr', $css, null, $this->getMaxFontSize());
+            $rowBackground = CssColor::parse($css['background-color'] ?? '') ?? $sectionBackground;
+            $heights[] = max(0.0, min($this->contentHeight, Css::length($css['height'] ?? '', $rowStyle->fontSize, $rowStyle->rootSize) ?? 0.0));
+            $column = 0;
+
+            foreach ($row->getChildren() as $cell) {
                 if (!$cell->isTableCell()) {
                     continue;
                 }
-
-                $colspan = $cell->getColspan();
-                $cellWidth = $columnWidth * $colspan;
-                $cellStyles = $this->getComputedStyles($cell);
-
-                // Draw cell background
-                $bgColor = $cellStyles['background-color'] ?? null;
-                if ($bgColor !== null) {
-                    $rectElement = LayoutElement::rectangle(
-                        $cellX,
-                        $this->currentY - $rowHeight,
-                        $cellWidth,
-                        $rowHeight
-                    );
-                    $rectElement->setBackgroundColor($this->parseColor($bgColor));
-                    $this->currentPage->addElement($rectElement);
+                while (($occupied[$column] ?? 0) > $index) {
+                    $column++;
+                }
+                $columns = $cell->getColspan();
+                $rowspan = min($cell->getRowspan(), count($rows) - $index);
+                if ($cell->getAttribute('rowspan') === '0') {
+                    $rowspan = count($rows) - $index;
+                }
+                if ($rowspan > 1) {
+                    for ($i = $column; $i < $column + $columns; $i++) {
+                        $occupied[$i] = $index + $rowspan;
+                    }
                 }
 
-                // Draw cell border
-                $borderStyle = $cellStyles['border'] ?? null;
-                if ($borderStyle !== null) {
-                    $rectElement = LayoutElement::rectangle(
-                        $cellX,
-                        $this->currentY - $rowHeight,
-                        $cellWidth,
-                        $rowHeight
-                    );
-                    $rectElement->setBorderColor([0, 0, 0]);
-                    $rectElement->setLineWidth(1);
-                    $this->currentPage->addElement($rectElement);
+                $css = $this->getCss($cell);
+                $defaults = $this->defaultStyles[$cell->getTagName()] ?? [];
+                $style = $rowStyle->derive($cell->getTagName(), $css, null, $this->getMaxFontSize());
+                $padding = [];
+                foreach (['top', 'right', 'bottom', 'left'] as $side) {
+                    $value = $css["padding-$side"] ?? '0';
+                    if ($tablePadding !== null && $value === ($defaults["padding-$side"] ?? '0')) {
+                        $value = $tablePadding . 'px';
+                    }
+                    $padding[$side] = max(0.0, min(200.0, Css::length($value, $style->fontSize, $style->rootSize, 0.0) ?? 0.0));
+                    if (!$hasBorders && !$cell->hasStyle("border-$side-style")) {
+                        unset($css["border-$side-style"]);
+                    }
                 }
+                $align = strtolower($css['vertical-align'] ?? 'top');
 
-                // Draw cell text
-                $content = $cell->getContent() ?: $cell->getTextContent();
-                if ($content !== '') {
-                    $textElement = LayoutElement::text(
-                        $content,
-                        $cellX + $cellPadding,
-                        $this->currentY - $cellPadding - ($fontSize * 0.8)
-                    );
-                    $textElement->setFontSize($fontSize);
-                    $textElement->setBold($cell->getTagName() === 'th');
-                    $this->currentPage->addElement($textElement);
+                $cells[$index][] = [
+                    'column' => $column,
+                    'columns' => $columns,
+                    'rows' => $rowspan,
+                    'style' => $style,
+                    'children' => $this->getChildren($cell, $style),
+                    'background' => CssColor::parse($css['background-color'] ?? '') ?? $rowBackground,
+                    'borders' => $this->getBorders($css, $style),
+                    'padding' => $padding,
+                    'align' => in_array($align, ['middle', 'bottom'], true) ? $align : 'top',
+                    'width' => $css['width'] ?? self::pixels($cell->getAttribute('width')),
+                ];
+                $starts[$column] = true;
+                if (count($starts) > self::MAX_COLUMNS) {
+                    throw new ConversionException('A table has more than ' . self::MAX_COLUMNS . ' columns');
                 }
-
-                $cellX += $cellWidth;
-            }
-
-            $this->currentY -= $rowHeight;
-        }
-
-        $this->currentX = $this->marginLeft;
-    }
-
-    /**
-     * Collect table rows from various table structures.
-     *
-     * @param array<HtmlElement> $rows
-     */
-    private function collectTableRows(HtmlElement $table, array &$rows): void
-    {
-        foreach ($table->getChildren() as $child) {
-            $tagName = $child->getTagName();
-
-            if ($tagName === 'tr') {
-                $rows[] = $child;
-            } elseif (in_array($tagName, ['thead', 'tbody', 'tfoot'], true)) {
-                $this->collectTableRows($child, $rows);
+                $column += $columns;
             }
         }
+
+        // A column in which no cell starts has no content. Merge it with the one before.
+        ksort($starts);
+        $starts = array_keys($starts);
+        $numbers = array_flip($starts);
+        foreach ($cells as $index => $row) {
+            foreach ($row as $key => $cell) {
+                $first = $last = $numbers[$cell['column']];
+                while (isset($starts[$last]) && $starts[$last] < $cell['column'] + $cell['columns']) {
+                    $last++;
+                }
+                $cells[$index][$key]['column'] = $first;
+                $cells[$index][$key]['columns'] = $last - $first;
+            }
+        }
+
+        return [$cells, $heights, count($starts)];
     }
 
     /**
-     * Get maximum column count from rows.
+     * Distribute the width of a table over its columns.
      *
-     * @param array<HtmlElement> $rows
+     * @param array<int, list<array{column: int, columns: int, rows: int, style: ComputedStyle, children: list<HtmlElement>,
+     *     background: array{float, float, float}|null, borders: array<string, array{float, array{float, float, float}}>,
+     *     padding: array<string, float>, align: string, width: string}>> $cells
+     * @return non-empty-list<float>
      */
-    private function getMaxColumnCount(array $rows): int
+    private function getColumnWidths(array $cells, int $columnCount, float $width): array
     {
-        $max = 0;
+        $count = max(1, $columnCount);
+        $minimum = $maximum = array_fill(0, $count, 1.0);
+        $fixed = [];
+        $spanning = [];
 
-        foreach ($rows as $row) {
-            $count = 0;
-            foreach ($row->getChildren() as $cell) {
-                if ($cell->isTableCell()) {
-                    $count += $cell->getColspan();
+        foreach ($cells as $row) {
+            foreach ($row as $cell) {
+                [$min, $max] = $this->measure($cell['children'], $cell['style'], $width);
+                $padding = $cell['padding']['left'] + $cell['padding']['right'];
+                $min += $padding;
+                $max += $padding;
+                if ($cell['columns'] > 1) {
+                    $spanning[] = [$cell['column'], $cell['columns'], $min, $max];
+                    continue;
+                }
+
+                $column = $cell['column'];
+                $minimum[$column] = max($minimum[$column], $min);
+                $maximum[$column] = max($maximum[$column], $max);
+                $wanted = Css::length($cell['width'], $cell['style']->fontSize, $cell['style']->rootSize, $width);
+                if ($wanted !== null && $wanted > 0) {
+                    $fixed[$column] = min($width, max($fixed[$column] ?? 0.0, $wanted));
                 }
             }
-            $max = max($max, $count);
         }
 
-        return $max;
+        foreach ($fixed as $column => $wanted) {
+            $maximum[$column] = max($minimum[$column], $wanted);
+        }
+        foreach ($spanning as [$column, $columns, $min, $max]) {
+            $missingMin = $min - array_sum(array_slice($minimum, $column, $columns));
+            $missingMax = $max - array_sum(array_slice($maximum, $column, $columns));
+            for ($i = $column; $i < $column + $columns; $i++) {
+                $minimum[$i] += max(0.0, $missingMin / $columns);
+                $maximum[$i] = max($minimum[$i], $maximum[$i] + max(0.0, $missingMax / $columns));
+            }
+        }
+
+        $minimumSum = array_sum($minimum);
+        $maximumSum = array_sum($maximum);
+        $result = [];
+
+        foreach ($minimum as $column => $min) {
+            $max = $maximum[$column];
+            if ($minimumSum >= $width) {
+                $result[] = $min * $width / $minimumSum;
+            } elseif ($maximumSum > $width) {
+                $result[] = $min + ($width - $minimumSum) * ($max - $min) / ($maximumSum - $minimumSum);
+            } elseif (count($fixed) < $count) {
+                // Columns without a width of their own share the free space
+                $flexible = $maximumSum - array_sum(array_intersect_key($maximum, $fixed));
+                $result[] = isset($fixed[$column]) ? $max : $max + ($width - $maximumSum) * $max / $flexible;
+            } else {
+                $result[] = $max * $width / $maximumSum;
+            }
+        }
+
+        return $result;
     }
 
     /**
-     * Layout an image.
+     * Get the narrowest and the preferred width of content.
      *
-     * @param array<string, string> $styles
+     * @param list<HtmlElement> $children
+     * @return array{float, float}
      */
-    private function layoutImage(HtmlElement $element, array $styles): void
+    private function measure(array $children, ComputedStyle $style, float $width): array
     {
-        $src = $element->getSrc() ?? $element->getContent();
-        if ($src === '' || $src === null) {
-            return;
+        $minimum = $maximum = 0.0;
+        $inline = [];
+
+        foreach ([...$children, null] as $child) {
+            if ($child !== null && !$this->isBlockLevel($child)) {
+                $inline[] = $child;
+                continue;
+            }
+            if ($inline !== []) {
+                $runs = [];
+                $space = true;
+                $this->collectRuns($inline, $style, $width, $runs, $space);
+                [$min, $max] = $this->breaker->measure($runs);
+                $minimum = max($minimum, $min);
+                $maximum = max($maximum, $max);
+                $inline = [];
+            }
+            if ($child === null) {
+                continue;
+            }
+
+            [$min, $max] = $this->measureBlock($child, $style, $width);
+            $minimum = max($minimum, $min);
+            $maximum = max($maximum, $max);
         }
 
-        $width = $this->parseLength($element->getAttribute('width') ?? $styles['width'] ?? '100');
-        $height = $this->parseLength($element->getAttribute('height') ?? $styles['height'] ?? '100');
-
-        // Limit to content width
-        if ($width > $this->contentWidth) {
-            $ratio = $this->contentWidth / $width;
-            $width = $this->contentWidth;
-            $height *= $ratio;
-        }
-
-        $this->checkPageBreak($height);
-
-        $imageElement = LayoutElement::image(
-            $src,
-            $this->currentX,
-            $this->currentY - $height,
-            $width,
-            $height
-        );
-        $this->currentPage->addElement($imageElement);
-
-        $this->currentY -= $height + 10;
-        $this->currentX = $this->marginLeft;
+        return [$minimum, $maximum];
     }
 
     /**
-     * Layout a block element.
+     * @return array{float, float}
+     */
+    private function measureBlock(HtmlElement $element, ComputedStyle $parent, float $width): array
+    {
+        $key = spl_object_id($element) . '-' . round($width);
+        if (isset($this->measureCache[$key])) {
+            return $this->measureCache[$key];
+        }
+
+        $css = $this->getCss($element);
+        if (strtolower($css['display'] ?? '') === 'none') {
+            return [0.0, 0.0];
+        }
+        $style = $parent->derive($element->getTagName(), $css, null, $this->getMaxFontSize());
+
+        if ($element->isImage()) {
+            $runs = [];
+            $space = true;
+            $this->collectRuns([$element], $parent, $width, $runs, $space);
+            $result = $this->breaker->measure($runs);
+        } elseif ($element->getTagName() === 'table') {
+            [$cells, , $columnCount] = $this->buildGrid($element, $style);
+            $minimum = $maximum = array_fill(0, max(1, $columnCount), 0.0);
+            foreach ($cells as $row) {
+                foreach ($row as $cell) {
+                    [$min, $max] = $this->measure($cell['children'], $cell['style'], $width);
+                    $padding = $cell['padding']['left'] + $cell['padding']['right'];
+                    for ($i = $cell['column']; $i < $cell['column'] + $cell['columns']; $i++) {
+                        $minimum[$i] = max($minimum[$i], ($min + $padding) / $cell['columns']);
+                        $maximum[$i] = max($maximum[$i], ($max + $padding) / $cell['columns']);
+                    }
+                }
+            }
+            $result = [array_sum($minimum), array_sum($maximum)];
+        } else {
+            $result = $this->measure($this->getChildren($element, $style), $style, $width);
+            foreach (['margin-left', 'margin-right', 'padding-left', 'padding-right'] as $property) {
+                $space = max(0.0, Css::length($css[$property] ?? '0', $style->fontSize, $style->rootSize, 0.0) ?? 0.0);
+                $result[0] += $space;
+                $result[1] += $space;
+            }
+        }
+
+        return $this->measureCache[$key] = $result;
+    }
+
+    /**
+     * Get children, with the content of elements built without a text child.
      *
-     * @param array<string, string> $styles
+     * @return list<HtmlElement>
      */
-    private function layoutBlock(HtmlElement $element, array $styles): void
+    private function getChildren(HtmlElement $element, ComputedStyle $style): array
     {
-        $this->currentX = $this->marginLeft;
-
-        // Draw background if set
-        $bgColor = $styles['background-color'] ?? null;
-        if ($bgColor !== null) {
-            // Would need to calculate block height first
+        $children = array_values($element->getChildren());
+        if ($children === [] && $element->getContent() !== '') {
+            return [new HtmlElement('text', $element->getContent())];
         }
 
-        foreach ($element->getChildren() as $child) {
-            $this->layoutElement($child);
+        // The first line feed after <pre> is not part of the text
+        if ($element->getTagName() === 'pre' && $style->preservesSpaces() && isset($children[0]) && $children[0]->isText()) {
+            $text = preg_replace('/^\r?\n/', '', $children[0]->getContent()) ?? '';
+            $children[0] = new HtmlElement('text', self::expandTabs($text));
         }
 
-        $this->currentX = $this->marginLeft;
+        return $children;
     }
 
     /**
-     * Layout a blockquote.
-     *
-     * @param array<string, string> $styles
+     * Check if an element starts on a new line, or contains one that does.
      */
-    private function layoutBlockquote(HtmlElement $element, array $styles): void
+    private function isBlockLevel(HtmlElement $element): bool
     {
-        $marginLeft = $this->parseLength($styles['margin-left'] ?? '20pt');
-        $paddingLeft = $this->parseLength($styles['padding-left'] ?? '10pt');
-        $oldColor = $this->currentColor;
-        $this->currentColor = $this->parseColor($styles['color'] ?? '#666666');
-
-        $this->currentX += $marginLeft;
-
-        // Draw left border
-        $startY = $this->currentY;
-
-        foreach ($element->getChildren() as $child) {
-            $this->layoutElement($child);
+        $tag = $element->getTagName();
+        if ($tag === 'text' || $tag === 'br') {
+            return false;
         }
 
-        $endY = $this->currentY;
+        $id = spl_object_id($element);
+        if (isset($this->blockCache[$id])) {
+            return $this->blockCache[$id];
+        }
 
-        // Add left border line
-        $borderElement = LayoutElement::line(
-            $this->marginLeft + $marginLeft - 5,
-            $startY,
-            0
-        );
-        $borderElement->setHeight($startY - $endY);
-        $borderElement->setLineWidth(3);
-        $borderElement->setColor($this->parseColor($styles['border-left'] ?? '#cccccc'));
-        $this->currentPage->addElement($borderElement);
+        $css = $this->getCss($element);
+        $display = strtolower($css['display'] ?? '');
+        $result = match (true) {
+            $display === 'none' => false,
+            in_array($display, ['block', 'list-item', 'flex', 'grid', 'table', 'flow-root'], true) => true,
+            str_starts_with($display, 'inline') && !$element->isTable() => false,
+            default => $element->isBlock() || $element->isTable(),
+        };
+        foreach ($result || $tag === 'img' || $display === 'none' ? [] : $element->getChildren() as $child) {
+            if ($this->isBlockLevel($child)) {
+                $result = true;
+                break;
+            }
+        }
 
-        $this->currentX = $this->marginLeft;
-        $this->currentColor = $oldColor;
+        return $this->blockCache[$id] = $result;
     }
 
     /**
-     * Layout preformatted text.
-     *
-     * @param array<string, string> $styles
-     */
-    private function layoutPreformatted(HtmlElement $element, array $styles): void
-    {
-        $fontFamily = $styles['font-family'] ?? 'Courier';
-        $fontSize = $this->parseLength($styles['font-size'] ?? '10pt');
-        $padding = $this->parseLength($styles['padding'] ?? '10pt');
-
-        $content = $element->getContent() ?: $element->getTextContent();
-        $lines = explode("\n", $content);
-
-        $lineHeight = $fontSize * 1.2;
-        $blockHeight = (count($lines) * $lineHeight) + ($padding * 2);
-
-        $this->checkPageBreak($blockHeight);
-
-        // Draw background
-        $bgColor = $styles['background-color'] ?? '#f5f5f5';
-        $rectElement = LayoutElement::rectangle(
-            $this->marginLeft,
-            $this->currentY - $blockHeight,
-            $this->contentWidth,
-            $blockHeight
-        );
-        $rectElement->setBackgroundColor($this->parseColor($bgColor));
-        $this->currentPage->addElement($rectElement);
-
-        // Draw lines
-        $y = $this->currentY - $padding;
-        foreach ($lines as $line) {
-            $textElement = LayoutElement::text(
-                $line,
-                $this->marginLeft + $padding,
-                $y - ($fontSize * 0.8)
-            );
-            $textElement->setFontFamily($fontFamily);
-            $textElement->setFontSize($fontSize);
-            $this->currentPage->addElement($textElement);
-            $y -= $lineHeight;
-        }
-
-        $this->currentY -= $blockHeight + 10;
-        $this->currentX = $this->marginLeft;
-    }
-
-    /**
-     * Layout inline element.
-     *
-     * @param array<string, string> $styles
-     */
-    private function layoutInline(HtmlElement $element, array $styles): void
-    {
-        $tagName = $element->getTagName();
-
-        // Save state
-        $oldBold = $this->isBold;
-        $oldItalic = $this->isItalic;
-        $oldUnderline = $this->isUnderline;
-        $oldColor = $this->currentColor;
-        $oldHref = $this->linkHref;
-
-        // Apply inline styles
-        if (in_array($tagName, ['strong', 'b'], true) || ($styles['font-weight'] ?? '') === 'bold') {
-            $this->isBold = true;
-        }
-        if (in_array($tagName, ['em', 'i'], true) || ($styles['font-style'] ?? '') === 'italic') {
-            $this->isItalic = true;
-        }
-        if ($tagName === 'u' || ($styles['text-decoration'] ?? '') === 'underline') {
-            $this->isUnderline = true;
-        }
-        if ($tagName === 'a') {
-            $this->linkHref = $element->getHref();
-            $this->currentColor = $this->parseColor($styles['color'] ?? '#0000ff');
-            $this->isUnderline = true;
-        }
-        if (isset($styles['color'])) {
-            $this->currentColor = $this->parseColor($styles['color']);
-        }
-
-        // Layout content
-        $content = $element->getContent();
-        if ($content !== '' && !$element->hasChildren()) {
-            $textElement = new HtmlElement('text', $content);
-            $this->layoutText($textElement, $styles);
-        }
-
-        foreach ($element->getChildren() as $child) {
-            $this->layoutElement($child);
-        }
-
-        // Restore state
-        $this->isBold = $oldBold;
-        $this->isItalic = $oldItalic;
-        $this->isUnderline = $oldUnderline;
-        $this->currentColor = $oldColor;
-        $this->linkHref = $oldHref;
-    }
-
-    /**
-     * Get computed styles for an element.
+     * Get the declarations of an element, without shorthands.
      *
      * @return array<string, string>
      */
-    private function getComputedStyles(HtmlElement $element): array
+    private function getCss(HtmlElement $element): array
     {
-        $styles = [];
-        $tagName = $element->getTagName();
-
-        // Apply default styles for tag
-        if (isset($this->defaultStyles[$tagName])) {
-            foreach ($this->defaultStyles[$tagName] as $prop => $value) {
-                $styles[$prop] = (string) $value;
-            }
-        }
-
-        // Apply element's inline styles
-        foreach ($element->getStyles() as $prop => $value) {
-            $styles[$prop] = $value;
-        }
-
-        return $styles;
+        return $this->cssCache[spl_object_id($element)] ??= array_replace(
+            $this->defaultStyles[$element->getTagName()] ?? [],
+            Css::expand($element->getStyles()),
+        );
     }
 
     /**
-     * Parse a CSS length value to points.
+     * @param array<string, string> $css
+     * @return array<string, array{float, array{float, float, float}}> Width and color by side
      */
-    private function parseLength(string|float $value): float
+    private function getBorders(array $css, ComputedStyle $style): array
     {
-        if (is_numeric($value)) {
-            return (float) $value;
-        }
+        $borders = [];
 
-        $value = trim((string) $value);
-
-        if (preg_match('/^(-?[\d.]+)(px|pt|em|rem|%|in|cm|mm)?$/i', $value, $matches)) {
-            $number = (float) $matches[1];
-            $unit = strtolower($matches[2] ?? 'pt');
-
-            return match ($unit) {
-                'px' => $number * 0.75,          // Approximate px to pt
-                'pt' => $number,
-                'em', 'rem' => $number * $this->defaultFontSize,
-                '%' => ($number / 100) * $this->contentWidth,
-                'in' => $number * 72,
-                'cm' => $number * 28.35,
-                'mm' => $number * 2.835,
-                default => $number,
+        foreach (['top', 'right', 'bottom', 'left'] as $side) {
+            $type = strtolower($css["border-$side-style"] ?? 'none');
+            if ($type === 'none' || $type === 'hidden') {
+                continue;
+            }
+            $value = strtolower($css["border-$side-width"] ?? 'medium');
+            $width = match ($value) {
+                'thin' => 0.75,
+                'medium' => 2.25,
+                'thick' => 3.75,
+                default => Css::length($value, $style->fontSize, $style->rootSize) ?? 0.0,
             };
+            $value = strtolower($css["border-$side-color"] ?? 'currentcolor');
+            $color = $value === 'currentcolor' ? $style->color : CssColor::parse($value);
+            if ($width > 0 && $color !== null) {
+                $borders[$side] = [min($width, 100.0), $color];
+            }
         }
 
-        return 0;
+        return $borders;
+    }
+
+    private function getHref(HtmlElement $element): ?string
+    {
+        $href = trim($element->getHref() ?? '');
+
+        return $href === '' ? null : $href;
     }
 
     /**
-     * Parse a color string.
+     * Get the largest font size for which a line fits on a page.
+     */
+    private function getMaxFontSize(): float
+    {
+        return $this->contentHeight / 2;
+    }
+
+    private function applyMargin(): void
+    {
+        $this->y += $this->pendingMargin;
+        $this->pendingMargin = 0.0;
+    }
+
+    private function addPageBreak(): void
+    {
+        $this->applyMargin();
+        $this->canvas->addPageBreak($this->y);
+        // Content after the break starts below it, even if it has no height
+        $this->y += 0.01;
+        $this->keepFrom = null;
+    }
+
+    /**
+     * Keep a heading or the start of a box on the same page as the line just added.
+     */
+    private function keep(): void
+    {
+        if ($this->keepFrom !== null) {
+            $this->canvas->keepTogether($this->keepFrom, $this->y);
+            $this->keepFrom = null;
+        }
+    }
+
+    private static function isForcedBreak(string $value): bool
+    {
+        return in_array(strtolower(trim($value)), ['always', 'page', 'left', 'right', 'recto', 'verso'], true);
+    }
+
+    private static function parseNumber(?string $value): ?int
+    {
+        return preg_match('/^-?\d{1,9}$/D', $value ?? '') === 1 ? (int) $value : null;
+    }
+
+    private static function pixels(?string $value): string
+    {
+        $value = trim($value ?? '');
+
+        return is_numeric($value) ? $value . 'px' : $value;
+    }
+
+    private static function expandTabs(string $text): string
+    {
+        if (!str_contains($text, "\t")) {
+            return $text;
+        }
+
+        $lines = [];
+        foreach (explode("\n", $text) as $line) {
+            $result = '';
+            foreach (explode("\t", $line) as $index => $part) {
+                if ($index > 0) {
+                    $result .= str_repeat(' ', 8 - mb_strlen($result, 'UTF-8') % 8);
+                }
+                $result .= $part;
+            }
+            $lines[] = $result;
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * Format the marker of a list item.
      *
-     * @return array{float, float, float}
+     * @internal Also used for Office documents
      */
-    private function parseColor(string $color): array
+    public static function formatMarker(string $type, int $number): string
     {
-        $color = trim($color);
+        if (in_array($type, ['lower-alpha', 'upper-alpha', 'lower-latin', 'upper-latin'], true) && $number > 0) {
+            $text = '';
+            for ($i = $number; $i > 0; $i = intdiv($i - 1, 26)) {
+                $text = chr(97 + ($i - 1) % 26) . $text;
+            }
 
-        // Named colors
-        $namedColors = [
-            'black' => [0, 0, 0],
-            'white' => [1, 1, 1],
-            'red' => [1, 0, 0],
-            'green' => [0, 0.5, 0],
-            'blue' => [0, 0, 1],
-            'gray' => [0.5, 0.5, 0.5],
-            'grey' => [0.5, 0.5, 0.5],
-        ];
-
-        if (isset($namedColors[strtolower($color)])) {
-            return $namedColors[strtolower($color)];
+            return (str_starts_with($type, 'upper') ? strtoupper($text) : $text) . '.';
         }
 
-        // Hex color
-        if (str_starts_with($color, '#')) {
-            $hex = ltrim($color, '#');
-            if (strlen($hex) === 3) {
-                $hex = $hex[0] . $hex[0] . $hex[1] . $hex[1] . $hex[2] . $hex[2];
+        if (($type === 'lower-roman' || $type === 'upper-roman') && $number > 0 && $number < 4000) {
+            $text = '';
+            $rest = $number;
+            $digits = [
+                'm' => 1000, 'cm' => 900, 'd' => 500, 'cd' => 400, 'c' => 100, 'xc' => 90,
+                'l' => 50, 'xl' => 40, 'x' => 10, 'ix' => 9, 'v' => 5, 'iv' => 4, 'i' => 1,
+            ];
+            foreach ($digits as $digit => $value) {
+                $text .= str_repeat($digit, intdiv($rest, $value));
+                $rest %= $value;
             }
-            if (strlen($hex) === 6) {
-                return [
-                    hexdec(substr($hex, 0, 2)) / 255,
-                    hexdec(substr($hex, 2, 2)) / 255,
-                    hexdec(substr($hex, 4, 2)) / 255,
-                ];
-            }
+
+            return ($type === 'upper-roman' ? strtoupper($text) : $text) . '.';
         }
 
-        return [0, 0, 0];
-    }
-
-    /**
-     * Estimate text width in points.
-     */
-    private function estimateTextWidth(string $text, float $fontSize): float
-    {
-        // Approximate character width as 0.5 * fontSize for proportional fonts
-        // This is a simplification - real implementation would use font metrics
-        $avgCharWidth = $fontSize * 0.5;
-
-        return strlen($text) * $avgCharWidth;
+        return match ($type) {
+            'none' => '',
+            'disc', 'circle', 'square' => "\u{2022}",
+            default => $number . '.',
+        };
     }
 }

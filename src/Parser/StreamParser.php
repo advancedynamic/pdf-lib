@@ -9,6 +9,8 @@ use PdfLib\Parser\Object\PdfArray;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
 use PdfLib\Parser\Object\PdfNumber;
+use PdfLib\Parser\Object\PdfObject;
+use PdfLib\Parser\Object\PdfReference;
 use PdfLib\Parser\Object\PdfStream;
 
 /**
@@ -21,12 +23,56 @@ use PdfLib\Parser\Object\PdfStream;
  * - LZWDecode (LZW compression)
  * - RunLengthDecode (run-length encoding)
  *
- * Filters can be chained (applied in sequence).
+ * Filters can be chained (applied in sequence). The output of every single
+ * filter is limited, because a small file can expand to any size.
  */
 final class StreamParser
 {
     /**
+     * Default limit for the decoded size of one stream: 100 MiB.
+     */
+    public const DEFAULT_MAX_DECODED_SIZE = 104857600;
+
+    /**
+     * Maximum number of filters applied to one stream.
+     */
+    private const MAX_FILTERS = 16;
+
+    /**
+     * Compressed bytes inflated between two checks of the limit. Deflate expands
+     * at most about 1032 times, so one step adds less than 9 MiB.
+     */
+    private const INFLATE_CHUNK = 8192;
+
+    /**
+     * @param int $maxDecodedSize Maximum number of bytes that any filter may return
+     * @param (\Closure(PdfReference): ?PdfObject)|null $resolver Resolves references in
+     *        /Filter and /DecodeParms
+     */
+    public function __construct(
+        private readonly int $maxDecodedSize = self::DEFAULT_MAX_DECODED_SIZE,
+        private readonly ?\Closure $resolver = null,
+    ) {
+        if ($maxDecodedSize < 1) {
+            throw new \InvalidArgumentException('The maximum decoded size must be at least 1 byte');
+        }
+    }
+
+    /**
+     * Get the maximum number of bytes that any filter may return.
+     */
+    public function getMaxDecodedSize(): int
+    {
+        return $this->maxDecodedSize;
+    }
+
+    /**
      * Decode a stream's data using its filter(s).
+     *
+     * Image formats (DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode) are not
+     * decoded; for these the result is the image file data.
+     *
+     * @throws ParseException if the data is damaged or exceeds the size limit
      */
     public function decode(PdfStream $stream): string
     {
@@ -36,12 +82,15 @@ final class StreamParser
             return $data;
         }
 
-        $filters = $stream->getFilters();
+        $filters = $this->getFilters($stream);
+        if (count($filters) > self::MAX_FILTERS) {
+            throw ParseException::unsupportedFeature('more than ' . self::MAX_FILTERS . ' filters on one stream');
+        }
         $decodeParams = $this->getDecodeParams($stream);
 
         foreach ($filters as $index => $filter) {
-            $params = $decodeParams[$index] ?? null;
-            $data = $this->applyFilter($filter, $data, $params);
+            $data = $this->applyFilter($filter, $data, $decodeParams[$index] ?? null);
+            $this->assertSize(strlen($data));
         }
 
         return $data;
@@ -72,7 +121,7 @@ final class StreamParser
     private function applyFilter(string $filter, string $data, ?PdfDictionary $params): string
     {
         return match ($filter) {
-            'FlateDecode', 'Fl' => $this->decodeFlateDecode($data, $params),
+            'FlateDecode', 'Fl' => $this->applyPredictor($this->inflate($data), $params),
             'ASCIIHexDecode', 'AHx' => $this->decodeASCIIHex($data),
             'ASCII85Decode', 'A85' => $this->decodeASCII85($data),
             'LZWDecode', 'LZW' => $this->decodeLZW($data, $params),
@@ -100,66 +149,121 @@ final class StreamParser
     }
 
     /**
-     * Get decode parameters for each filter.
-     *
-     * @return array<int, PdfDictionary|null>
+     * Refuse output above the configured limit.
      */
-    private function getDecodeParams(PdfStream $stream): array
+    private function assertSize(int $size): void
     {
-        $params = $stream->get('DecodeParms');
-
-        if ($params === null) {
-            return [];
+        if ($size > $this->maxDecodedSize) {
+            throw new ParseException("Decoded stream is larger than the limit of {$this->maxDecodedSize} bytes");
         }
-
-        if ($params instanceof PdfDictionary) {
-            return [$params];
-        }
-
-        if ($params instanceof PdfArray) {
-            $result = [];
-            foreach ($params as $item) {
-                $result[] = $item instanceof PdfDictionary ? $item : null;
-            }
-            return $result;
-        }
-
-        return [];
     }
 
     /**
-     * Decode FlateDecode (zlib/deflate) compressed data.
+     * Follow a reference, if a resolver is available.
      */
-    private function decodeFlateDecode(string $data, ?PdfDictionary $params): string
+    private function resolve(?PdfObject $object): ?PdfObject
     {
-        // Try gzuncompress first (zlib format)
-        $decoded = @gzuncompress($data);
+        return $object instanceof PdfReference && $this->resolver !== null
+            ? ($this->resolver)($object)
+            : $object;
+    }
 
-        if ($decoded === false) {
-            // Try raw deflate
-            $decoded = @gzinflate($data);
-        }
+    /**
+     * Get the names of the filters, in the order in which they are applied.
+     *
+     * @return list<string>
+     */
+    private function getFilters(PdfStream $stream): array
+    {
+        $filter = $this->resolve($stream->get(PdfName::FILTER));
+        $filters = [];
 
-        if ($decoded === false) {
-            // Try with different window sizes
-            for ($wbits = 15; $wbits >= 8; $wbits--) {
-                $decoded = @zlib_decode($data);
-                if ($decoded !== false) {
-                    break;
-                }
+        foreach ($filter instanceof PdfArray ? $filter->getValue() : [$filter] as $item) {
+            $item = $this->resolve($item);
+            if ($item instanceof PdfName) {
+                $filters[] = $item->getValue();
             }
         }
 
-        if ($decoded === false) {
-            throw ParseException::corruptedFile('Failed to decode FlateDecode stream');
+        return $filters;
+    }
+
+    /**
+     * Get decode parameters for each filter.
+     *
+     * @return list<PdfDictionary|null>
+     */
+    private function getDecodeParams(PdfStream $stream): array
+    {
+        $params = $this->resolve($stream->get('DecodeParms'));
+        $result = [];
+
+        foreach ($params instanceof PdfArray ? $params->getValue() : [$params] as $item) {
+            $item = $this->resolve($item);
+            $result[] = $item instanceof PdfDictionary ? $item : null;
         }
 
-        // Apply predictor if specified
-        if ($params !== null) {
-            $decoded = $this->applyPredictor($decoded, $params);
+        return $result;
+    }
+
+    /**
+     * Get an integer decode parameter.
+     */
+    private function getIntParam(?PdfDictionary $params, string $key, int $default): int
+    {
+        $value = $this->resolve($params?->get($key));
+
+        return $value instanceof PdfNumber ? $value->toInt() : $default;
+    }
+
+    /**
+     * Decompress zlib or raw deflate data.
+     */
+    private function inflate(string $data): string
+    {
+        if ($data === '') {
+            return '';
         }
 
-        return $decoded;
+        $decoded = $this->tryInflate($data, 0, ZLIB_ENCODING_DEFLATE);
+        if ($decoded === null && strlen($data) > 2 && (ord($data[0]) & 0x0F) === 8) {
+            // Valid data followed by a damaged or missing checksum.
+            $decoded = $this->tryInflate($data, 2, ZLIB_ENCODING_RAW);
+        }
+        $decoded ??= $this->tryInflate($data, 0, ZLIB_ENCODING_RAW);
+
+        return $decoded ?? throw ParseException::corruptedFile('Failed to decode FlateDecode stream');
+    }
+
+    /**
+     * @return string|null Null if the data is not complete and valid
+     */
+    private function tryInflate(string $data, int $offset, int $encoding): ?string
+    {
+        $context = inflate_init($encoding);
+        if ($context === false) {
+            throw new ParseException('Could not initialize decompression');
+        }
+
+        $result = '';
+        $length = strlen($data);
+
+        for (; $offset < $length; $offset += self::INFLATE_CHUNK) {
+            $part = @inflate_add($context, substr($data, $offset, self::INFLATE_CHUNK));
+            if ($part === false) {
+                return null;
+            }
+
+            $this->assertSize(strlen($result) + strlen($part));
+            $result .= $part;
+
+            if (inflate_get_status($context) === ZLIB_STREAM_END) {
+                // Whatever follows, such as a line ending, is not part of the data.
+                return $result;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -179,24 +283,19 @@ final class StreamParser
      */
     private function decodeASCIIHex(string $data): string
     {
-        // Remove whitespace and find end marker
-        $data = preg_replace('/\s/', '', $data);
-        $endPos = strpos($data, '>');
-        if ($endPos !== false) {
-            $data = substr($data, 0, $endPos);
-        }
+        $data = substr($data, 0, strcspn($data, '>'));
+        $data = str_replace(["\x00", "\t", "\n", "\x0C", "\r", ' '], '', $data);
 
         // Pad odd-length data
         if (strlen($data) % 2 !== 0) {
             $data .= '0';
         }
 
-        $decoded = hex2bin($data);
-        if ($decoded === false) {
+        if ($data !== '' && !ctype_xdigit($data)) {
             throw ParseException::corruptedFile('Invalid ASCIIHexDecode data');
         }
 
-        return $decoded;
+        return (string) hex2bin($data);
     }
 
     /**
@@ -212,59 +311,47 @@ final class StreamParser
      */
     private function decodeASCII85(string $data): string
     {
-        // Remove whitespace
-        $data = preg_replace('/\s/', '', $data);
+        $data = str_replace(["\x00", "\t", "\n", "\x0C", "\r", ' '], '', $data);
 
-        // Remove start/end markers
-        if (str_starts_with($data, '<~')) {
-            $data = substr($data, 2);
-        }
-        if (str_ends_with($data, '~>')) {
-            $data = substr($data, 0, -2);
-        }
+        // Some producers add the "<~" prefix, which is not part of the format.
+        $start = str_starts_with($data, '<~') ? 2 : 0;
+        $data = substr($data, $start, strcspn($data, '~', $start));
 
         $result = '';
-        $len = strlen($data);
+        $length = strlen($data);
         $i = 0;
 
-        while ($i < $len) {
+        while ($i < $length) {
             // Handle 'z' shortcut for all zeros
-            if ($data[$i] === 'z') {
-                $result .= "\x00\x00\x00\x00";
-                $i++;
+            $zeros = strspn($data, 'z', $i);
+            if ($zeros > 0) {
+                $this->assertSize(strlen($result) + 4 * $zeros);
+                $result .= str_repeat("\x00", 4 * $zeros);
+                $i += $zeros;
                 continue;
             }
 
-            // Read up to 5 characters
-            $chunk = '';
-            $count = 0;
-            while ($count < 5 && $i < $len && $data[$i] !== 'z') {
-                $chunk .= $data[$i];
-                $i++;
-                $count++;
-            }
+            $chunk = substr($data, $i, 5);
+            $count = strlen($chunk);
+            $i += $count;
 
-            if ($count === 0) {
-                break;
-            }
-
-            // Pad with 'u' if necessary
-            $padded = str_pad($chunk, 5, 'u');
-
-            // Decode 5 ASCII85 characters to 4 bytes
+            // Missing characters count as "u", the highest digit.
+            $chunk = str_pad($chunk, 5, 'u');
             $value = 0;
             for ($j = 0; $j < 5; $j++) {
-                $value = $value * 85 + (ord($padded[$j]) - 33);
+                $digit = ord($chunk[$j]) - 33;
+                if ($digit < 0 || $digit > 84) {
+                    throw ParseException::corruptedFile('Invalid ASCII85Decode data');
+                }
+                $value = $value * 85 + $digit;
             }
 
-            // Convert to bytes
-            $bytes = pack('N', $value);
+            if ($count === 1 || $value > 0xFFFFFFFF) {
+                throw ParseException::corruptedFile('Invalid ASCII85Decode data');
+            }
 
             // Only output the appropriate number of bytes
-            $outputLen = $count - 1;
-            if ($outputLen > 0) {
-                $result .= substr($bytes, 0, $outputLen);
-            }
+            $result .= substr(pack('N', $value), 0, $count - 1);
         }
 
         return $result;
@@ -275,18 +362,15 @@ final class StreamParser
      */
     private function encodeASCII85(string $data): string
     {
-        $result = '<~';
-        $len = strlen($data);
+        // PDF streams have no "<~" prefix, only the "~>" end marker.
+        $result = '';
 
-        for ($i = 0; $i < $len; $i += 4) {
-            $chunk = substr($data, $i, 4);
+        foreach ($data === '' ? [] : str_split($data, 4) as $chunk) {
             $chunkLen = strlen($chunk);
 
-            // Pad to 4 bytes
+            // Pad to 4 bytes and convert to a 32-bit value
             $chunk = str_pad($chunk, 4, "\x00");
-
-            // Convert to 32-bit value
-            $value = unpack('N', $chunk)[1];
+            $value = (ord($chunk[0]) << 24) | (ord($chunk[1]) << 16) | (ord($chunk[2]) << 8) | ord($chunk[3]);
 
             // Handle all zeros
             if ($value === 0 && $chunkLen === 4) {
@@ -298,12 +382,11 @@ final class StreamParser
             $encoded = '';
             for ($j = 0; $j < 5; $j++) {
                 $encoded = chr(($value % 85) + 33) . $encoded;
-                $value = (int) ($value / 85);
+                $value = intdiv($value, 85);
             }
 
             // Only output the appropriate number of characters
-            $outputLen = $chunkLen + 1;
-            $result .= substr($encoded, 0, $outputLen);
+            $result .= substr($encoded, 0, $chunkLen + 1);
         }
 
         return $result . '~>';
@@ -314,120 +397,85 @@ final class StreamParser
      */
     private function decodeLZW(string $data, ?PdfDictionary $params): string
     {
-        $earlyChange = 1;
-        if ($params !== null) {
-            $ec = $params->get('EarlyChange');
-            if ($ec instanceof PdfNumber) {
-                $earlyChange = $ec->toInt();
-            }
-        }
+        $earlyChange = $this->getIntParam($params, 'EarlyChange', 1) === 0 ? 0 : 1;
 
-        $decoded = $this->lzwDecode($data, $earlyChange);
-
-        if ($params !== null) {
-            $decoded = $this->applyPredictor($decoded, $params);
-        }
-
-        return $decoded;
+        return $this->applyPredictor($this->lzwDecode($data, $earlyChange), $params);
     }
 
     /**
      * LZW decompression implementation.
+     *
+     * Data without an end marker is accepted and ends with the last full code.
      */
     private function lzwDecode(string $data, int $earlyChange): string
     {
-        $result = '';
-        $bitPos = 0;
-        $codeLen = 9;
         $clearCode = 256;
         $eodCode = 257;
-        $nextCode = 258;
 
-        // Initialize dictionary with single-byte codes
-        $dictionary = [];
+        $literals = [];
         for ($i = 0; $i < 256; $i++) {
-            $dictionary[$i] = chr($i);
+            $literals[$i] = chr($i);
         }
 
-        $prevCode = -1;
+        $result = '';
+        $size = 0;
+        $dictionary = $literals;
+        $nextCode = 258;
+        $codeLength = 9;
+        $previous = null;
 
-        while (true) {
-            // Read next code
-            $code = $this->readBits($data, $bitPos, $codeLen);
-            $bitPos += $codeLen;
+        $buffer = 0;
+        $bits = 0;
+
+        for ($position = 0, $length = strlen($data); $position < $length; $position++) {
+            $buffer = (($buffer & 0xFFF) << 8) | ord($data[$position]);
+            $bits += 8;
+            if ($bits < $codeLength) {
+                continue;
+            }
+
+            // A code is longer than a byte, so there is never more than one.
+            $bits -= $codeLength;
+            $code = ($buffer >> $bits) & ((1 << $codeLength) - 1);
 
             if ($code === $eodCode) {
                 break;
             }
 
             if ($code === $clearCode) {
-                // Reset dictionary
-                $codeLen = 9;
+                $dictionary = $literals;
                 $nextCode = 258;
-                $dictionary = [];
-                for ($i = 0; $i < 256; $i++) {
-                    $dictionary[$i] = chr($i);
-                }
-                $prevCode = -1;
+                $codeLength = 9;
+                $previous = null;
                 continue;
             }
 
-            $entry = '';
             if (isset($dictionary[$code])) {
                 $entry = $dictionary[$code];
-            } elseif ($code === $nextCode && $prevCode >= 0) {
-                $entry = $dictionary[$prevCode] . $dictionary[$prevCode][0];
+            } elseif ($code === $nextCode && $previous !== null) {
+                $entry = $previous . $previous[0];
             } else {
                 throw ParseException::corruptedFile('Invalid LZW code');
             }
 
+            $size += strlen($entry);
+            $this->assertSize($size);
             $result .= $entry;
 
             // Add new entry to dictionary
-            if ($prevCode >= 0 && $nextCode < 4096) {
-                $dictionary[$nextCode] = $dictionary[$prevCode] . $entry[0];
-                $nextCode++;
+            if ($previous !== null && $nextCode < 4096) {
+                $dictionary[$nextCode++] = $previous . $entry[0];
 
                 // Increase code length if needed
-                $threshold = (1 << $codeLen) - $earlyChange;
-                if ($nextCode >= $threshold && $codeLen < 12) {
-                    $codeLen++;
+                if ($nextCode >= (1 << $codeLength) - $earlyChange && $codeLength < 12) {
+                    $codeLength++;
                 }
             }
 
-            $prevCode = $code;
+            $previous = $entry;
         }
 
         return $result;
-    }
-
-    /**
-     * Read bits from a byte string.
-     */
-    private function readBits(string $data, int $bitPos, int $numBits): int
-    {
-        $bytePos = (int) ($bitPos / 8);
-        $bitOffset = $bitPos % 8;
-
-        $value = 0;
-        $bitsRead = 0;
-
-        while ($bitsRead < $numBits && $bytePos < strlen($data)) {
-            $byte = ord($data[$bytePos]);
-            $bitsAvailable = 8 - $bitOffset;
-            $bitsToRead = min($bitsAvailable, $numBits - $bitsRead);
-
-            $mask = (1 << $bitsToRead) - 1;
-            $shift = $bitsAvailable - $bitsToRead;
-            $bits = ($byte >> $shift) & $mask;
-
-            $value = ($value << $bitsToRead) | $bits;
-            $bitsRead += $bitsToRead;
-            $bitOffset = 0;
-            $bytePos++;
-        }
-
-        return $value;
     }
 
     /**
@@ -446,19 +494,19 @@ final class StreamParser
             if ($length === 128) {
                 // End of data
                 break;
-            } elseif ($length < 128) {
-                // Copy next (length + 1) bytes literally
-                $count = $length + 1;
-                $result .= substr($data, $i, $count);
-                $i += $count;
-            } else {
-                // Repeat next byte (257 - length) times
-                $count = 257 - $length;
-                if ($i < $len) {
-                    $result .= str_repeat($data[$i], $count);
-                    $i++;
-                }
             }
+
+            if ($length < 128) {
+                // Copy next (length + 1) bytes literally
+                $result .= substr($data, $i, $length + 1);
+                $i += $length + 1;
+            } elseif ($i < $len) {
+                // Repeat next byte (257 - length) times
+                $result .= str_repeat($data[$i], 257 - $length);
+                $i++;
+            }
+
+            $this->assertSize(strlen($result));
         }
 
         return $result;
@@ -467,125 +515,163 @@ final class StreamParser
     /**
      * Apply predictor to decoded data (PNG/TIFF prediction).
      */
-    private function applyPredictor(string $data, PdfDictionary $params): string
+    private function applyPredictor(string $data, ?PdfDictionary $params): string
     {
-        $predictor = 1;
-        $colors = 1;
-        $bitsPerComponent = 8;
-        $columns = 1;
-
-        $pred = $params->get('Predictor');
-        if ($pred instanceof PdfNumber) {
-            $predictor = $pred->toInt();
-        }
+        $predictor = $this->getIntParam($params, 'Predictor', 1);
 
         if ($predictor === 1) {
             return $data; // No prediction
         }
 
-        $col = $params->get('Columns');
-        if ($col instanceof PdfNumber) {
-            $columns = $col->toInt();
+        if ($predictor !== 2 && ($predictor < 10 || $predictor > 15)) {
+            throw ParseException::unsupportedFeature("Predictor: $predictor");
         }
 
-        $clr = $params->get('Colors');
-        if ($clr instanceof PdfNumber) {
-            $colors = $clr->toInt();
+        $columns = $this->getIntParam($params, 'Columns', 1);
+        $colors = $this->getIntParam($params, 'Colors', 1);
+        $bitsPerComponent = $this->getIntParam($params, 'BitsPerComponent', 8);
+
+        if (
+            $columns < 1 || $columns > 0x7FFFFFFF
+            || $colors < 1 || $colors > 256
+            || !in_array($bitsPerComponent, [1, 2, 4, 8, 16], true)
+        ) {
+            throw ParseException::corruptedFile('Invalid predictor parameters');
         }
 
-        $bpc = $params->get('BitsPerComponent');
-        if ($bpc instanceof PdfNumber) {
-            $bitsPerComponent = $bpc->toInt();
-        }
+        $rowLength = max(1, intdiv($columns * $colors * $bitsPerComponent + 7, 8));
+        $this->assertSize($rowLength);
 
         if ($predictor === 2) {
-            // TIFF predictor
-            return $this->applyTiffPredictor($data, $columns, $colors, $bitsPerComponent);
+            return $this->applyTiffPredictor($data, $rowLength, $colors, $bitsPerComponent);
         }
 
-        if ($predictor >= 10 && $predictor <= 15) {
-            // PNG predictor
-            return $this->applyPngPredictor($data, $columns, $colors, $bitsPerComponent);
-        }
-
-        return $data;
+        return $this->applyPngPredictor($data, $rowLength, intdiv($colors * $bitsPerComponent + 7, 8));
     }
 
     /**
-     * Apply TIFF predictor.
+     * Undo the TIFF predictor: each sample is stored as the difference to the
+     * sample of the same color in the pixel to its left.
+     *
+     * @param int<1, max> $rowLength
      */
-    private function applyTiffPredictor(string $data, int $columns, int $colors, int $bitsPerComponent): string
+    private function applyTiffPredictor(string $data, int $rowLength, int $colors, int $bitsPerComponent): string
     {
-        $bytesPerPixel = (int) ceil($colors * $bitsPerComponent / 8);
-        $rowLength = $columns * $bytesPerPixel;
         $result = '';
 
-        for ($row = 0; $row < strlen($data); $row += $rowLength) {
-            $rowData = substr($data, $row, $rowLength);
-            $prev = array_fill(0, $colors, 0);
+        // Row by row: all rows as an array take many times the size of the data.
+        for ($offset = 0, $size = strlen($data); $offset < $size; $offset += $rowLength) {
+            $row = substr($data, $offset, $rowLength);
+            $length = strlen($row);
 
-            for ($col = 0; $col < strlen($rowData); $col += $bytesPerPixel) {
-                for ($c = 0; $c < $colors && $col + $c < strlen($rowData); $c++) {
-                    $value = ord($rowData[$col + $c]);
-                    $value = ($value + $prev[$c]) & 0xFF;
-                    $result .= chr($value);
-                    $prev[$c] = $value;
+            if ($bitsPerComponent === 8) {
+                for ($i = $colors; $i < $length; $i++) {
+                    $row[$i] = chr((ord($row[$i]) + ord($row[$i - $colors])) & 0xFF);
                 }
+            } elseif ($bitsPerComponent === 16) {
+                $distance = 2 * $colors;
+                for ($i = $distance; $i + 1 < $length; $i += 2) {
+                    $value = (ord($row[$i]) << 8) + ord($row[$i + 1])
+                        + (ord($row[$i - $distance]) << 8) + ord($row[$i - $distance + 1]);
+                    $row[$i] = chr(($value >> 8) & 0xFF);
+                    $row[$i + 1] = chr($value & 0xFF);
+                }
+            } else {
+                $row = $this->undoTiffBits($row, $colors, $bitsPerComponent);
             }
+
+            $result .= $row;
         }
 
         return $result;
     }
 
     /**
-     * Apply PNG predictor.
+     * Undo the TIFF predictor for samples of 1, 2 or 4 bits.
      */
-    private function applyPngPredictor(string $data, int $columns, int $colors, int $bitsPerComponent): string
+    private function undoTiffBits(string $row, int $colors, int $bitsPerComponent): string
     {
-        $bytesPerPixel = (int) ceil($colors * $bitsPerComponent / 8);
-        $rowLength = $columns * $bytesPerPixel + 1; // +1 for filter byte
+        $mask = (1 << $bitsPerComponent) - 1;
+        $previous = array_fill(0, $colors, 0);
+        $color = 0;
+
+        for ($i = 0, $length = strlen($row); $i < $length; $i++) {
+            $byte = ord($row[$i]);
+            $decoded = 0;
+            for ($shift = 8 - $bitsPerComponent; $shift >= 0; $shift -= $bitsPerComponent) {
+                $previous[$color] = ($previous[$color] + ($byte >> $shift)) & $mask;
+                $decoded |= $previous[$color] << $shift;
+                $color = ($color + 1) % $colors;
+            }
+            $row[$i] = chr($decoded);
+        }
+
+        return $row;
+    }
+
+    /**
+     * Undo the PNG predictors. Every row starts with a byte naming its filter.
+     *
+     * @param int<1, max> $rowLength Without that byte
+     */
+    private function applyPngPredictor(string $data, int $rowLength, int $bytesPerPixel): string
+    {
         $result = '';
-        $prevRow = str_repeat("\x00", $columns * $bytesPerPixel);
+        $previous = '';
 
-        for ($row = 0; $row < strlen($data); $row += $rowLength) {
-            $filterByte = ord($data[$row]);
-            $rowData = substr($data, $row + 1, $rowLength - 1);
+        for ($offset = 0, $size = strlen($data); $offset < $size; $offset += $rowLength + 1) {
+            $filter = ord($data[$offset]);
+            $row = substr($data, $offset + 1, $rowLength);
 
-            $decoded = $this->applyPngFilter($filterByte, $rowData, $prevRow, $bytesPerPixel);
-            $result .= $decoded;
-            $prevRow = $decoded;
+            $previous = $this->applyPngFilter($filter, $row, $previous, $bytesPerPixel);
+            $result .= $previous;
         }
 
         return $result;
     }
 
     /**
-     * Apply PNG filter to a row.
+     * Undo the PNG filter of one row.
+     *
+     * @param string $above Decoded row above, empty for the first row
      */
-    private function applyPngFilter(int $filter, string $row, string $prevRow, int $bpp): string
+    private function applyPngFilter(int $filter, string $row, string $above, int $bytesPerPixel): string
     {
-        $len = strlen($row);
-        $result = '';
-
-        for ($i = 0; $i < $len; $i++) {
-            $x = ord($row[$i]);
-            $a = $i >= $bpp ? ord($result[$i - $bpp]) : 0;
-            $b = ord($prevRow[$i] ?? "\x00");
-            $c = $i >= $bpp ? ord($prevRow[$i - $bpp] ?? "\x00") : 0;
-
-            $value = match ($filter) {
-                0 => $x, // None
-                1 => ($x + $a) & 0xFF, // Sub
-                2 => ($x + $b) & 0xFF, // Up
-                3 => ($x + (int) (($a + $b) / 2)) & 0xFF, // Average
-                4 => ($x + $this->paethPredictor($a, $b, $c)) & 0xFF, // Paeth
-                default => $x,
-            };
-
-            $result .= chr($value);
+        $length = strlen($row);
+        if ($filter < 1 || $filter > 4 || $length === 0) {
+            return $row; // None; unknown filters are treated the same way
         }
 
-        return $result;
+        // Pixels left of and above the image are zero.
+        $above = str_pad($above, $length, "\x00");
+
+        switch ($filter) {
+            case 1: // Sub
+                for ($i = $bytesPerPixel; $i < $length; $i++) {
+                    $row[$i] = chr((ord($row[$i]) + ord($row[$i - $bytesPerPixel])) & 0xFF);
+                }
+                break;
+            case 2: // Up
+                for ($i = 0; $i < $length; $i++) {
+                    $row[$i] = chr((ord($row[$i]) + ord($above[$i])) & 0xFF);
+                }
+                break;
+            case 3: // Average
+                for ($i = 0; $i < $length; $i++) {
+                    $left = $i >= $bytesPerPixel ? ord($row[$i - $bytesPerPixel]) : 0;
+                    $row[$i] = chr((ord($row[$i]) + (($left + ord($above[$i])) >> 1)) & 0xFF);
+                }
+                break;
+            case 4: // Paeth
+                for ($i = 0; $i < $length; $i++) {
+                    $left = $i >= $bytesPerPixel ? ord($row[$i - $bytesPerPixel]) : 0;
+                    $upperLeft = $i >= $bytesPerPixel ? ord($above[$i - $bytesPerPixel]) : 0;
+                    $row[$i] = chr((ord($row[$i]) + $this->paethPredictor($left, ord($above[$i]), $upperLeft)) & 0xFF);
+                }
+                break;
+        }
+
+        return $row;
     }
 
     /**
@@ -600,9 +686,8 @@ final class StreamParser
 
         if ($pa <= $pb && $pa <= $pc) {
             return $a;
-        } elseif ($pb <= $pc) {
-            return $b;
         }
-        return $c;
+
+        return $pb <= $pc ? $b : $c;
     }
 }

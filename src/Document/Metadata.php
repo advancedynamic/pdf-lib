@@ -6,11 +6,15 @@ namespace PdfLib\Document;
 
 use DateTimeImmutable;
 use DateTimeInterface;
+use PdfLib\Form\TextString;
 use PdfLib\Parser\Object\PdfDictionary;
+use PdfLib\Parser\Object\PdfName;
 use PdfLib\Parser\Object\PdfString;
 
 /**
  * PDF document metadata (Info dictionary).
+ *
+ * All texts are UTF-8.
  */
 final class Metadata
 {
@@ -25,6 +29,8 @@ final class Metadata
 
     /** @var array<string, string> */
     private array $custom = [];
+
+    private ?string $trapped = null;
 
     public function __construct()
     {
@@ -69,45 +75,47 @@ final class Metadata
     public static function fromDictionary(PdfDictionary $dict): self
     {
         $metadata = new self();
+        $metadata->producer = null;
+        $metadata->creationDate = null;
 
-        $titleObj = $dict->get('Title');
-        if ($titleObj instanceof PdfString) {
-            $metadata->title = $titleObj->getValue();
-        }
+        foreach ($dict->getValue() as $key => $value) {
+            $key = (string) $key;
+            if ($key === 'Trapped' && $value instanceof PdfName) {
+                $metadata->trapped = $value->getValue();
+            }
+            if (!$value instanceof PdfString) {
+                continue;
+            }
 
-        $authorObj = $dict->get('Author');
-        if ($authorObj instanceof PdfString) {
-            $metadata->author = $authorObj->getValue();
-        }
-
-        $subjectObj = $dict->get('Subject');
-        if ($subjectObj instanceof PdfString) {
-            $metadata->subject = $subjectObj->getValue();
-        }
-
-        $keywordsObj = $dict->get('Keywords');
-        if ($keywordsObj instanceof PdfString) {
-            $metadata->keywords = $keywordsObj->getValue();
-        }
-
-        $creatorObj = $dict->get('Creator');
-        if ($creatorObj instanceof PdfString) {
-            $metadata->creator = $creatorObj->getValue();
-        }
-
-        $producerObj = $dict->get('Producer');
-        if ($producerObj instanceof PdfString) {
-            $metadata->producer = $producerObj->getValue();
-        }
-
-        $creationDateObj = $dict->get('CreationDate');
-        if ($creationDateObj instanceof PdfString) {
-            $metadata->creationDate = self::parsePdfDate($creationDateObj->getValue());
-        }
-
-        $modDateObj = $dict->get('ModDate');
-        if ($modDateObj instanceof PdfString) {
-            $metadata->modDate = self::parsePdfDate($modDateObj->getValue());
+            $text = TextString::decode($value->getValue());
+            switch ($key) {
+                case 'Title':
+                    $metadata->title = $text;
+                    break;
+                case 'Author':
+                    $metadata->author = $text;
+                    break;
+                case 'Subject':
+                    $metadata->subject = $text;
+                    break;
+                case 'Keywords':
+                    $metadata->keywords = $text;
+                    break;
+                case 'Creator':
+                    $metadata->creator = $text;
+                    break;
+                case 'Producer':
+                    $metadata->producer = $text;
+                    break;
+                case 'CreationDate':
+                    $metadata->creationDate = self::parsePdfDate($text);
+                    break;
+                case 'ModDate':
+                    $metadata->modDate = self::parsePdfDate($text);
+                    break;
+                default:
+                    $metadata->custom[$key] = $text;
+            }
         }
 
         return $metadata;
@@ -238,27 +246,27 @@ final class Metadata
         $dict = new PdfDictionary();
 
         if ($this->title !== null) {
-            $dict->set('Title', PdfString::literal($this->title));
+            $dict->set('Title', TextString::encode($this->title));
         }
 
         if ($this->author !== null) {
-            $dict->set('Author', PdfString::literal($this->author));
+            $dict->set('Author', TextString::encode($this->author));
         }
 
         if ($this->subject !== null) {
-            $dict->set('Subject', PdfString::literal($this->subject));
+            $dict->set('Subject', TextString::encode($this->subject));
         }
 
         if ($this->keywords !== null) {
-            $dict->set('Keywords', PdfString::literal($this->keywords));
+            $dict->set('Keywords', TextString::encode($this->keywords));
         }
 
         if ($this->creator !== null) {
-            $dict->set('Creator', PdfString::literal($this->creator));
+            $dict->set('Creator', TextString::encode($this->creator));
         }
 
         if ($this->producer !== null) {
-            $dict->set('Producer', PdfString::literal($this->producer));
+            $dict->set('Producer', TextString::encode($this->producer));
         }
 
         if ($this->creationDate !== null) {
@@ -271,7 +279,11 @@ final class Metadata
 
         // Add custom fields
         foreach ($this->custom as $key => $value) {
-            $dict->set($key, PdfString::literal($value));
+            $dict->set((string) $key, TextString::encode($value));
+        }
+
+        if ($this->trapped !== null) {
+            $dict->set('Trapped', PdfName::create($this->trapped));
         }
 
         return $dict;
@@ -328,14 +340,14 @@ final class Metadata
         }
 
         $year = $matches[1];
-        $month = $matches[2] ?? '01';
-        $day = $matches[3] ?? '01';
-        $hour = $matches[4] ?? '00';
-        $minute = $matches[5] ?? '00';
-        $second = $matches[6] ?? '00';
-        $tzSign = $matches[7] ?? '+';
-        $tzHour = $matches[8] ?? '00';
-        $tzMinute = $matches[9] ?? '00';
+        $month = ($matches[2] ?? '') ?: '01';
+        $day = ($matches[3] ?? '') ?: '01';
+        $hour = ($matches[4] ?? '') ?: '00';
+        $minute = ($matches[5] ?? '') ?: '00';
+        $second = ($matches[6] ?? '') ?: '00';
+        $tzSign = ($matches[7] ?? '') ?: '+';
+        $tzHour = ($matches[8] ?? '') ?: '00';
+        $tzMinute = ($matches[9] ?? '') ?: '00';
 
         if ($tzSign === 'Z') {
             $timezone = '+00:00';

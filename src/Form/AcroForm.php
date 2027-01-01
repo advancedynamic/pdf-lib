@@ -144,7 +144,7 @@ final class AcroForm
     {
         return array_merge(
             $this->fields->names(),
-            array_keys($this->radioGroups)
+            array_keys($this->radioGroups),
         );
     }
 
@@ -173,6 +173,7 @@ final class AcroForm
     public function setFieldValues(array $values): self
     {
         foreach ($values as $name => $value) {
+            $name = (string) $name; // PHP turns names such as "1" into integers.
             $field = $this->fields->get($name);
             if ($field !== null) {
                 $field->setValue($value);
@@ -427,7 +428,7 @@ final class AcroForm
             'fields' => $this->fields->toArray(),
             'radioGroups' => array_map(
                 static fn(RadioButtonGroup $g): array => $g->toArray(),
-                $this->radioGroups
+                $this->radioGroups,
             ),
             'needsAppearances' => $this->needsAppearances,
             'sigFlags' => $this->sigFlags,

@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 namespace PdfLib\Export\Docx;
 
-use ZipArchive;
+use PdfLib\Export\OfficePackage;
+use PdfLib\Export\Xml;
 
 /**
  * DOCX file writer.
@@ -15,11 +16,8 @@ use ZipArchive;
  */
 class DocxWriter
 {
-    private string $tempDir;
-    private ZipArchive $zip;
-
-    /** @var array<DocxParagraph> */
-    private array $paragraphs = [];
+    /** @var list<DocxParagraph|DocxTable> */
+    private array $blocks = [];
 
     private string $defaultFont = 'Arial';
     private int $defaultFontSize = 24; // Half-points (12pt = 24)
@@ -31,14 +29,6 @@ class DocxWriter
     private int $marginRight = 1440;
     private int $marginBottom = 1440;
     private int $marginLeft = 1440;
-
-    public function __construct()
-    {
-        $this->tempDir = sys_get_temp_dir() . '/docx_' . uniqid();
-        if (!mkdir($this->tempDir, 0755, true)) {
-            throw new \RuntimeException('Could not create temp directory');
-        }
-    }
 
     /**
      * Set page size to A4.
@@ -92,7 +82,17 @@ class DocxWriter
      */
     public function addParagraph(DocxParagraph $paragraph): self
     {
-        $this->paragraphs[] = $paragraph;
+        $this->blocks[] = $paragraph;
+
+        return $this;
+    }
+
+    /**
+     * Add a table.
+     */
+    public function addTable(DocxTable $table): self
+    {
+        $this->blocks[] = $table;
 
         return $this;
     }
@@ -104,7 +104,7 @@ class DocxWriter
         string $text,
         ?string $style = null,
         bool $bold = false,
-        bool $italic = false
+        bool $italic = false,
     ): self {
         $paragraph = new DocxParagraph();
         $paragraph->addRun($text, $bold, $italic);
@@ -113,7 +113,7 @@ class DocxWriter
             $paragraph->setStyle($style);
         }
 
-        $this->paragraphs[] = $paragraph;
+        $this->blocks[] = $paragraph;
 
         return $this;
     }
@@ -127,7 +127,7 @@ class DocxWriter
         $paragraph->addRun($text, true);
         $paragraph->setStyle('Heading' . min(9, max(1, $level)));
 
-        $this->paragraphs[] = $paragraph;
+        $this->blocks[] = $paragraph;
 
         return $this;
     }
@@ -140,37 +140,19 @@ class DocxWriter
         $paragraph = new DocxParagraph();
         $paragraph->setPageBreak(true);
 
-        $this->paragraphs[] = $paragraph;
+        $this->blocks[] = $paragraph;
 
         return $this;
     }
 
     /**
      * Save the document.
+     *
+     * @throws \RuntimeException If the file cannot be written
      */
     public function save(string $path): void
     {
-        $this->createStructure();
-        $this->createContentTypes();
-        $this->createRels();
-        $this->createDocument();
-        $this->createStyles();
-        $this->createSettings();
-        $this->createWebSettings();
-        $this->createFontTable();
-        $this->createTheme();
-
-        // Create ZIP file
-        $this->zip = new ZipArchive();
-        if ($this->zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
-            throw new \RuntimeException("Could not create DOCX file: $path");
-        }
-
-        $this->addDirectoryToZip($this->tempDir);
-        $this->zip->close();
-
-        // Clean up
-        $this->removeDirectory($this->tempDir);
+        $this->createPackage()->save($path);
     }
 
     /**
@@ -178,29 +160,28 @@ class DocxWriter
      */
     public function getContent(): string
     {
-        $tempFile = tempnam(sys_get_temp_dir(), 'docx_');
-        $this->save($tempFile);
-        $content = file_get_contents($tempFile);
-        unlink($tempFile);
-
-        return $content;
+        return $this->createPackage()->getContent();
     }
 
-    /**
-     * Create directory structure.
-     */
-    private function createStructure(): void
+    private function createPackage(): OfficePackage
     {
-        mkdir($this->tempDir . '/_rels', 0755, true);
-        mkdir($this->tempDir . '/word/_rels', 0755, true);
-        mkdir($this->tempDir . '/word/theme', 0755, true);
-        mkdir($this->tempDir . '/docProps', 0755, true);
+        $package = new OfficePackage();
+        $this->createContentTypes($package);
+        $this->createRels($package);
+        $this->createDocument($package);
+        $this->createStyles($package);
+        $this->createSettings($package);
+        $this->createWebSettings($package);
+        $this->createFontTable($package);
+        $this->createTheme($package);
+
+        return $package;
     }
 
     /**
      * Create [Content_Types].xml
      */
-    private function createContentTypes(): void
+    private function createContentTypes(OfficePackage $package): void
     {
         $xml = <<<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -217,13 +198,13 @@ class DocxWriter
     <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
 </Types>
 XML;
-        file_put_contents($this->tempDir . '/[Content_Types].xml', $xml);
+        $package->add('[Content_Types].xml', $xml);
     }
 
     /**
      * Create _rels/.rels
      */
-    private function createRels(): void
+    private function createRels(OfficePackage $package): void
     {
         $xml = <<<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -233,7 +214,7 @@ XML;
     <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 </Relationships>
 XML;
-        file_put_contents($this->tempDir . '/_rels/.rels', $xml);
+        $package->add('_rels/.rels', $xml);
 
         // Word rels
         $xml = <<<'XML'
@@ -246,10 +227,10 @@ XML;
     <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
 </Relationships>
 XML;
-        file_put_contents($this->tempDir . '/word/_rels/document.xml.rels', $xml);
+        $package->add('word/_rels/document.xml.rels', $xml);
 
         // Core properties
-        $date = date('Y-m-d\TH:i:s\Z');
+        $date = gmdate('Y-m-d\TH:i:s\Z');
         $xml = <<<XML
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
@@ -259,7 +240,7 @@ XML;
     <dcterms:modified xsi:type="dcterms:W3CDTF">{$date}</dcterms:modified>
 </cp:coreProperties>
 XML;
-        file_put_contents($this->tempDir . '/docProps/core.xml', $xml);
+        $package->add('docProps/core.xml', $xml);
 
         // App properties
         $xml = <<<'XML'
@@ -273,18 +254,18 @@ XML;
     <HyperlinksChanged>false</HyperlinksChanged>
 </Properties>
 XML;
-        file_put_contents($this->tempDir . '/docProps/app.xml', $xml);
+        $package->add('docProps/app.xml', $xml);
     }
 
     /**
      * Create word/document.xml
      */
-    private function createDocument(): void
+    private function createDocument(OfficePackage $package): void
     {
         $body = '';
 
-        foreach ($this->paragraphs as $paragraph) {
-            $body .= $paragraph->toXml();
+        foreach ($this->blocks as $block) {
+            $body .= $block->toXml();
         }
 
         // Add section properties
@@ -305,21 +286,22 @@ XML;
     </w:body>
 </w:document>
 XML;
-        file_put_contents($this->tempDir . '/word/document.xml', $xml);
+        $package->add('word/document.xml', $xml);
     }
 
     /**
      * Create word/styles.xml
      */
-    private function createStyles(): void
+    private function createStyles(OfficePackage $package): void
     {
+        $font = Xml::escape($this->defaultFont);
         $xml = <<<XML
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
     <w:docDefaults>
         <w:rPrDefault>
             <w:rPr>
-                <w:rFonts w:ascii="{$this->defaultFont}" w:hAnsi="{$this->defaultFont}" w:cs="{$this->defaultFont}"/>
+                <w:rFonts w:ascii="{$font}" w:hAnsi="{$font}" w:cs="{$font}"/>
                 <w:sz w:val="{$this->defaultFontSize}"/>
                 <w:szCs w:val="{$this->defaultFontSize}"/>
             </w:rPr>
@@ -378,13 +360,13 @@ XML;
     </w:style>
 </w:styles>
 XML;
-        file_put_contents($this->tempDir . '/word/styles.xml', $xml);
+        $package->add('word/styles.xml', $xml);
     }
 
     /**
      * Create word/settings.xml
      */
-    private function createSettings(): void
+    private function createSettings(OfficePackage $package): void
     {
         $xml = <<<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -397,13 +379,13 @@ XML;
     </w:compat>
 </w:settings>
 XML;
-        file_put_contents($this->tempDir . '/word/settings.xml', $xml);
+        $package->add('word/settings.xml', $xml);
     }
 
     /**
      * Create word/webSettings.xml
      */
-    private function createWebSettings(): void
+    private function createWebSettings(OfficePackage $package): void
     {
         $xml = <<<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -412,18 +394,19 @@ XML;
     <w:allowPNG/>
 </w:webSettings>
 XML;
-        file_put_contents($this->tempDir . '/word/webSettings.xml', $xml);
+        $package->add('word/webSettings.xml', $xml);
     }
 
     /**
      * Create word/fontTable.xml
      */
-    private function createFontTable(): void
+    private function createFontTable(OfficePackage $package): void
     {
+        $font = Xml::escape($this->defaultFont);
         $xml = <<<XML
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-    <w:font w:name="{$this->defaultFont}">
+    <w:font w:name="{$font}">
         <w:panose1 w:val="020B0604020202020204"/>
         <w:charset w:val="00"/>
         <w:family w:val="swiss"/>
@@ -443,13 +426,13 @@ XML;
     </w:font>
 </w:fonts>
 XML;
-        file_put_contents($this->tempDir . '/word/fontTable.xml', $xml);
+        $package->add('word/fontTable.xml', $xml);
     }
 
     /**
      * Create word/theme/theme1.xml
      */
-    private function createTheme(): void
+    private function createTheme(OfficePackage $package): void
     {
         $xml = <<<'XML'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -506,56 +489,6 @@ XML;
     </a:themeElements>
 </a:theme>
 XML;
-        file_put_contents($this->tempDir . '/word/theme/theme1.xml', $xml);
-    }
-
-    /**
-     * Add directory contents to ZIP.
-     */
-    private function addDirectoryToZip(string $dir, string $zipPath = ''): void
-    {
-        $files = scandir($dir);
-
-        foreach ($files as $file) {
-            if ($file === '.' || $file === '..') {
-                continue;
-            }
-
-            $fullPath = $dir . '/' . $file;
-            $localPath = $zipPath . ($zipPath ? '/' : '') . $file;
-
-            if (is_dir($fullPath)) {
-                $this->zip->addEmptyDir($localPath);
-                $this->addDirectoryToZip($fullPath, $localPath);
-            } else {
-                $this->zip->addFile($fullPath, $localPath);
-            }
-        }
-    }
-
-    /**
-     * Remove directory recursively.
-     */
-    private function removeDirectory(string $dir): void
-    {
-        if (!is_dir($dir)) {
-            return;
-        }
-
-        $files = scandir($dir);
-        foreach ($files as $file) {
-            if ($file === '.' || $file === '..') {
-                continue;
-            }
-
-            $path = $dir . '/' . $file;
-            if (is_dir($path)) {
-                $this->removeDirectory($path);
-            } else {
-                unlink($path);
-            }
-        }
-
-        rmdir($dir);
+        $package->add('word/theme/theme1.xml', $xml);
     }
 }

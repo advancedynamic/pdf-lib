@@ -1,0 +1,12 @@
+includes:
+    - phpstan-baseline.neon
+
+parameters:
+    level: max
+    paths:
+        - src
+        - tests
+    # Analyse against the oldest supported version, whatever PHP runs the tool.
+    phpVersion: 80100
+    # The baseline holds known errors only. Fixing one must not break the build.
+    reportUnmatchedIgnoredErrors: false

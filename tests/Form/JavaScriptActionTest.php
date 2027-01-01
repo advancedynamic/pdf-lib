@@ -7,6 +7,7 @@ namespace PdfLib\Tests\Form;
 use PHPUnit\Framework\TestCase;
 use PdfLib\Form\Action\JavaScriptAction;
 use PdfLib\Form\Action\Action;
+use PdfLib\Form\Action\DocumentActions;
 
 class JavaScriptActionTest extends TestCase
 {
@@ -458,5 +459,112 @@ class JavaScriptActionTest extends TestCase
         $this->assertStringContainsString('first()', $script);
         $this->assertStringContainsString('second()', $script);
         $this->assertStringContainsString('third()', $script);
+    }
+
+    public function testFalseIsWrittenAsALiteral(): void
+    {
+        $this->assertStringContainsString('allowNeg = false;', JavaScriptAction::validateNumber(2, false)->getScript());
+        $this->assertStringContainsString('allowNeg = true;', JavaScriptAction::validateNumber(2, true)->getScript());
+    }
+
+    public function testFormulaWithARepeatedField(): void
+    {
+        $script = JavaScriptAction::calculateFormula('{a}*{a}-{b "x"} + Math.max(1.5, {b "x"})')->getScript();
+
+        $this->assertStringContainsString('var fields = ["a","b \\"x\\""];', $script);
+        $this->assertStringContainsString(
+            'var result = values[0]*values[0]-values[1] + Math.max(1.5, values[1]);',
+            $script,
+        );
+        $this->assertStringNotContainsString('eval', $script);
+    }
+
+    /**
+     * @dataProvider provideUnsafeFormulas
+     */
+    public function testFormulaCannotRunOtherCode(string $formula): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        JavaScriptAction::calculateFormula($formula);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function provideUnsafeFormulas(): array
+    {
+        return [
+            'end of string' => ['0"; app.launchURL("http://evil.example/"); "'],
+            'call' => ['app.alert(1)'],
+            'member of a member' => ['Math.max.constructor(1)'],
+            'comment' => ['{a} // 1'],
+            'block comment' => ['{a} /* 1'],
+            'assignment' => ['{a} = 1'],
+            'decrement' => ['{a}--'],
+            'empty' => [' '],
+        ];
+    }
+
+    public function testTextCannotLeaveItsLiteral(): void
+    {
+        $text = "x\ny\"; app.beep(); \"\u{2028}";
+
+        $script = JavaScriptAction::setField('a', $text)->getScript();
+        $this->assertSame('this.getField("a").value = "x\ny\"; app.beep(); \"\u2028";', $script);
+
+        $actions = (new DocumentActions())->addGlobalVariables(['greeting' => $text]);
+        $this->assertSame(
+            'var greeting = "x\ny\"; app.beep(); \"\u2028";',
+            $actions->getScripts()['_globals'],
+        );
+
+        $this->expectException(\InvalidArgumentException::class);
+        $actions->addGlobalVariables(['a; app.beep(); b' => 1]);
+    }
+
+    public function testInvalidUtf8InScriptsIsRefused(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        JavaScriptAction::alert("caf\xE9");
+    }
+
+    public function testScriptsAreValidJavaScript(): void
+    {
+        $node = exec('command -v node 2>/dev/null');
+        if (!is_string($node) || $node === '') {
+            $this->markTestSkipped('node is not installed');
+        }
+
+        $fields = ['a', 'b "quoted"'];
+        $scripts = array_map(static fn(JavaScriptAction $action): string => $action->getScript(), [
+            JavaScriptAction::validateNumber(2, false),
+            JavaScriptAction::validateRange(-1.5, 2.5e20),
+            JavaScriptAction::validatePattern('^\\d+"$', "It's \"wrong\""),
+            JavaScriptAction::validateDate('dd/mm/yyyy'),
+            JavaScriptAction::calculateSum($fields),
+            JavaScriptAction::calculateProduct($fields),
+            JavaScriptAction::calculateAverage($fields),
+            JavaScriptAction::calculateMin($fields),
+            JavaScriptAction::calculateMax($fields),
+            JavaScriptAction::calculatePercentage('a', 'b'),
+            JavaScriptAction::calculateFormula('{price} * {qty} * (1 - {discount}) >= 3 ? .5 : 1e3 / {qty}'),
+            JavaScriptAction::formatNumber(2, 'Rp ', true, '.', ','),
+            JavaScriptAction::formatDate(),
+            JavaScriptAction::conditionalVisibility('a', "x\"y", $fields),
+            JavaScriptAction::copyFieldValue('a', 'b'),
+            JavaScriptAction::openURL('https://example.com/?a="b"'),
+        ]);
+        $code = '';
+        foreach ($scripts as $script) {
+            $code .= 'new Function(' . json_encode($script, JSON_THROW_ON_ERROR) . ");\n";
+        }
+        // Run one of them with the objects a viewer provides.
+        $formula = JavaScriptAction::calculateFormula('{a}*{a}-{b}')->getScript();
+        $code .= 'const event = {}; new Function("event", ' . json_encode($formula, JSON_THROW_ON_ERROR) . ')'
+            . '.call({getField: name => ({value: {a: "3", b: "-2"}[name]})}, event); console.log(event.value);';
+
+        exec(escapeshellarg($node) . ' -e ' . escapeshellarg($code) . ' 2>&1', $output, $status);
+
+        $this->assertSame([0, ['11']], [$status, $output]);
     }
 }

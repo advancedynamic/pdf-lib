@@ -10,6 +10,9 @@ use PdfLib\Content\Text\Paragraph;
 use PdfLib\Content\Text\TextBlock;
 use PdfLib\Content\Text\TextStyle;
 use PdfLib\Font\Type1Font;
+use PdfLib\Font\TrueTypeFont;
+use PdfLib\Content\Graphics\Canvas;
+use PdfLib\Tests\Font\FontBuilder;
 use PHPUnit\Framework\TestCase;
 
 class TextTest extends TestCase
@@ -468,5 +471,140 @@ class TextTest extends TestCase
         $para->setStyle($style2);
 
         $this->assertSame($style2, $para->getStyle());
+    }
+
+    public function testWidthCountsCharactersOfSpacedText(): void
+    {
+        $style = (new TextStyle(Type1Font::courier(), 10))->withCharacterSpacing(1)->withWordSpacing(5);
+
+        $this->assertSame(0.0, $style->getTextWidth(''));
+        $this->assertEqualsWithDelta(4 * 6 + 3, $style->getTextWidth('éüöä'), 0.0001);
+        $this->assertEqualsWithDelta(3 * 6 + 2 + 5, $style->getTextWidth("é\tü"), 0.0001);
+        $this->assertEqualsWithDelta(
+            (3 * 6 + 2 + 5) / 2,
+            $style->withHorizontalScaling(50)->getTextWidth('é ü'),
+            0.0001,
+        );
+    }
+
+    public function testEmbeddedFontIsMeasuredAsEncoded(): void
+    {
+        $font = TrueTypeFont::fromString((new FontBuilder())->build());
+
+        $this->assertEqualsWithDelta(
+            (600 + 250 + 700) * 20 / 1000 + 4,
+            (new TextStyle($font, 20))->withWordSpacing(4)->getTextWidth('Á Ж'),
+            0.0001,
+        );
+    }
+
+    public function testParagraphKeepsCharactersIntact(): void
+    {
+        // The second bytes of these characters are white space in some locales.
+        $text = 'àà Åà à à… Р… ' . str_repeat('ÀÅЖ', 20);
+        foreach ([1.0, 20.0, 60.0, 200.0] as $width) {
+            $lines = Paragraph::create($text, new TextStyle(Type1Font::courier(), 10))->setMaxWidth($width)->getLines();
+            foreach ($lines as $line) {
+                $this->assertTrue(mb_check_encoding($line, 'UTF-8'));
+                $this->assertTrue($width < 6 || mb_strlen($line, 'UTF-8') * 6 <= $width, "width $width: $line");
+            }
+            $this->assertSame(str_replace(' ', '', $text), str_replace(' ', '', implode('', $lines)));
+        }
+    }
+
+    /**
+     * @dataProvider provideNarrowWidths
+     */
+    public function testWrappingEndsForEveryWidth(float $width, float $indent): void
+    {
+        $lines = Paragraph::create('Ünïcödé x', new TextStyle(Type1Font::courier(), 10))
+            ->setMaxWidth($width)
+            ->setFirstLineIndent($indent)
+            ->getLines();
+
+        $this->assertSame(['Ü', 'n', 'ï', 'c', 'ö', 'd', 'é', 'x'], $lines);
+    }
+
+    /**
+     * @return iterable<string, array{float, float}>
+     */
+    public static function provideNarrowWidths(): iterable
+    {
+        yield 'narrower than a character' => [0.001, 0.0];
+        yield 'one character' => [6.0, 0.0];
+        yield 'indent wider than the line' => [6.0, 100.0];
+    }
+
+    public function testLongWordContinuesWithTheNextWord(): void
+    {
+        $lines = Paragraph::create('aa bbbbbbbb cc', new TextStyle(Type1Font::courier(), 10))->setMaxWidth(36)->getLines();
+
+        $this->assertSame(['aa', 'bbbbbb', 'bb cc'], $lines);
+    }
+
+    public function testWrappingKeepsCombiningMarksAndNonBreakingSpaces(): void
+    {
+        $style = new TextStyle(Type1Font::courier(), 10);
+
+        $this->assertSame(
+            ["e\u{301}", "e\u{301}"],
+            Paragraph::create("e\u{301}e\u{301}", $style)->setMaxWidth(12)->getLines(),
+        );
+        $this->assertSame(["a\u{A0}b", 'c'], Paragraph::create("a\u{A0}b c", $style)->setMaxWidth(18)->getLines());
+    }
+
+    public function testWrappingLongWordsIsFast(): void
+    {
+        $start = microtime(true);
+        $lines = Paragraph::create(str_repeat('ä', 50000), new TextStyle(Type1Font::courier(), 10))->setMaxWidth(6000)->getLines();
+
+        $this->assertCount(50, $lines);
+        $this->assertLessThan(5.0, microtime(true) - $start);
+    }
+
+    public function testJustifiedLinesFillTheWidth(): void
+    {
+        $embedded = TrueTypeFont::fromString((new FontBuilder())->build());
+        $style = (new TextStyle(Type1Font::helvetica(), 12))->withCharacterSpacing(0.5)->withHorizontalScaling(80);
+
+        foreach ([$style, $style->withFont($embedded)] as $style) {
+            $paragraph = Paragraph::create("AA AA A AAA AA AA AAA A\nA A", $style)
+                ->setMaxWidth(60)
+                ->setAlign(Paragraph::ALIGN_JUSTIFY);
+            $lines = $paragraph->getLines();
+            $this->assertGreaterThan(2, count($lines));
+
+            $stream = new ContentStream();
+            $paragraph->render($stream);
+            preg_match_all('/([\d.]+) Tw/', $stream->toString(), $matches);
+
+            // The last line of each paragraph is not stretched.
+            $this->assertCount(count($lines) - 2, $matches[1]);
+            foreach ($matches[1] as $index => $spacing) {
+                $width = $style->withWordSpacing((float) $spacing)->getTextWidth($lines[$index]);
+                $this->assertEqualsWithDelta(60, $width, 0.01);
+            }
+        }
+    }
+
+    public function testParagraphAppliesTheWholeStyle(): void
+    {
+        $stream = new ContentStream();
+        Paragraph::create('Hello', (new TextStyle())->withRise(2)->withHorizontalScaling(50)->withUnderline())
+            ->render($stream);
+
+        $this->assertStringContainsString('2.0000 Ts', $stream->toString());
+        $this->assertStringContainsString('50.0000 Tz', $stream->toString());
+        $this->assertStringContainsString("l\nS", $stream->toString());
+    }
+
+    public function testCanvasEncodesText(): void
+    {
+        $font = TrueTypeFont::fromString((new FontBuilder())->build());
+        $canvas = Canvas::create(100, 100)->setFont($font, 10)->text('Á', 1, 2);
+        $this->assertStringContainsString('<0004> Tj', $canvas->toString());
+
+        $canvas = Canvas::create(100, 100)->text('Á', 1, 2);
+        $this->assertStringContainsString("(\xC1) Tj", $canvas->toString());
     }
 }

@@ -20,6 +20,10 @@ final class TableCell
     public const VALIGN_MIDDLE = 'M';
     public const VALIGN_BOTTOM = 'B';
 
+    // The limits of HTML, so that a damaged document cannot blow up the layout
+    private const MAX_COLSPAN = 1000;
+    private const MAX_ROWSPAN = 65534;
+
     private string $content = '';
     private int $colspan = 1;
     private int $rowspan = 1;
@@ -36,6 +40,7 @@ final class TableCell
     private float $height = 0;
     private float $x = 0;
     private float $y = 0;
+    private float $defaultPadding = 2.0;
 
     /** @var array<string, mixed> */
     private array $style = [];
@@ -85,7 +90,7 @@ final class TableCell
 
     public function setColspan(int $colspan): self
     {
-        $this->colspan = max(1, $colspan);
+        $this->colspan = max(1, min(self::MAX_COLSPAN, $colspan));
         return $this;
     }
 
@@ -96,7 +101,7 @@ final class TableCell
 
     public function setRowspan(int $rowspan): self
     {
-        $this->rowspan = max(1, $rowspan);
+        $this->rowspan = max(1, min(self::MAX_ROWSPAN, $rowspan));
         return $this;
     }
 
@@ -395,7 +400,7 @@ final class TableCell
 
     public function getPaddingTop(): float
     {
-        return $this->style['paddingTop'] ?? 2.0;
+        return $this->style['paddingTop'] ?? $this->defaultPadding;
     }
 
     public function setPaddingTop(float $padding): self
@@ -406,7 +411,7 @@ final class TableCell
 
     public function getPaddingRight(): float
     {
-        return $this->style['paddingRight'] ?? 2.0;
+        return $this->style['paddingRight'] ?? $this->defaultPadding;
     }
 
     public function setPaddingRight(float $padding): self
@@ -417,7 +422,7 @@ final class TableCell
 
     public function getPaddingBottom(): float
     {
-        return $this->style['paddingBottom'] ?? 2.0;
+        return $this->style['paddingBottom'] ?? $this->defaultPadding;
     }
 
     public function setPaddingBottom(float $padding): self
@@ -428,12 +433,23 @@ final class TableCell
 
     public function getPaddingLeft(): float
     {
-        return $this->style['paddingLeft'] ?? 2.0;
+        return $this->style['paddingLeft'] ?? $this->defaultPadding;
     }
 
     public function setPaddingLeft(float $padding): self
     {
         $this->style['paddingLeft'] = $padding;
+        return $this;
+    }
+
+    /**
+     * Set the padding of the table, for sides without their own.
+     *
+     * @internal
+     */
+    public function setDefaultPadding(float $padding): self
+    {
+        $this->defaultPadding = $padding;
         return $this;
     }
 

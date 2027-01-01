@@ -8,6 +8,7 @@ use PdfLib\Color\Color;
 use PdfLib\Color\RgbColor;
 use PdfLib\Font\Font;
 use PdfLib\Font\Type1Font;
+use PdfLib\Font\Utf8;
 
 /**
  * Text style configuration.
@@ -213,6 +214,10 @@ final class TextStyle
 
     /**
      * Calculate the width of text with this style.
+     *
+     * @param string $text UTF-8 text on a single line
+     *
+     * @throws \InvalidArgumentException if the text is not valid UTF-8
      */
     public function getTextWidth(string $text): float
     {
@@ -220,13 +225,13 @@ final class TextStyle
 
         // Apply character spacing
         if ($this->characterSpacing !== 0.0) {
-            $numChars = mb_strlen($text);
-            $baseWidth += ($numChars - 1) * $this->characterSpacing;
+            $numChars = mb_strlen(Utf8::normalize($text), 'UTF-8');
+            $baseWidth += max(0, $numChars - 1) * $this->characterSpacing;
         }
 
         // Apply word spacing
         if ($this->wordSpacing !== 0.0) {
-            $numSpaces = substr_count($text, ' ');
+            $numSpaces = substr_count(Utf8::normalize($text), ' ');
             $baseWidth += $numSpaces * $this->wordSpacing;
         }
 

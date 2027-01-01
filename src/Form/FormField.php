@@ -429,11 +429,11 @@ abstract class FormField
 
         // Optional entries
         if ($this->tooltip !== null) {
-            $dict->set('TU', PdfString::literal($this->tooltip));
+            $dict->set('TU', TextString::encode($this->tooltip));
         }
 
         if ($this->mappingName !== null) {
-            $dict->set('TM', PdfString::literal($this->mappingName));
+            $dict->set('TM', TextString::encode($this->mappingName));
         }
 
         if ($pageRef !== null) {
@@ -551,12 +551,12 @@ abstract class FormField
         }
 
         return match (true) {
-            is_string($value) => PdfString::literal($value),
+            is_string($value) => TextString::encode($value),
             is_int($value) => PdfNumber::int($value),
             is_float($value) => PdfNumber::real($value),
             is_bool($value) => $value ? PdfName::create('Yes') : PdfName::create('Off'),
             is_array($value) => PdfArray::fromValues($value),
-            default => PdfString::literal((string) $value),
+            default => TextString::encode((string) $value),
         };
     }
 
@@ -570,11 +570,15 @@ abstract class FormField
     }
 
     /**
-     * Escape text for PDF string.
+     * Escape text for a string in an appearance stream.
+     *
+     * The fonts of appearance streams use WinAnsiEncoding. Characters that it does
+     * not have are shown as question marks; FormWriter leaves such fields to the
+     * viewer.
      */
     protected function escapeText(string $text): string
     {
-        return strtr($text, [
+        return strtr(mb_convert_encoding($text, 'Windows-1252', 'UTF-8'), [
             '\\' => '\\\\',
             '(' => '\\(',
             ')' => '\\)',

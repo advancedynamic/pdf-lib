@@ -4,21 +4,14 @@ declare(strict_types=1);
 
 namespace PdfLib\Manipulation;
 
-use PdfLib\Parser\PdfParser;
-use PdfLib\Parser\Object\PdfArray;
-use PdfLib\Parser\Object\PdfDictionary;
-use PdfLib\Parser\Object\PdfName;
-use PdfLib\Parser\Object\PdfNumber;
-use PdfLib\Parser\Object\PdfObject;
-use PdfLib\Parser\Object\PdfReference;
-use PdfLib\Parser\Object\PdfStream;
-use PdfLib\Parser\Object\PdfString;
-use PdfLib\Parser\Object\PdfBoolean;
+use PdfLib\Page\PageBox;
 
 /**
  * PDF Cropper - Modify page boxes (MediaBox, CropBox, BleedBox, TrimBox, ArtBox).
  *
- * Properly preserves page content, resources, fonts, and images.
+ * Boxes are in the coordinates of the page before its rotation. Cropping hides
+ * content, it does not remove it from the file. The rest of the document is kept
+ * as described in PdfLib\Document\PdfDocument.
  *
  * @example
  * ```php
@@ -33,6 +26,8 @@ use PdfLib\Parser\Object\PdfBoolean;
  */
 final class Cropper
 {
+    use LoadsDocument;
+
     // Standard page sizes in points (72 points = 1 inch)
     public const SIZE_A0 = [2384, 3370];
     public const SIZE_A1 = [1684, 2384];
@@ -52,10 +47,6 @@ final class Cropper
     public const POSITION_BOTTOM_LEFT = 'bottom-left';
     public const POSITION_BOTTOM_RIGHT = 'bottom-right';
 
-    private ?PdfParser $parser = null;
-    private string $content = '';
-    private string $version = '1.7';
-
     /** @var array<int, array<string, array{float, float, float, float}>> Page number => box type => [llx, lly, urx, ury] */
     private array $pageBoxes = [];
 
@@ -73,56 +64,6 @@ final class Cropper
         'TABLOID' => [792, 1224],
     ];
 
-    public function __construct(?string $filePath = null)
-    {
-        if ($filePath !== null) {
-            $this->loadFile($filePath);
-        }
-    }
-
-    /**
-     * Load PDF from file.
-     */
-    public function loadFile(string $filePath): self
-    {
-        if (!file_exists($filePath)) {
-            throw new \InvalidArgumentException("PDF file not found: $filePath");
-        }
-
-        $content = file_get_contents($filePath);
-        if ($content === false) {
-            throw new \RuntimeException("Could not read PDF file: $filePath");
-        }
-
-        return $this->loadContent($content);
-    }
-
-    /**
-     * Load PDF from string content.
-     */
-    public function loadContent(string $content): self
-    {
-        if (!str_starts_with($content, '%PDF-')) {
-            throw new \InvalidArgumentException('Invalid PDF content');
-        }
-
-        $this->content = $content;
-        $this->parser = PdfParser::parseString($content);
-        $this->version = $this->parser->getVersion();
-        $this->pageBoxes = [];
-
-        return $this;
-    }
-
-    /**
-     * Get total page count.
-     */
-    public function getPageCount(): int
-    {
-        $this->ensureLoaded();
-        return $this->parser->getPageCount();
-    }
-
     /**
      * Set MediaBox for pages.
      *
@@ -133,7 +74,7 @@ final class Cropper
         float $lly,
         float $urx,
         float $ury,
-        array|string $pages = 'all'
+        array|string $pages = 'all',
     ): self {
         return $this->setBox('MediaBox', $llx, $lly, $urx, $ury, $pages);
     }
@@ -148,7 +89,7 @@ final class Cropper
         float $lly,
         float $urx,
         float $ury,
-        array|string $pages = 'all'
+        array|string $pages = 'all',
     ): self {
         return $this->setBox('CropBox', $llx, $lly, $urx, $ury, $pages);
     }
@@ -163,7 +104,7 @@ final class Cropper
         float $lly,
         float $urx,
         float $ury,
-        array|string $pages = 'all'
+        array|string $pages = 'all',
     ): self {
         return $this->setBox('BleedBox', $llx, $lly, $urx, $ury, $pages);
     }
@@ -178,7 +119,7 @@ final class Cropper
         float $lly,
         float $urx,
         float $ury,
-        array|string $pages = 'all'
+        array|string $pages = 'all',
     ): self {
         return $this->setBox('TrimBox', $llx, $lly, $urx, $ury, $pages);
     }
@@ -193,7 +134,7 @@ final class Cropper
         float $lly,
         float $urx,
         float $ury,
-        array|string $pages = 'all'
+        array|string $pages = 'all',
     ): self {
         return $this->setBox('ArtBox', $llx, $lly, $urx, $ury, $pages);
     }
@@ -207,38 +148,22 @@ final class Cropper
         float $width,
         float $height,
         array|string $pages = 'all',
-        string $position = self::POSITION_CENTER
+        string $position = self::POSITION_CENTER,
     ): self {
-        $this->ensureLoaded();
-
-        $pageCount = $this->getPageCount();
-        $pageNumbers = $this->resolvePages($pages, $pageCount);
+        $pageNumbers = PageSelection::resolve($pages, $this->getPageCount());
 
         foreach ($pageNumbers as $pageNum) {
-            $pageDict = $this->parser->getPage($pageNum - 1);
-            if ($pageDict === null) {
-                continue;
-            }
+            [$left, $bottom, $right, $top] = $this->getMediaBox($pageNum);
 
-            // Get current MediaBox
-            $mediaBox = $pageDict->get('MediaBox');
-            $currentWidth = 612.0;
-            $currentHeight = 792.0;
-
-            if ($mediaBox instanceof PdfArray) {
-                $values = $mediaBox->getValue();
-                $currentWidth = (float) ($values[2]->getValue() ?? 612);
-                $currentHeight = (float) ($values[3]->getValue() ?? 792);
-            }
-
-            // Calculate new box position
             [$llx, $lly] = $this->calculateCropPosition(
                 $position,
-                $currentWidth,
-                $currentHeight,
+                $right - $left,
+                $top - $bottom,
                 $width,
-                $height
+                $height,
             );
+            $llx += $left;
+            $lly += $bottom;
 
             $this->setBox('CropBox', $llx, $lly, $llx + $width, $lly + $height, [$pageNum]);
         }
@@ -254,7 +179,7 @@ final class Cropper
     public function cropToSize(
         string $size,
         array|string $pages = 'all',
-        string $position = self::POSITION_CENTER
+        string $position = self::POSITION_CENTER,
     ): self {
         $dimensions = $this->getPageSizeDimensions($size);
         if ($dimensions === null) {
@@ -309,39 +234,14 @@ final class Cropper
         float $right,
         float $bottom,
         float $left,
-        array|string $pages = 'all'
+        array|string $pages = 'all',
     ): self {
-        $this->ensureLoaded();
-
-        $pageCount = $this->getPageCount();
-        $pageNumbers = $this->resolvePages($pages, $pageCount);
+        $pageNumbers = PageSelection::resolve($pages, $this->getPageCount());
 
         foreach ($pageNumbers as $pageNum) {
-            $pageDict = $this->parser->getPage($pageNum - 1);
-            if ($pageDict === null) {
-                continue;
-            }
+            [$llx, $lly, $urx, $ury] = $this->getMediaBox($pageNum);
 
-            // Get current MediaBox
-            $mediaBox = $pageDict->get('MediaBox');
-            $width = 612.0;
-            $height = 792.0;
-
-            if ($mediaBox instanceof PdfArray) {
-                $values = $mediaBox->getValue();
-                $width = (float) ($values[2]->getValue() ?? 612);
-                $height = (float) ($values[3]->getValue() ?? 792);
-            }
-
-            // Set CropBox with margins
-            $this->setBox(
-                'CropBox',
-                $left,
-                $bottom,
-                $width - $right,
-                $height - $top,
-                [$pageNum]
-            );
+            $this->setBox('CropBox', $llx + $left, $lly + $bottom, $urx - $right, $ury - $top, [$pageNum]);
         }
 
         return $this;
@@ -354,30 +254,10 @@ final class Cropper
      */
     public function removeMargins(array|string $pages = 'all'): self
     {
-        $this->ensureLoaded();
-
-        $pageCount = $this->getPageCount();
-        $pageNumbers = $this->resolvePages($pages, $pageCount);
+        $pageNumbers = PageSelection::resolve($pages, $this->getPageCount());
 
         foreach ($pageNumbers as $pageNum) {
-            $pageDict = $this->parser->getPage($pageNum - 1);
-            if ($pageDict === null) {
-                continue;
-            }
-
-            // Get current MediaBox
-            $mediaBox = $pageDict->get('MediaBox');
-            if ($mediaBox instanceof PdfArray) {
-                $values = $mediaBox->getValue();
-                $this->setBox(
-                    'CropBox',
-                    (float) ($values[0]->getValue() ?? 0),
-                    (float) ($values[1]->getValue() ?? 0),
-                    (float) ($values[2]->getValue() ?? 612),
-                    (float) ($values[3]->getValue() ?? 792),
-                    [$pageNum]
-                );
-            }
+            $this->setBox('CropBox', ...[...$this->getMediaBox($pageNum), [$pageNum]]);
         }
 
         return $this;
@@ -390,7 +270,7 @@ final class Cropper
      */
     public function getMediaBox(int $pageNum): array
     {
-        return $this->getBox('MediaBox', $pageNum);
+        return $this->getBox(PageBox::MEDIA_BOX, $pageNum) ?? $this->getPage($pageNum)->getMediaBox()->toArray();
     }
 
     /**
@@ -400,12 +280,10 @@ final class Cropper
      */
     public function getAllBoxes(int $pageNum): array
     {
-        $this->ensureLoaded();
-
         $boxes = [];
         foreach (['MediaBox', 'CropBox', 'BleedBox', 'TrimBox', 'ArtBox'] as $boxType) {
             $box = $this->getBox($boxType, $pageNum);
-            if (!empty($box)) {
+            if ($box !== null) {
                 $boxes[$boxType] = $box;
             }
         }
@@ -448,8 +326,15 @@ final class Cropper
      */
     public function apply(): SplitResult
     {
-        $this->ensureLoaded();
-        return new SplitResult($this->buildCroppedPdf());
+        $document = $this->openDocument();
+
+        foreach ($this->pageBoxes as $pageNum => $boxes) {
+            foreach ($boxes as $boxType => $box) {
+                $document->getPage($pageNum - 1)?->setBox($boxType, PageBox::fromArray($box));
+            }
+        }
+
+        return new SplitResult($document->render());
     }
 
     /**
@@ -469,16 +354,6 @@ final class Cropper
     }
 
     /**
-     * Ensure PDF is loaded.
-     */
-    private function ensureLoaded(): void
-    {
-        if ($this->parser === null) {
-            throw new \RuntimeException('No PDF loaded. Call loadFile() or loadContent() first.');
-        }
-    }
-
-    /**
      * Set a specific box type.
      *
      * @param array<int>|string $pages
@@ -489,17 +364,15 @@ final class Cropper
         float $lly,
         float $urx,
         float $ury,
-        array|string $pages
+        array|string $pages,
     ): self {
-        $this->ensureLoaded();
+        $pageNumbers = PageSelection::resolve($pages, $this->getPageCount());
 
-        $pageCount = $this->getPageCount();
-        $pageNumbers = $this->resolvePages($pages, $pageCount);
+        if (!is_finite($llx + $lly + $urx + $ury) || $llx >= $urx || $lly >= $ury) {
+            throw new \InvalidArgumentException("$boxType must enclose an area: [$llx $lly $urx $ury]");
+        }
 
         foreach ($pageNumbers as $pageNum) {
-            if (!isset($this->pageBoxes[$pageNum])) {
-                $this->pageBoxes[$pageNum] = [];
-            }
             $this->pageBoxes[$pageNum][$boxType] = [$llx, $lly, $urx, $ury];
         }
 
@@ -507,46 +380,20 @@ final class Cropper
     }
 
     /**
-     * Get a specific box for a page.
+     * Get a specific box for a page, including pending changes.
      *
-     * @return array{float, float, float, float}
+     * @return array{float, float, float, float}|null Null if the page does not define it
      */
-    private function getBox(string $boxType, int $pageNum): array
+    private function getBox(string $boxType, int $pageNum): ?array
     {
-        $this->ensureLoaded();
+        $page = $this->getPage($pageNum);
 
-        $pageCount = $this->getPageCount();
-        if ($pageNum < 1 || $pageNum > $pageCount) {
-            throw new \InvalidArgumentException("Invalid page number: $pageNum");
-        }
+        return $this->pageBoxes[$pageNum][$boxType] ?? $page->getBox($boxType)?->toArray();
+    }
 
-        // Check pending modifications first
-        if (isset($this->pageBoxes[$pageNum][$boxType])) {
-            return $this->pageBoxes[$pageNum][$boxType];
-        }
-
-        // Get from parsed PDF
-        $pageDict = $this->parser->getPage($pageNum - 1);
-
-        if ($pageDict !== null) {
-            $box = $pageDict->get($boxType);
-            if ($box instanceof PdfArray) {
-                $values = $box->getValue();
-                return [
-                    (float) ($values[0]->getValue() ?? 0),
-                    (float) ($values[1]->getValue() ?? 0),
-                    (float) ($values[2]->getValue() ?? 612),
-                    (float) ($values[3]->getValue() ?? 792),
-                ];
-            }
-        }
-
-        // Default MediaBox if nothing found
-        if ($boxType === 'MediaBox') {
-            return [0.0, 0.0, 612.0, 792.0];
-        }
-
-        return [];
+    private function reset(): void
+    {
+        $this->pageBoxes = [];
     }
 
     /**
@@ -559,7 +406,7 @@ final class Cropper
         float $currentWidth,
         float $currentHeight,
         float $newWidth,
-        float $newHeight
+        float $newHeight,
     ): array {
         return match ($position) {
             self::POSITION_TOP_LEFT => [0, $currentHeight - $newHeight],
@@ -571,342 +418,5 @@ final class Cropper
                 ($currentHeight - $newHeight) / 2,
             ],
         };
-    }
-
-    /**
-     * Build cropped PDF with proper content preservation.
-     */
-    private function buildCroppedPdf(): string
-    {
-        $pageCount = $this->parser->getPageCount();
-
-        // First pass: count objects to pre-calculate Pages object number
-        $totalObjects = 0;
-        $pageObjectMaps = [];
-
-        for ($pageIndex = 0; $pageIndex < $pageCount; $pageIndex++) {
-            $pageDict = $this->parser->getPage($pageIndex);
-            if ($pageDict === null) {
-                continue;
-            }
-            $referencedObjects = $this->collectReferencedObjects($pageDict);
-            $pageObjectMaps[$pageIndex] = [
-                'referenced' => $referencedObjects,
-                'dict' => $pageDict,
-            ];
-            $totalObjects += count($referencedObjects) + 1; // +1 for page object
-        }
-
-        // Pages object will be at position: totalObjects + 1
-        $pagesObjNum = $totalObjects + 1;
-
-        $output = "%PDF-{$this->version}\n";
-        $output .= "%\xE2\xE3\xCF\xD3\n"; // Binary marker
-
-        $objects = [];
-        $objectNum = 1;
-        $pageRefs = [];
-
-        // Second pass: write objects with correct Parent reference
-        foreach ($pageObjectMaps as $pageIndex => $pageData) {
-            $pageNum = $pageIndex + 1;
-            $pageDict = $pageData['dict'];
-            $referencedObjects = $pageData['referenced'];
-
-            // Object mapping: old object ID -> new object ID
-            $objectMap = [];
-
-            // Assign new object numbers
-            foreach ($referencedObjects as $oldId => $obj) {
-                $objectMap[$oldId] = $objectNum++;
-            }
-
-            // Write objects with updated references
-            foreach ($referencedObjects as $oldId => $obj) {
-                $newId = $objectMap[$oldId];
-                $objects[$newId] = ['offset' => strlen($output)];
-                $content = $this->writeObject($newId, $obj, $objectMap);
-                $output .= $content;
-            }
-
-            // Write page object with box modifications and correct Parent
-            $pageObjNum = $objectNum++;
-            $pageRefs[] = $pageObjNum;
-            $boxMods = $this->pageBoxes[$pageNum] ?? [];
-            $objects[$pageObjNum] = ['offset' => strlen($output)];
-            $content = $this->writePageObject($pageObjNum, $pageDict, $objectMap, $boxMods, $pagesObjNum);
-            $output .= $content;
-        }
-
-        // Write Pages object
-        $objects[$pagesObjNum] = ['offset' => strlen($output)];
-        $pagesContent = "{$pagesObjNum} 0 obj\n<<\n/Type /Pages\n/Kids [";
-        foreach ($pageRefs as $ref) {
-            $pagesContent .= "{$ref} 0 R ";
-        }
-        $pagesContent .= "]\n/Count " . count($pageRefs) . "\n>>\nendobj\n";
-        $output .= $pagesContent;
-        $objectNum = $pagesObjNum + 1;
-
-        // Write Catalog
-        $catalogObjNum = $objectNum++;
-        $objects[$catalogObjNum] = ['offset' => strlen($output)];
-        $catalogContent = "{$catalogObjNum} 0 obj\n<<\n/Type /Catalog\n/Pages {$pagesObjNum} 0 R\n>>\nendobj\n";
-        $output .= $catalogContent;
-
-        // Write Info
-        $infoObjNum = $objectNum++;
-        $objects[$infoObjNum] = ['offset' => strlen($output)];
-        $date = 'D:' . date('YmdHis') . "+00'00'";
-        $infoContent = "{$infoObjNum} 0 obj\n<<\n/Producer (PdfLib Cropper)\n/CreationDate ({$date})\n>>\nendobj\n";
-        $output .= $infoContent;
-
-        // Write xref
-        $xrefOffset = strlen($output);
-        $output .= "xref\n0 {$objectNum}\n";
-        $output .= "0000000000 65535 f \n";
-
-        // Sort objects by number
-        ksort($objects);
-
-        for ($i = 1; $i < $objectNum; $i++) {
-            if (isset($objects[$i])) {
-                $output .= sprintf("%010d 00000 n \n", $objects[$i]['offset']);
-            } else {
-                $output .= "0000000000 00000 f \n";
-            }
-        }
-
-        // Write trailer
-        $id = bin2hex(random_bytes(16));
-        $output .= "trailer\n<<\n";
-        $output .= "/Size {$objectNum}\n";
-        $output .= "/Root {$catalogObjNum} 0 R\n";
-        $output .= "/Info {$infoObjNum} 0 R\n";
-        $output .= "/ID [<{$id}> <{$id}>]\n";
-        $output .= ">>\nstartxref\n{$xrefOffset}\n%%EOF\n";
-
-        return $output;
-    }
-
-    /**
-     * Collect all objects referenced by a page.
-     *
-     * @return array<int, PdfObject>
-     */
-    private function collectReferencedObjects(PdfDictionary $pageDict): array
-    {
-        $objects = [];
-        $visited = [];
-
-        $this->collectReferences($pageDict, $objects, $visited);
-
-        return $objects;
-    }
-
-    /**
-     * Recursively collect referenced objects.
-     *
-     * @param array<int, PdfObject> $objects
-     * @param array<int, bool> $visited
-     */
-    private function collectReferences(PdfObject $obj, array &$objects, array &$visited): void
-    {
-        if ($obj instanceof PdfReference) {
-            $id = $obj->getObjectNumber();
-            if (isset($visited[$id])) {
-                return;
-            }
-            $visited[$id] = true;
-
-            $resolved = $this->parser->resolveReference($obj);
-            if ($resolved !== null) {
-                $objects[$id] = $resolved;
-                $this->collectReferences($resolved, $objects, $visited);
-            }
-        } elseif ($obj instanceof PdfDictionary) {
-            foreach ($obj->getValue() as $key => $value) {
-                // Skip Parent reference to avoid circular references
-                if ($key === 'Parent') {
-                    continue;
-                }
-                $this->collectReferences($value, $objects, $visited);
-            }
-        } elseif ($obj instanceof PdfArray) {
-            foreach ($obj->getValue() as $item) {
-                $this->collectReferences($item, $objects, $visited);
-            }
-        } elseif ($obj instanceof PdfStream) {
-            $this->collectReferences($obj->getDictionary(), $objects, $visited);
-        }
-    }
-
-    /**
-     * Write an object with updated references.
-     *
-     * @param array<int, int> $objectMap
-     */
-    private function writeObject(int $objNum, PdfObject $obj, array $objectMap): string
-    {
-        $content = "{$objNum} 0 obj\n";
-        $content .= $this->serializeObject($obj, $objectMap);
-        $content .= "\nendobj\n";
-        return $content;
-    }
-
-    /**
-     * Write a page object with box modifications and correct Parent reference.
-     *
-     * @param array<int, int> $objectMap
-     * @param array<string, array{float, float, float, float}> $boxMods
-     */
-    private function writePageObject(int $objNum, PdfDictionary $pageDict, array $objectMap, array $boxMods, int $parentObjNum): string
-    {
-        $content = "{$objNum} 0 obj\n<<\n";
-        $content .= "/Type /Page\n";
-
-        $writtenKeys = ['Type', 'Parent'];
-
-        // Write box modifications first
-        foreach ($boxMods as $boxType => $box) {
-            $content .= "/{$boxType} [{$box[0]} {$box[1]} {$box[2]} {$box[3]}]\n";
-            $writtenKeys[] = $boxType;
-        }
-
-        // Write remaining page dictionary entries
-        foreach ($pageDict->getValue() as $key => $value) {
-            if (in_array($key, $writtenKeys, true)) {
-                continue;
-            }
-
-            $content .= "/{$key} " . $this->serializeObject($value, $objectMap) . "\n";
-        }
-
-        $content .= "/Parent {$parentObjNum} 0 R\n";
-        $content .= ">>\nendobj\n";
-
-        return $content;
-    }
-
-    /**
-     * Serialize a PDF object to string.
-     *
-     * @param array<int, int> $objectMap
-     */
-    private function serializeObject(PdfObject $obj, array $objectMap): string
-    {
-        if ($obj instanceof PdfReference) {
-            $oldId = $obj->getObjectNumber();
-            $newId = $objectMap[$oldId] ?? $oldId;
-            return "{$newId} 0 R";
-        }
-
-        if ($obj instanceof PdfDictionary) {
-            $result = "<<\n";
-            foreach ($obj->getValue() as $key => $value) {
-                $result .= "/{$key} " . $this->serializeObject($value, $objectMap) . "\n";
-            }
-            $result .= ">>";
-            return $result;
-        }
-
-        if ($obj instanceof PdfArray) {
-            $items = [];
-            foreach ($obj->getValue() as $item) {
-                $items[] = $this->serializeObject($item, $objectMap);
-            }
-            return "[" . implode(" ", $items) . "]";
-        }
-
-        if ($obj instanceof PdfStream) {
-            $dict = $obj->getDictionary();
-            $data = $obj->getData();
-
-            $result = "<<\n";
-            foreach ($dict->getValue() as $key => $value) {
-                // Update Length to match actual data length
-                if ($key === 'Length') {
-                    $result .= "/Length " . strlen($data) . "\n";
-                } else {
-                    $result .= "/{$key} " . $this->serializeObject($value, $objectMap) . "\n";
-                }
-            }
-            // Add Length if not present
-            if (!$dict->has('Length')) {
-                $result .= "/Length " . strlen($data) . "\n";
-            }
-            $result .= ">>\nstream\n";
-            $result .= $data;
-            $result .= "\nendstream";
-            return $result;
-        }
-
-        if ($obj instanceof PdfName) {
-            return "/" . $obj->getValue();
-        }
-
-        if ($obj instanceof PdfNumber) {
-            $value = $obj->getValue();
-            if (is_int($value) || floor($value) == $value) {
-                return (string) (int) $value;
-            }
-            return (string) $value;
-        }
-
-        if ($obj instanceof PdfString) {
-            return $obj->toPdfString();
-        }
-
-        if ($obj instanceof PdfBoolean) {
-            return $obj->getValue() ? "true" : "false";
-        }
-
-        if ($obj instanceof \PdfLib\Parser\Object\PdfNull) {
-            return "null";
-        }
-
-        return (string) $obj->getValue();
-    }
-
-    /**
-     * Resolve page selection to array of page numbers.
-     *
-     * @param array<int>|string $pages
-     * @return array<int>
-     */
-    private function resolvePages(array|string $pages, int $totalPages): array
-    {
-        if ($pages === 'all') {
-            return range(1, $totalPages);
-        }
-
-        if (is_array($pages)) {
-            return array_filter($pages, fn($p) => $p >= 1 && $p <= $totalPages);
-        }
-
-        // Parse range string
-        $result = [];
-        $parts = explode(',', $pages);
-
-        foreach ($parts as $part) {
-            $part = trim($part);
-            if (str_contains($part, '-')) {
-                [$start, $end] = explode('-', $part, 2);
-                $start = (int) $start;
-                $end = (int) $end;
-                for ($i = $start; $i <= $end && $i <= $totalPages; $i++) {
-                    if ($i >= 1) {
-                        $result[] = $i;
-                    }
-                }
-            } else {
-                $num = (int) $part;
-                if ($num >= 1 && $num <= $totalPages) {
-                    $result[] = $num;
-                }
-            }
-        }
-
-        return array_unique($result);
     }
 }

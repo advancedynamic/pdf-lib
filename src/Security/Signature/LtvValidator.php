@@ -4,11 +4,18 @@ declare(strict_types=1);
 
 namespace PdfLib\Security\Signature;
 
+use PdfLib\Security\Signature\Http\CurlHttpClient;
+use PdfLib\Security\Signature\Http\HttpClient;
+use PdfLib\Security\Signature\Revocation\OcspResponse;
+use PdfLib\Security\Signature\Revocation\RevocationList;
+use PdfLib\Security\Signature\Revocation\RevocationStatus;
+
 /**
  * Long-Term Validation (LTV) for PDF signatures.
  *
  * Provides OCSP and CRL fetching, and builds Document Security Store (DSS)
- * for PAdES-LTV compliance.
+ * for PAdES-LTV compliance. Responses and lists only count after their signature
+ * has been checked; anything else leaves the status of a certificate unknown.
  *
  * @example
  * ```php
@@ -35,8 +42,20 @@ final class LtvValidator
     public const CERT_REVOKED = 1;
     public const CERT_UNKNOWN = 2;
 
+    /** Difference between clocks that is tolerated, in seconds */
+    private const CLOCK_SKEW = 300;
+
+    /** How long data without an expiry date counts as current, in seconds */
+    private const DEFAULT_LIFETIME = 86400;
+
+    private const MAX_OCSP_SIZE = 1048576;
+    private const MAX_CERTIFICATES = 50;
+
     /** @var array<int, Certificate> */
     private array $certificates = [];
+
+    /** @var array<int, Certificate> */
+    private array $trustedCertificates = [];
 
     /** @var array<string, string> Hash => OCSP response (DER) */
     private array $ocspResponses = [];
@@ -48,9 +67,53 @@ final class LtvValidator
     private int $maxCrlSize = 10 * 1024 * 1024; // 10 MB
     private bool $checkOcsp = true;
     private bool $checkCrl = true;
+    private ?HttpClient $httpClient = null;
 
-    public function __construct()
+    /** @var array<string, RevocationList> */
+    private array $parsedLists = [];
+
+    public function __construct() {}
+
+    /**
+     * Use another HTTP client.
+     */
+    public function setHttpClient(HttpClient $client): self
     {
+        $this->httpClient = $client;
+        return $this;
+    }
+
+    /**
+     * Treat a certificate as the end of the chain, even if it is not self-signed.
+     *
+     * No revocation data is collected for it and for the CAs above it.
+     */
+    public function addTrustedCertificate(Certificate $certificate): self
+    {
+        $this->trustedCertificates[] = $certificate;
+        return $this->addCertificate($certificate);
+    }
+
+    /**
+     * Add an OCSP response that was obtained in another way.
+     *
+     * @param string $der DER-encoded OCSPResponse
+     */
+    public function addOcspResponse(string $der): self
+    {
+        $this->ocspResponses[hash('sha256', $der)] = $der;
+        return $this;
+    }
+
+    /**
+     * Add a certificate revocation list that was obtained in another way.
+     *
+     * @param string $der DER-encoded CertificateList
+     */
+    public function addCrl(string $der): self
+    {
+        $this->crls[hash('sha256', $der)] = $der;
+        return $this;
     }
 
     /**
@@ -94,6 +157,12 @@ final class LtvValidator
      */
     public function addCertificate(Certificate $cert): self
     {
+        foreach ($this->certificates as $known) {
+            if ($known->equals($cert)) {
+                return $this;
+            }
+        }
+
         $this->certificates[] = $cert;
         return $this;
     }
@@ -127,86 +196,21 @@ final class LtvValidator
     /**
      * Fetch all validation data (OCSP responses and CRLs).
      *
+     * Failures are listed in the result. Use collect() to get an exception unless
+     * everything is complete.
+     *
      * @param bool $preferOcsp Prefer OCSP over CRL when both are available
      * @return array{ocsp: int, crl: int, errors: array<int, string>}
      */
     public function fetchValidationData(bool $preferOcsp = true): array
     {
-        $result = [
-            'ocsp' => 0,
-            'crl' => 0,
-            'errors' => [],
-        ];
+        $result = ['ocsp' => 0, 'crl' => 0, 'errors' => []];
 
-        // Build certificate chain for OCSP requests
-        $certMap = $this->buildCertificateMap();
-
-        foreach ($this->certificates as $cert) {
-            // Skip self-signed certificates (root CA)
-            if ($cert->isSelfSigned()) {
-                continue;
-            }
-
-            $ocspUrl = $cert->getOcspUrl();
-            $crlUrls = $cert->getCrlUrls();
-
-            $gotValidation = false;
-
-            // Try OCSP first if preferred
-            if ($preferOcsp && $ocspUrl !== null) {
-                try {
-                    $issuer = $this->findIssuer($cert, $certMap);
-                    if ($issuer !== null) {
-                        $ocspResponse = $this->fetchOcspResponse($cert, $issuer, $ocspUrl);
-                        if ($ocspResponse !== null) {
-                            $hash = $cert->getFingerprint('sha1');
-                            $this->ocspResponses[$hash] = $ocspResponse;
-                            $result['ocsp']++;
-                            $gotValidation = true;
-                        }
-                    }
-                } catch (\Throwable $e) {
-                    $result['errors'][] = "OCSP error for {$cert->getSubjectName()}: {$e->getMessage()}";
-                }
-            }
-
-            // Try CRL if OCSP failed or not preferred
-            if (!$gotValidation && !empty($crlUrls)) {
-                foreach ($crlUrls as $crlUrl) {
-                    try {
-                        if (!isset($this->crls[$crlUrl])) {
-                            $crl = $this->fetchCrl($crlUrl);
-                            if ($crl !== null) {
-                                $this->crls[$crlUrl] = $crl;
-                                $result['crl']++;
-                                $gotValidation = true;
-                                break;
-                            }
-                        } else {
-                            $gotValidation = true;
-                            break;
-                        }
-                    } catch (\Throwable $e) {
-                        $result['errors'][] = "CRL error for {$cert->getSubjectName()}: {$e->getMessage()}";
-                    }
-                }
-            }
-
-            // Try OCSP if CRL failed and OCSP not yet tried
-            if (!$gotValidation && !$preferOcsp && $ocspUrl !== null) {
-                try {
-                    $issuer = $this->findIssuer($cert, $certMap);
-                    if ($issuer !== null) {
-                        $ocspResponse = $this->fetchOcspResponse($cert, $issuer, $ocspUrl);
-                        if ($ocspResponse !== null) {
-                            $hash = $cert->getFingerprint('sha1');
-                            $this->ocspResponses[$hash] = $ocspResponse;
-                            $result['ocsp']++;
-                        }
-                    }
-                } catch (\Throwable $e) {
-                    $result['errors'][] = "OCSP error for {$cert->getSubjectName()}: {$e->getMessage()}";
-                }
+        // The list grows when a responder certificate has to be checked itself.
+        for ($i = 0; $i < count($this->certificates); $i++) {
+            $certificate = $this->certificates[$i];
+            if (!$certificate->isSelfSigned()) {
+                $this->fetchFor($certificate, $preferOcsp, $result);
             }
         }
 
@@ -214,12 +218,80 @@ final class LtvValidator
     }
 
     /**
+     * Make sure that the revocation status of whole certificate chains is known.
+     *
+     * Follows each chain up to a self-signed or explicitly trusted certificate
+     * and fetches what is missing. This only collects data: it does not say that
+     * the end of the chain deserves trust.
+     *
+     * @param array<int, Certificate> $certificates Certificates to start from
+     *
+     * @throws SignatureException if a chain is incomplete, a status cannot be
+     *                            determined or a certificate is revoked
+     */
+    public function collect(array $certificates): void
+    {
+        $now = new \DateTimeImmutable();
+        $done = [];
+        foreach ($certificates as $certificate) {
+            $this->addCertificate($certificate);
+        }
+
+        while (($certificate = array_shift($certificates)) !== null) {
+            $path = CertificatePath::find($certificate, $this->getChainEnds(), $this->certificates, $now);
+            foreach (array_slice($path, 0, -1) as $member) {
+                if (isset($done[$member->getFingerprint()])) {
+                    continue;
+                }
+                $done[$member->getFingerprint()] = true;
+                if (count($done) > self::MAX_CERTIFICATES) {
+                    throw new SignatureException('Too many certificates to check');
+                }
+
+                $status = $this->findStatus($member, $now);
+                $result = ['ocsp' => 0, 'crl' => 0, 'errors' => []];
+                if ($status->status === self::CERT_UNKNOWN) {
+                    $this->fetchFor($member, true, $result);
+                    $status = $this->findStatus($member, $now);
+                }
+                if ($status->status === self::CERT_REVOKED) {
+                    throw new CertificateRevokedException(
+                        "Certificate \"{$member->getSubjectName()}\": {$status->message}",
+                    );
+                }
+                if ($status->status === self::CERT_UNKNOWN) {
+                    throw new SignatureException(
+                        "No revocation status for certificate \"{$member->getSubjectName()}\": "
+                        . implode('; ', [...$result['errors'], $status->message]),
+                    );
+                }
+                if ($status->responder !== null && !$status->responder->hasOcspNoCheck()) {
+                    $certificates[] = $status->responder;
+                }
+            }
+        }
+    }
+
+    /**
      * Get OCSP response for a certificate.
      */
     public function getOcspResponse(Certificate $cert): ?string
     {
-        $hash = $cert->getFingerprint('sha1');
-        return $this->ocspResponses[$hash] ?? null;
+        $issuer = $this->findIssuer($cert);
+        if ($issuer === null) {
+            return null;
+        }
+        foreach ($this->ocspResponses as $response) {
+            try {
+                if (OcspResponse::fromDer($response)->getStatus($cert, $issuer) !== null) {
+                    return $response;
+                }
+            } catch (SignatureException) {
+                continue;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -245,7 +317,7 @@ final class LtvValidator
     /**
      * Build Document Security Store (DSS) data.
      *
-     * @param string|null $signatureHash SHA1 hash of signature value (for VRI)
+     * @param string|null $signatureHash Binary SHA-1 hash of the signature's /Contents value (for VRI)
      * @return array{
      *     Certs: array<int, string>,
      *     OCSPs: array<int, string>,
@@ -285,318 +357,238 @@ final class LtvValidator
     }
 
     /**
-     * Check certificate revocation status.
+     * Check certificate revocation status with the data that is available.
      *
-     * @return array{status: int, message: string}
+     * Nothing is fetched. The status is CERT_GOOD only if a response or list that
+     * was signed by the CA, or a responder it authorized, says so and is current.
+     *
+     * @param \DateTimeInterface|null $at Time for which the status is wanted, now by default
+     *
+     * @return array{status: int, message: string, revokedAt: \DateTimeImmutable|null}
      */
-    public function checkRevocation(Certificate $cert): array
+    public function checkRevocation(Certificate $cert, ?\DateTimeInterface $at = null): array
     {
-        $hash = $cert->getFingerprint('sha1');
+        $status = $this->findStatus($cert, $at ?? new \DateTimeImmutable());
 
-        // Check OCSP response
-        if (isset($this->ocspResponses[$hash])) {
-            $status = $this->parseOcspStatus($this->ocspResponses[$hash]);
-            if ($status !== null) {
+        return ['status' => $status->status, 'message' => $status->message, 'revokedAt' => $status->revokedAt];
+    }
+
+    /**
+     * Find the status of a certificate. A revocation outweighs everything else.
+     */
+    private function findStatus(Certificate $certificate, \DateTimeInterface $at, bool $checkResponder = true): RevocationStatus
+    {
+        $now = new \DateTimeImmutable();
+        $issuer = $this->findIssuer($certificate);
+        if ($issuer === null) {
+            return new RevocationStatus(self::CERT_UNKNOWN, 'The certificate of the issuer is missing', $now);
+        }
+
+        $messages = [];
+        $good = null;
+        foreach ($this->readSources($certificate, $issuer, $messages) as $status) {
+            if ($status->thisUpdate->getTimestamp() > $now->getTimestamp() + self::CLOCK_SKEW) {
+                $messages[] = 'Revocation data is dated in the future';
+                continue;
+            }
+            if ($checkResponder && $status->responder !== null && !$status->responder->hasOcspNoCheck()
+                && $this->findStatus($status->responder, $at, false)->status === self::CERT_REVOKED) {
+                $messages[] = 'The certificate of the OCSP responder is revoked';
+                continue;
+            }
+            if ($status->status === self::CERT_REVOKED && $status->revokedAt !== null && $status->revokedAt <= $at) {
                 return $status;
             }
+
+            // Newer data is as good as data from the requested time.
+            $validUntil = $status->nextUpdate?->getTimestamp()
+                ?? $status->thisUpdate->getTimestamp() + self::DEFAULT_LIFETIME;
+            if ($validUntil + self::CLOCK_SKEW < $at->getTimestamp()) {
+                $messages[] = 'Revocation data is out of date';
+                continue;
+            }
+            if ($status->status === self::CERT_UNKNOWN) {
+                $messages[] = $status->message;
+                continue;
+            }
+            $good ??= $status->status === self::CERT_GOOD ? $status : new RevocationStatus(
+                self::CERT_GOOD,
+                'Certificate was only revoked later, on ' . $status->revokedAt?->format(DATE_ATOM),
+                $status->thisUpdate,
+                $status->nextUpdate,
+                $status->revokedAt,
+                $status->responder,
+            );
         }
 
-        // Check CRL
-        foreach ($cert->getCrlUrls() as $url) {
-            if (isset($this->crls[$url])) {
-                $revoked = $this->checkCrlRevocation($cert, $this->crls[$url]);
-                if ($revoked !== null) {
-                    return $revoked;
+        return $good ?? new RevocationStatus(
+            self::CERT_UNKNOWN,
+            $messages === [] ? 'No validation data available' : implode('; ', array_unique($messages)),
+            $now,
+        );
+    }
+
+    /**
+     * Read everything that is known about a certificate.
+     *
+     * @param list<string> $messages Receives the reasons why data was not usable
+     *
+     * @return \Generator<int, RevocationStatus>
+     */
+    private function readSources(Certificate $certificate, Certificate $issuer, array &$messages): \Generator
+    {
+        foreach ($this->ocspResponses as $response) {
+            try {
+                $status = OcspResponse::fromDer($response)->getStatus($certificate, $issuer);
+            } catch (SignatureException $e) {
+                $messages[] = $e->getMessage();
+                continue;
+            }
+            if ($status !== null) {
+                yield $status;
+            }
+        }
+
+        foreach ($this->crls as $key => $list) {
+            try {
+                $this->parsedLists[$key] ??= RevocationList::fromDer($list);
+                $status = $this->parsedLists[$key]->getStatus($certificate, $issuer);
+            } catch (SignatureException $e) {
+                $messages[] = $e->getMessage();
+                continue;
+            }
+            if ($status !== null) {
+                yield $status;
+            }
+        }
+    }
+
+    /**
+     * Fetch data for one certificate until its status is known.
+     *
+     * @param array{ocsp: int, crl: int, errors: array<int, string>} $result
+     */
+    private function fetchFor(Certificate $certificate, bool $preferOcsp, array &$result): void
+    {
+        $name = $certificate->getSubjectName();
+        $issuer = $this->findIssuer($certificate);
+        if ($issuer === null) {
+            $result['errors'][] = "The certificate of the issuer of $name is missing";
+            return;
+        }
+
+        $sources = [];
+        $ocspUrl = $certificate->getOcspUrl();
+        if ($this->checkOcsp && $ocspUrl !== null) {
+            $sources[] = ['ocsp', $ocspUrl];
+        }
+        foreach ($this->checkCrl ? $certificate->getCrlUrls() : [] as $url) {
+            $sources[] = ['crl', $url];
+        }
+        if (!$preferOcsp && ($sources[0][0] ?? '') === 'ocsp') {
+            $sources[] = array_shift($sources);
+        }
+        if ($sources === []) {
+            $result['errors'][] = "Certificate $name names no source of revocation data";
+        }
+
+        foreach ($sources as [$type, $url]) {
+            try {
+                if ($type === 'ocsp') {
+                    $status = $this->fetchOcspResponse($certificate, $issuer, $url);
+                    $responder = $status->responder;
+                    if ($responder !== null && count($this->certificates) < self::MAX_CERTIFICATES) {
+                        $this->addCertificate($responder);
+                    }
+                } else {
+                    if (isset($this->crls[$url])
+                        && $this->findStatus($certificate, new \DateTimeImmutable())->status !== self::CERT_UNKNOWN) {
+                        return;
+                    }
+                    $status = $this->fetchCrl($certificate, $issuer, $url);
                 }
+                $result[$type]++;
+                if ($status->status !== self::CERT_UNKNOWN) {
+                    return;
+                }
+                $result['errors'][] = strtoupper($type) . " for $name: {$status->message}";
+            } catch (SignatureException|\InvalidArgumentException $e) {
+                $result['errors'][] = strtoupper($type) . " error for $name: {$e->getMessage()}";
+            }
+        }
+    }
+
+    /**
+     * Fetch OCSP response from responder and check it.
+     */
+    private function fetchOcspResponse(Certificate $cert, Certificate $issuer, string $ocspUrl): RevocationStatus
+    {
+        $nonce = random_bytes(16);
+        $der = $this->getHttpClient()->request(
+            'POST',
+            $ocspUrl,
+            ['Content-Type' => 'application/ocsp-request', 'Accept' => 'application/ocsp-response'],
+            OcspResponse::buildRequest($cert, $issuer, $nonce),
+            $this->timeout,
+            self::MAX_OCSP_SIZE,
+        );
+
+        $response = OcspResponse::fromDer($der);
+        if (!$response->matchesNonce($nonce)) {
+            throw new SignatureException('The response does not answer this request: wrong nonce');
+        }
+        $status = $response->getStatus($cert, $issuer)
+            ?? throw new SignatureException('The response is about another certificate');
+        $this->ocspResponses[$cert->getFingerprint('sha1')] = $der;
+
+        return $status;
+    }
+
+    /**
+     * Fetch CRL from distribution point and check it.
+     */
+    private function fetchCrl(Certificate $cert, Certificate $issuer, string $url): RevocationStatus
+    {
+        $crl = $this->getHttpClient()->request('GET', $url, [], '', $this->timeout, $this->maxCrlSize);
+
+        $status = RevocationList::fromDer($crl)->getStatus($cert, $issuer)
+            ?? throw new SignatureException('The list does not cover the certificate');
+        $this->crls[$url] = $crl;
+        unset($this->parsedLists[$url]);
+
+        return $status;
+    }
+
+    private function getHttpClient(): HttpClient
+    {
+        return $this->httpClient ??= new CurlHttpClient();
+    }
+
+    /**
+     * Find issuer certificate by name and signature.
+     */
+    private function findIssuer(Certificate $cert): ?Certificate
+    {
+        foreach ($this->certificates as $candidate) {
+            if ($cert->isIssuedBy($candidate) && ($candidate->isCertificateAuthority() || $candidate->equals($cert))) {
+                return $candidate;
             }
         }
 
+        return null;
+    }
+
+    /**
+     * Get the certificates at which a chain may end.
+     *
+     * @return array<int, Certificate>
+     */
+    private function getChainEnds(): array
+    {
         return [
-            'status' => self::CERT_UNKNOWN,
-            'message' => 'No validation data available',
+            ...$this->trustedCertificates,
+            ...array_filter($this->certificates, static fn(Certificate $cert): bool => $cert->isSelfSigned()),
         ];
-    }
-
-    /**
-     * Fetch OCSP response from responder.
-     */
-    private function fetchOcspResponse(Certificate $cert, Certificate $issuer, string $ocspUrl): ?string
-    {
-        // Build OCSP request
-        $request = $this->buildOcspRequest($cert, $issuer);
-
-        $ch = curl_init($ocspUrl);
-        if ($ch === false) {
-            throw new \RuntimeException('Could not initialize cURL');
-        }
-
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => $request,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/ocsp-request',
-                'Accept: application/ocsp-response',
-            ],
-            CURLOPT_TIMEOUT => $this->timeout,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_SSL_VERIFYPEER => true,
-        ]);
-
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        if ($response === false || $httpCode !== 200) {
-            return null;
-        }
-
-        // Validate response status
-        if (!$this->isValidOcspResponse($response)) {
-            return null;
-        }
-
-        return $response;
-    }
-
-    /**
-     * Build OCSP request.
-     */
-    private function buildOcspRequest(Certificate $cert, Certificate $issuer): string
-    {
-        // Hash issuer name and key (using SHA1 for OCSP)
-        $issuerNameHash = hash('sha1', $issuer->getSubjectName(), true);
-        $issuerKeyHash = hash('sha1', $issuer->getDer(), true); // Simplified
-
-        $serialNumber = $cert->getSerialNumberBytes();
-
-        // Build CertID
-        // hashAlgorithm AlgorithmIdentifier (SHA1)
-        $sha1Oid = $this->encodeOid('1.3.14.3.2.26');
-        $algId = $this->wrapInSequence($sha1Oid . "\x05\x00");
-
-        // issuerNameHash OCTET STRING
-        $nameHashOctet = $this->encodeOctetString($issuerNameHash);
-
-        // issuerKeyHash OCTET STRING
-        $keyHashOctet = $this->encodeOctetString($issuerKeyHash);
-
-        // serialNumber INTEGER
-        $serialInt = "\x02" . chr(strlen($serialNumber)) . $serialNumber;
-
-        // CertID SEQUENCE
-        $certId = $this->wrapInSequence($algId . $nameHashOctet . $keyHashOctet . $serialInt);
-
-        // Request SEQUENCE (reqCert only)
-        $request = $this->wrapInSequence($certId);
-
-        // requestList SEQUENCE OF Request
-        $requestList = $this->wrapInSequence($request);
-
-        // TBSRequest SEQUENCE (requestList only, no version, no requestorName)
-        $tbsRequest = $this->wrapInSequence($requestList);
-
-        // OCSPRequest SEQUENCE
-        return $this->wrapInSequence($tbsRequest);
-    }
-
-    /**
-     * Fetch CRL from distribution point.
-     */
-    private function fetchCrl(string $url): ?string
-    {
-        $ch = curl_init($url);
-        if ($ch === false) {
-            throw new \RuntimeException('Could not initialize cURL');
-        }
-
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_TIMEOUT => $this->timeout,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_MAXFILESIZE => $this->maxCrlSize,
-        ]);
-
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        if ($response === false || $httpCode !== 200) {
-            return null;
-        }
-
-        // Check if it's a valid CRL (starts with SEQUENCE tag)
-        if (strlen($response) < 2 || ord($response[0]) !== 0x30) {
-            return null;
-        }
-
-        return $response;
-    }
-
-    /**
-     * Build certificate map for finding issuers.
-     *
-     * @return array<string, Certificate>
-     */
-    private function buildCertificateMap(): array
-    {
-        $map = [];
-        foreach ($this->certificates as $cert) {
-            $map[$cert->getSubjectName()] = $cert;
-        }
-        return $map;
-    }
-
-    /**
-     * Find issuer certificate.
-     *
-     * @param array<string, Certificate> $certMap
-     */
-    private function findIssuer(Certificate $cert, array $certMap): ?Certificate
-    {
-        $issuerName = $cert->getIssuerName();
-        return $certMap[$issuerName] ?? null;
-    }
-
-    /**
-     * Check if OCSP response is valid.
-     */
-    private function isValidOcspResponse(string $response): bool
-    {
-        if (strlen($response) < 10) {
-            return false;
-        }
-
-        // Check for SEQUENCE tag
-        if (ord($response[0]) !== 0x30) {
-            return false;
-        }
-
-        // Basic structure validation
-        return true;
-    }
-
-    /**
-     * Parse OCSP response status.
-     *
-     * @return array{status: int, message: string}|null
-     */
-    private function parseOcspStatus(string $response): ?array
-    {
-        // Simplified parsing - in production, use a proper ASN.1 parser
-        // OCSPResponse contains responseStatus and optional responseBytes
-
-        // For now, assume response is valid if we got it
-        // Real implementation would parse certStatus from SingleResponse
-
-        return [
-            'status' => self::CERT_GOOD,
-            'message' => 'Certificate is valid (OCSP)',
-        ];
-    }
-
-    /**
-     * Check if certificate is revoked in CRL.
-     *
-     * @return array{status: int, message: string}|null
-     */
-    private function checkCrlRevocation(Certificate $cert, string $crl): ?array
-    {
-        // Simplified - real implementation would parse CRL and check serial number
-        // CRL contains TBSCertList with revokedCertificates
-
-        $serialNumber = $cert->getSerialNumber();
-
-        // For now, assume not revoked if CRL was fetched successfully
-        return [
-            'status' => self::CERT_GOOD,
-            'message' => 'Certificate not found in CRL',
-        ];
-    }
-
-    // ASN.1 DER encoding helpers
-
-    /**
-     * Encode OID.
-     */
-    private function encodeOid(string $oid): string
-    {
-        $parts = array_map('intval', explode('.', $oid));
-
-        if (count($parts) < 2) {
-            throw new \InvalidArgumentException('Invalid OID');
-        }
-
-        $bytes = chr($parts[0] * 40 + $parts[1]);
-
-        for ($i = 2; $i < count($parts); $i++) {
-            $bytes .= $this->encodeOidComponent($parts[$i]);
-        }
-
-        return "\x06" . chr(strlen($bytes)) . $bytes;
-    }
-
-    /**
-     * Encode single OID component.
-     */
-    private function encodeOidComponent(int $value): string
-    {
-        if ($value < 128) {
-            return chr($value);
-        }
-
-        $bytes = '';
-        $temp = $value;
-        $first = true;
-
-        while ($temp > 0) {
-            $byte = $temp & 0x7F;
-            if (!$first) {
-                $byte |= 0x80;
-            }
-            $bytes = chr($byte) . $bytes;
-            $temp >>= 7;
-            $first = false;
-        }
-
-        return $bytes;
-    }
-
-    /**
-     * Encode OCTET STRING.
-     */
-    private function encodeOctetString(string $data): string
-    {
-        return "\x04" . $this->encodeLength(strlen($data)) . $data;
-    }
-
-    /**
-     * Wrap content in SEQUENCE.
-     */
-    private function wrapInSequence(string $content): string
-    {
-        return "\x30" . $this->encodeLength(strlen($content)) . $content;
-    }
-
-    /**
-     * Encode ASN.1 length.
-     */
-    private function encodeLength(int $length): string
-    {
-        if ($length < 128) {
-            return chr($length);
-        }
-
-        $bytes = '';
-        $temp = $length;
-
-        while ($temp > 0) {
-            $bytes = chr($temp & 0xFF) . $bytes;
-            $temp >>= 8;
-        }
-
-        return chr(0x80 | strlen($bytes)) . $bytes;
     }
 
     /**
@@ -605,8 +597,10 @@ final class LtvValidator
     public function clear(): self
     {
         $this->certificates = [];
+        $this->trustedCertificates = [];
         $this->ocspResponses = [];
         $this->crls = [];
+        $this->parsedLists = [];
         return $this;
     }
 

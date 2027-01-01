@@ -5,13 +5,21 @@ declare(strict_types=1);
 namespace PdfLib\Content;
 
 use PdfLib\Color\Color;
+use PdfLib\Font\EmbeddableFont;
 use PdfLib\Font\Font;
+use PdfLib\Font\SingleByteEncoding;
+use PdfLib\Font\Type1Font;
+use PdfLib\Font\Utf8;
 
 /**
  * PDF content stream builder.
  *
  * Builds PDF content stream operators for graphics, text, and images.
  * All coordinates use PDF coordinate system (origin at bottom-left).
+ *
+ * Text arguments are UTF-8. They are encoded for the font that setFont()
+ * selected, which must come from registerFont(); for other font names,
+ * WinAnsiEncoding is assumed. Operators added with raw() are not interpreted.
  */
 final class ContentStream
 {
@@ -26,6 +34,12 @@ final class ContentStream
 
     private int $fontIndex = 0;
     private int $imageIndex = 0;
+
+    /** @var array{font: Font|null, fontSize: float, wordSpacing: float} */
+    private array $textState = ['font' => null, 'fontSize' => 0.0, 'wordSpacing' => 0.0];
+
+    /** @var list<array{font: Font|null, fontSize: float, wordSpacing: float}> */
+    private array $savedTextStates = [];
 
     /**
      * Get the content stream string.
@@ -65,14 +79,19 @@ final class ContentStream
 
     /**
      * Register a font and get its resource name.
+     *
+     * Standard fonts are shared by name. Every instance of an embeddable font
+     * has its own name, because each records its own glyphs.
      */
     public function registerFont(Font $font): string
     {
-        $name = $font->getName();
-
-        // Check if already registered
         foreach ($this->fonts as $resourceName => $registeredFont) {
-            if ($registeredFont->getName() === $name) {
+            if (
+                $registeredFont === $font
+                || (!$font instanceof EmbeddableFont
+                    && !$registeredFont instanceof EmbeddableFont
+                    && $registeredFont->getName() === $font->getName())
+            ) {
                 return $resourceName;
             }
         }
@@ -103,6 +122,7 @@ final class ContentStream
     public function saveState(): self
     {
         $this->operations[] = 'q';
+        $this->savedTextStates[] = $this->textState;
         return $this;
     }
 
@@ -112,6 +132,7 @@ final class ContentStream
     public function restoreState(): self
     {
         $this->operations[] = 'Q';
+        $this->textState = array_pop($this->savedTextStates) ?? $this->textState;
         return $this;
     }
 
@@ -120,15 +141,7 @@ final class ContentStream
      */
     public function transform(float $a, float $b, float $c, float $d, float $e, float $f): self
     {
-        $this->operations[] = sprintf(
-            '%.4f %.4f %.4f %.4f %.4f %.4f cm',
-            $a,
-            $b,
-            $c,
-            $d,
-            $e,
-            $f
-        );
+        $this->operations[] = $this->format($a, $b, $c, $d, $e, $f) . ' cm';
         return $this;
     }
 
@@ -164,7 +177,7 @@ final class ContentStream
      */
     public function setLineWidth(float $width): self
     {
-        $this->operations[] = sprintf('%.4f w', $width);
+        $this->operations[] = $this->format($width) . ' w';
         return $this;
     }
 
@@ -193,7 +206,7 @@ final class ContentStream
      */
     public function setMiterLimit(float $limit): self
     {
-        $this->operations[] = sprintf('%.4f M', $limit);
+        $this->operations[] = $this->format($limit) . ' M';
         return $this;
     }
 
@@ -205,11 +218,7 @@ final class ContentStream
      */
     public function setDashPattern(array $pattern, float $phase = 0): self
     {
-        $patternStr = '[' . implode(' ', array_map(
-            fn($v) => sprintf('%.4f', $v),
-            $pattern
-        )) . ']';
-        $this->operations[] = sprintf('%s %.4f d', $patternStr, $phase);
+        $this->operations[] = '[' . $this->format(...array_values($pattern)) . '] ' . $this->format($phase) . ' d';
         return $this;
     }
 
@@ -249,7 +258,7 @@ final class ContentStream
      */
     public function moveTo(float $x, float $y): self
     {
-        $this->operations[] = sprintf('%.4f %.4f m', $x, $y);
+        $this->operations[] = $this->format($x, $y) . ' m';
         return $this;
     }
 
@@ -258,7 +267,7 @@ final class ContentStream
      */
     public function lineTo(float $x, float $y): self
     {
-        $this->operations[] = sprintf('%.4f %.4f l', $x, $y);
+        $this->operations[] = $this->format($x, $y) . ' l';
         return $this;
     }
 
@@ -273,15 +282,7 @@ final class ContentStream
         float $x3,
         float $y3
     ): self {
-        $this->operations[] = sprintf(
-            '%.4f %.4f %.4f %.4f %.4f %.4f c',
-            $x1,
-            $y1,
-            $x2,
-            $y2,
-            $x3,
-            $y3
-        );
+        $this->operations[] = $this->format($x1, $y1, $x2, $y2, $x3, $y3) . ' c';
         return $this;
     }
 
@@ -290,7 +291,7 @@ final class ContentStream
      */
     public function curveToV(float $x2, float $y2, float $x3, float $y3): self
     {
-        $this->operations[] = sprintf('%.4f %.4f %.4f %.4f v', $x2, $y2, $x3, $y3);
+        $this->operations[] = $this->format($x2, $y2, $x3, $y3) . ' v';
         return $this;
     }
 
@@ -299,7 +300,7 @@ final class ContentStream
      */
     public function curveToY(float $x1, float $y1, float $x3, float $y3): self
     {
-        $this->operations[] = sprintf('%.4f %.4f %.4f %.4f y', $x1, $y1, $x3, $y3);
+        $this->operations[] = $this->format($x1, $y1, $x3, $y3) . ' y';
         return $this;
     }
 
@@ -317,7 +318,7 @@ final class ContentStream
      */
     public function rectangle(float $x, float $y, float $width, float $height): self
     {
-        $this->operations[] = sprintf('%.4f %.4f %.4f %.4f re', $x, $y, $width, $height);
+        $this->operations[] = $this->format($x, $y, $width, $height) . ' re';
         return $this;
     }
 
@@ -440,7 +441,9 @@ final class ContentStream
      */
     public function setFont(string $fontName, float $size): self
     {
-        $this->operations[] = sprintf('/%s %.4f Tf', $fontName, $size);
+        $this->operations[] = $this->formatName($fontName) . ' ' . $this->format($size) . ' Tf';
+        $this->textState['font'] = $this->fonts[$fontName] ?? null;
+        $this->textState['fontSize'] = $size;
         return $this;
     }
 
@@ -449,15 +452,7 @@ final class ContentStream
      */
     public function setTextMatrix(float $a, float $b, float $c, float $d, float $e, float $f): self
     {
-        $this->operations[] = sprintf(
-            '%.4f %.4f %.4f %.4f %.4f %.4f Tm',
-            $a,
-            $b,
-            $c,
-            $d,
-            $e,
-            $f
-        );
+        $this->operations[] = $this->format($a, $b, $c, $d, $e, $f) . ' Tm';
         return $this;
     }
 
@@ -466,7 +461,7 @@ final class ContentStream
      */
     public function moveTextPosition(float $tx, float $ty): self
     {
-        $this->operations[] = sprintf('%.4f %.4f Td', $tx, $ty);
+        $this->operations[] = $this->format($tx, $ty) . ' Td';
         return $this;
     }
 
@@ -475,7 +470,7 @@ final class ContentStream
      */
     public function moveTextPositionWithLeading(float $tx, float $ty): self
     {
-        $this->operations[] = sprintf('%.4f %.4f TD', $tx, $ty);
+        $this->operations[] = $this->format($tx, $ty) . ' TD';
         return $this;
     }
 
@@ -493,16 +488,20 @@ final class ContentStream
      */
     public function setCharacterSpacing(float $spacing): self
     {
-        $this->operations[] = sprintf('%.4f Tc', $spacing);
+        $this->operations[] = $this->format($spacing) . ' Tc';
         return $this;
     }
 
     /**
      * Set word spacing (Tw).
+     *
+     * The operator has no effect on fonts with two-byte codes, so text in an
+     * embeddable font is spaced with TJ adjustments instead.
      */
     public function setWordSpacing(float $spacing): self
     {
-        $this->operations[] = sprintf('%.4f Tw', $spacing);
+        $this->operations[] = $this->format($spacing) . ' Tw';
+        $this->textState['wordSpacing'] = $spacing;
         return $this;
     }
 
@@ -511,7 +510,7 @@ final class ContentStream
      */
     public function setHorizontalScaling(float $scale): self
     {
-        $this->operations[] = sprintf('%.4f Tz', $scale);
+        $this->operations[] = $this->format($scale) . ' Tz';
         return $this;
     }
 
@@ -520,7 +519,7 @@ final class ContentStream
      */
     public function setTextLeading(float $leading): self
     {
-        $this->operations[] = sprintf('%.4f TL', $leading);
+        $this->operations[] = $this->format($leading) . ' TL';
         return $this;
     }
 
@@ -529,7 +528,7 @@ final class ContentStream
      */
     public function setTextRise(float $rise): self
     {
-        $this->operations[] = sprintf('%.4f Ts', $rise);
+        $this->operations[] = $this->format($rise) . ' Ts';
         return $this;
     }
 
@@ -545,28 +544,36 @@ final class ContentStream
 
     /**
      * Show text string (Tj).
+     *
+     * @param string $text UTF-8 text
+     *
+     * @throws \InvalidArgumentException if the text is not valid UTF-8
      */
     public function showText(string $text): self
     {
-        $escaped = $this->escapeString($text);
-        $this->operations[] = "($escaped) Tj";
+        $this->operations[] = $this->needsWordSpacing($text)
+            ? '[' . $this->encodeWords($text) . '] TJ'
+            : $this->encodeText($text) . ' Tj';
         return $this;
     }
 
     /**
      * Show text with individual character positioning (TJ).
      *
-     * @param array<int, string|float> $array Array of strings and position adjustments
+     * @param array<int, string|int|float> $array UTF-8 strings and position
+     *                                            adjustments in 1/1000 em
+     *
+     * @throws \InvalidArgumentException if a string is not valid UTF-8
      */
     public function showTextWithPositioning(array $array): self
     {
         $parts = [];
         foreach ($array as $item) {
-            if (is_string($item)) {
-                $parts[] = '(' . $this->escapeString($item) . ')';
-            } else {
-                $parts[] = sprintf('%.4f', $item);
-            }
+            $parts[] = match (true) {
+                !is_string($item) => $this->format($item),
+                $this->needsWordSpacing($item) => $this->encodeWords($item),
+                default => $this->encodeText($item),
+            };
         }
         $this->operations[] = '[' . implode(' ', $parts) . '] TJ';
         return $this;
@@ -574,11 +581,18 @@ final class ContentStream
 
     /**
      * Show text on next line (').
+     *
+     * @param string $text UTF-8 text
+     *
+     * @throws \InvalidArgumentException if the text is not valid UTF-8
      */
     public function showTextOnNextLine(string $text): self
     {
-        $escaped = $this->escapeString($text);
-        $this->operations[] = "($escaped) '";
+        if ($this->needsWordSpacing($text)) {
+            return $this->nextLine()->showText($text);
+        }
+
+        $this->operations[] = $this->encodeText($text) . " '";
         return $this;
     }
 
@@ -589,7 +603,7 @@ final class ContentStream
      */
     public function drawXObject(string $name): self
     {
-        $this->operations[] = "/$name Do";
+        $this->operations[] = $this->formatName($name) . ' Do';
         return $this;
     }
 
@@ -677,6 +691,77 @@ final class ContentStream
     {
         $this->operations[] = $content;
         return $this;
+    }
+
+    /**
+     * Encode text for the current font, as a PDF string with delimiters.
+     */
+    private function encodeText(string $text): string
+    {
+        $font = $this->textState['font'];
+        if ($font instanceof EmbeddableFont) {
+            return '<' . bin2hex($font->encodeText($text)) . '>';
+        }
+
+        $encoded = $font instanceof Type1Font
+            ? $font->encodeText($text)
+            : SingleByteEncoding::winAnsi()->encode($text);
+
+        return '(' . $this->escapeString($encoded) . ')';
+    }
+
+    private function needsWordSpacing(string $text): bool
+    {
+        return $this->textState['font'] instanceof EmbeddableFont
+            && $this->textState['wordSpacing'] !== 0.0
+            && $this->textState['fontSize'] !== 0.0
+            && str_contains(Utf8::normalize($text), ' ');
+    }
+
+    /**
+     * Encode text as elements of a TJ array with word spacing after each space.
+     */
+    private function encodeWords(string $text): string
+    {
+        $words = explode(' ', Utf8::normalize($text));
+        $last = (string) array_pop($words);
+        $adjustment = $this->format(-1000 * $this->textState['wordSpacing'] / $this->textState['fontSize']);
+
+        $parts = [];
+        foreach ($words as $word) {
+            $parts[] = $this->encodeText("$word ");
+            $parts[] = $adjustment;
+        }
+        if ($last !== '') {
+            $parts[] = $this->encodeText($last);
+        }
+
+        return implode(' ', $parts);
+    }
+
+    /**
+     * Format numbers independently of the locale, separated by spaces.
+     */
+    private function format(int|float ...$numbers): string
+    {
+        $formatted = [];
+        foreach ($numbers as $number) {
+            if (!is_finite($number)) {
+                throw new \InvalidArgumentException('Content streams cannot contain infinite numbers or NaN');
+            }
+            $formatted[] = sprintf('%.4F', $number);
+        }
+
+        return implode(' ', $formatted);
+    }
+
+    private function formatName(string $name): string
+    {
+        return '/' . preg_replace_callback(
+            '~[^!-\~]|[#%()/<>\[\]{}]~',
+            static fn(array $match): string => sprintf('#%02X', ord($match[0])),
+            $name,
+        );
     }
 
     /**

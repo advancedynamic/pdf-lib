@@ -88,11 +88,11 @@ final class ListBoxField extends FormField
         foreach ($this->options as $option) {
             if ($option['value'] !== $option['display']) {
                 $optArray->push(PdfArray::fromValues([
-                    PdfString::literal($option['value']),
-                    PdfString::literal($option['display']),
+                    TextString::encode($option['value']),
+                    TextString::encode($option['display']),
                 ]));
             } else {
-                $optArray->push(PdfString::literal($option['value']));
+                $optArray->push(TextString::encode($option['value']));
             }
         }
         $dict->set('Opt', $optArray);
@@ -163,11 +163,11 @@ final class ListBoxField extends FormField
             return null;
         }
         if (count($this->selectedValues) === 1) {
-            return PdfString::literal($this->selectedValues[0]);
+            return TextString::encode($this->selectedValues[0]);
         }
         return PdfArray::fromValues(
             array_map(
-                static fn(string $v): PdfString => PdfString::literal($v),
+                static fn(string $v): PdfString => TextString::encode($v),
                 $this->selectedValues
             )
         );
@@ -347,6 +347,14 @@ final class ListBoxField extends FormField
     }
 
     /**
+     * Get font name.
+     */
+    public function getFontName(): string
+    {
+        return $this->fontName;
+    }
+
+    /**
      * Set font.
      */
     public function setFont(string $fontName, float $fontSize): static
@@ -373,7 +381,7 @@ final class ListBoxField extends FormField
         $da = '';
         if ($this->textColor !== null) {
             $da .= sprintf(
-                '%.3f %.3f %.3f rg ',
+                '%.3F %.3F %.3F rg ',
                 $this->textColor[0],
                 $this->textColor[1],
                 $this->textColor[2]
@@ -381,7 +389,7 @@ final class ListBoxField extends FormField
         } else {
             $da .= '0 g ';
         }
-        $da .= sprintf('/%s %.1f Tf', $this->fontName, $this->fontSize);
+        $da .= sprintf('/%s %.1F Tf', $this->fontName, $this->fontSize);
         return $da;
     }
 
@@ -394,24 +402,24 @@ final class ListBoxField extends FormField
         // Background
         if ($this->backgroundColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f rg ',
+                '%.3F %.3F %.3F rg ',
                 $this->backgroundColor[0],
                 $this->backgroundColor[1],
                 $this->backgroundColor[2]
             );
-            $content .= sprintf('0 0 %.4f %.4f re f ', $width, $height);
+            $content .= sprintf('0 0 %.4F %.4F re f ', $width, $height);
         }
 
         // Border
         if ($this->borderColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f RG ',
+                '%.3F %.3F %.3F RG ',
                 $this->borderColor[0],
                 $this->borderColor[1],
                 $this->borderColor[2]
             );
-            $content .= sprintf('%.4f w ', $this->borderWidth);
-            $content .= sprintf('0 0 %.4f %.4f re S ', $width, $height);
+            $content .= sprintf('%.4F w ', $this->borderWidth);
+            $content .= sprintf('0 0 %.4F %.4F re S ', $width, $height);
         }
 
         // Draw visible options
@@ -426,7 +434,7 @@ final class ListBoxField extends FormField
                 // Highlight background
                 $content .= '0.8 0.9 1 rg ';
                 $content .= sprintf(
-                    '2 %.4f %.4f %.4f re f ',
+                    '2 %.4F %.4F %.4F re f ',
                     $yOffset - 1,
                     $width - 4,
                     $lineHeight
@@ -436,7 +444,7 @@ final class ListBoxField extends FormField
             // Text
             if ($this->textColor !== null) {
                 $content .= sprintf(
-                    '%.3f %.3f %.3f rg ',
+                    '%.3F %.3F %.3F rg ',
                     $this->textColor[0],
                     $this->textColor[1],
                     $this->textColor[2]
@@ -446,8 +454,8 @@ final class ListBoxField extends FormField
             }
 
             $content .= 'BT ';
-            $content .= sprintf('/%s %.1f Tf ', $this->fontName, $this->fontSize);
-            $content .= sprintf('4 %.4f Td ', $yOffset + 2);
+            $content .= sprintf('/%s %.1F Tf ', $this->fontName, $this->fontSize);
+            $content .= sprintf('4 %.4F Td ', $yOffset + 2);
             $content .= sprintf('(%s) Tj ', $this->escapeText($option['display']));
             $content .= 'ET ';
 

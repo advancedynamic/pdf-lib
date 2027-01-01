@@ -97,7 +97,7 @@ abstract class PdfObject
             "%d %d obj\n%s\nendobj",
             $this->objectNumber,
             $this->generationNumber,
-            $this->toPdfString()
+            $this->toPdfString(),
         );
     }
 }

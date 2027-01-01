@@ -22,7 +22,19 @@ final class Image
     private string $data;
     private string $filter;
     private ?string $softMask = null;
+    private int $softMaskBits = 8;
+
+    /** @var list<int>|null */
     private ?array $decode = null;
+
+    private const MAX_DIMENSION = 65535;
+    private const MAX_PIXELS = 100_000_000;
+
+    private const COMPONENTS = [
+        self::COLORSPACE_GRAY => 1,
+        self::COLORSPACE_RGB => 3,
+        self::COLORSPACE_CMYK => 4,
+    ];
 
     public const COLORSPACE_GRAY = 'DeviceGray';
     public const COLORSPACE_RGB = 'DeviceRGB';
@@ -51,6 +63,11 @@ final class Image
 
     /**
      * Create an image from raw pixel data.
+     *
+     * Each row starts at a full byte.
+     *
+     * @throws \InvalidArgumentException if the amount of data does not match
+     *                                   the dimensions
      */
     public static function fromRawData(
         string $data,
@@ -59,11 +76,29 @@ final class Image
         string $colorSpace = self::COLORSPACE_RGB,
         int $bitsPerComponent = 8
     ): self {
+        self::checkDimensions($width, $height);
+        if (!isset(self::COMPONENTS[$colorSpace])) {
+            throw new \InvalidArgumentException("Unsupported color space: $colorSpace");
+        }
+        if (!in_array($bitsPerComponent, [1, 2, 4, 8, 16], true)) {
+            throw new \InvalidArgumentException("Unsupported bits per component: $bitsPerComponent");
+        }
+
+        $expected = intdiv($width * self::COMPONENTS[$colorSpace] * $bitsPerComponent + 7, 8) * $height;
+        if (strlen($data) !== $expected) {
+            throw new \InvalidArgumentException(
+                "Image data has " . strlen($data) . " bytes, but its dimensions require $expected",
+            );
+        }
+
         return new self($width, $height, $bitsPerComponent, $colorSpace, $data, self::FILTER_NONE);
     }
 
     /**
      * Create an image from JPEG data (already compressed).
+     *
+     * @throws \InvalidArgumentException if the header is damaged or the kind of
+     *                                   JPEG is not supported by PDF
      */
     public static function fromJpegData(string $jpegData): self
     {
@@ -78,8 +113,8 @@ final class Image
             self::FILTER_DCT
         );
 
-        // CMYK JPEGs may need decode array
-        if ($info['colorSpace'] === self::COLORSPACE_CMYK) {
+        // Adobe applications store CMYK values inverted
+        if ($info['colorSpace'] === self::COLORSPACE_CMYK && $info['isAdobe']) {
             $image->decode = [1, 0, 1, 0, 1, 0, 1, 0];
         }
 
@@ -88,25 +123,45 @@ final class Image
 
     /**
      * Create an image from PNG data.
+     *
+     * Palettes are resolved to RGB, transparency becomes a soft mask.
+     *
+     * @throws \InvalidArgumentException if the data is damaged or interlaced
      */
     public static function fromPngData(string $pngData): self
     {
-        $info = self::parsePngHeader($pngData);
+        $decoder = new PngDecoder($pngData);
+        $samples = $decoder->decode();
 
         $image = new self(
-            $info['width'],
-            $info['height'],
-            $info['bitsPerComponent'],
-            $info['colorSpace'],
-            $info['data'],
+            $decoder->getWidth(),
+            $decoder->getHeight(),
+            $decoder->getBitsPerComponent(),
+            $decoder->getColorSpace(),
+            $samples['colors'],
             self::FILTER_FLATE
         );
-
-        if (isset($info['softMask'])) {
-            $image->softMask = $info['softMask'];
-        }
+        $image->softMask = $samples['alpha'];
+        $image->softMaskBits = $decoder->getAlphaBits();
 
         return $image;
+    }
+
+    /**
+     * Reject dimensions that are empty or not reasonable to process.
+     *
+     * @internal
+     *
+     * @throws \InvalidArgumentException
+     */
+    public static function checkDimensions(int $width, int $height): void
+    {
+        if ($width < 1 || $height < 1) {
+            throw new \InvalidArgumentException("Invalid image dimensions: $width x $height");
+        }
+        if ($width > self::MAX_DIMENSION || $height > self::MAX_DIMENSION || $width * $height > self::MAX_PIXELS) {
+            throw new \InvalidArgumentException("Image is too large: $width x $height");
+        }
     }
 
     // Getters
@@ -214,7 +269,7 @@ final class Image
         $dict->set('Subtype', PdfName::create('Image'));
         $dict->set('Width', PdfNumber::int($this->width));
         $dict->set('Height', PdfNumber::int($this->height));
-        $dict->set('BitsPerComponent', PdfNumber::int($this->bitsPerComponent));
+        $dict->set('BitsPerComponent', PdfNumber::int($this->softMaskBits));
         $dict->set('ColorSpace', PdfName::create('DeviceGray'));
         $dict->set('Filter', PdfName::create(self::FILTER_FLATE));
 
@@ -224,314 +279,90 @@ final class Image
     /**
      * Parse JPEG header to extract image information.
      *
-     * @return array{width: int, height: int, bitsPerComponent: int, colorSpace: string}
+     * @return array{width: int, height: int, bitsPerComponent: int, colorSpace: string, isAdobe: bool}
      */
     private static function parseJpegHeader(string $data): array
     {
-        if (substr($data, 0, 2) !== "\xFF\xD8") {
+        if (!str_starts_with($data, "\xFF\xD8")) {
             throw new \InvalidArgumentException('Invalid JPEG data');
         }
 
-        $pos = 2;
-        $len = strlen($data);
+        $position = 2;
+        $length = strlen($data);
+        $isAdobe = false;
 
-        while ($pos < $len) {
-            if (ord($data[$pos]) !== 0xFF) {
+        while ($position + 4 <= $length) {
+            if ($data[$position] !== "\xFF") {
                 throw new \InvalidArgumentException('Invalid JPEG marker');
             }
-
-            $marker = ord($data[$pos + 1]);
-            $pos += 2;
-
-            // Start of Frame markers (SOF0-SOF15, except SOF4, SOF8, SOF12)
-            if (($marker >= 0xC0 && $marker <= 0xC3) || ($marker >= 0xC5 && $marker <= 0xC7) ||
-                ($marker >= 0xC9 && $marker <= 0xCB) || ($marker >= 0xCD && $marker <= 0xCF)) {
-
-                $bitsPerComponent = ord($data[$pos + 2]);
-                $height = (ord($data[$pos + 3]) << 8) | ord($data[$pos + 4]);
-                $width = (ord($data[$pos + 5]) << 8) | ord($data[$pos + 6]);
-                $components = ord($data[$pos + 7]);
-
-                $colorSpace = match ($components) {
-                    1 => self::COLORSPACE_GRAY,
-                    3 => self::COLORSPACE_RGB,
-                    4 => self::COLORSPACE_CMYK,
-                    default => throw new \InvalidArgumentException("Unsupported JPEG components: $components"),
-                };
-
-                return [
-                    'width' => $width,
-                    'height' => $height,
-                    'bitsPerComponent' => $bitsPerComponent,
-                    'colorSpace' => $colorSpace,
-                ];
-            }
-
-            // Skip marker
-            if ($marker === 0xD8 || $marker === 0xD9 || ($marker >= 0xD0 && $marker <= 0xD7)) {
+            // Markers may be preceded by any number of fill bytes
+            if ($data[$position + 1] === "\xFF") {
+                $position++;
                 continue;
             }
 
-            // Read segment length
-            $segmentLength = (ord($data[$pos]) << 8) | ord($data[$pos + 1]);
-            $pos += $segmentLength;
+            $marker = ord($data[$position + 1]);
+            $position += 2;
+            if ($marker === 0x01 || ($marker >= 0xD0 && $marker <= 0xD8)) {
+                continue;
+            }
+            if ($marker === 0xD9 || $marker === 0xDA) {
+                break; // End of image or start of pixel data
+            }
+
+            $segmentLength = (ord($data[$position]) << 8) | ord($data[$position + 1]);
+            if ($segmentLength < 2 || $segmentLength > $length - $position) {
+                throw new \InvalidArgumentException('JPEG segment exceeds the data');
+            }
+            $segment = substr($data, $position + 2, $segmentLength - 2);
+            $position += $segmentLength;
+
+            if ($marker === 0xEE && str_starts_with($segment, 'Adobe')) {
+                $isAdobe = true;
+            }
+
+            // Start of frame (0xC4, 0xC8 and 0xCC have other meanings)
+            if ($marker >= 0xC0 && $marker <= 0xCF && !in_array($marker, [0xC4, 0xC8, 0xCC], true)) {
+                return self::parseJpegFrame($marker, $segment) + ['isAdobe' => $isAdobe];
+            }
         }
 
         throw new \InvalidArgumentException('Could not parse JPEG header');
     }
 
     /**
-     * Parse PNG header and extract image data.
-     *
-     * @return array{width: int, height: int, bitsPerComponent: int, colorSpace: string, data: string, softMask?: string}
+     * @return array{width: int, height: int, bitsPerComponent: int, colorSpace: string}
      */
-    private static function parsePngHeader(string $data): array
+    private static function parseJpegFrame(int $marker, string $segment): array
     {
-        // Check PNG signature
-        if (substr($data, 0, 8) !== "\x89PNG\r\n\x1a\n") {
-            throw new \InvalidArgumentException('Invalid PNG data');
+        if ($marker > 0xC2) {
+            throw new \InvalidArgumentException('Lossless and arithmetic JPEG data is not supported');
+        }
+        if (strlen($segment) < 6 || strlen($segment) < 6 + 3 * ord($segment[5])) {
+            throw new \InvalidArgumentException('JPEG frame header is truncated');
         }
 
-        $pos = 8;
-        $len = strlen($data);
-
-        $width = 0;
-        $height = 0;
-        $bitDepth = 0;
-        $colorType = 0;
-        $compression = 0;
-        $filter = 0;
-        $interlace = 0;
-        $idatChunks = [];
-        $palette = null;
-        $transparency = null;
-
-        while ($pos < $len) {
-            $chunkLength = unpack('N', substr($data, $pos, 4))[1];
-            $chunkType = substr($data, $pos + 4, 4);
-            $chunkData = substr($data, $pos + 8, $chunkLength);
-            $pos += 12 + $chunkLength; // length + type + data + CRC
-
-            switch ($chunkType) {
-                case 'IHDR':
-                    $width = unpack('N', substr($chunkData, 0, 4))[1];
-                    $height = unpack('N', substr($chunkData, 4, 4))[1];
-                    $bitDepth = ord($chunkData[8]);
-                    $colorType = ord($chunkData[9]);
-                    $compression = ord($chunkData[10]);
-                    $filter = ord($chunkData[11]);
-                    $interlace = ord($chunkData[12]);
-                    break;
-
-                case 'PLTE':
-                    $palette = $chunkData;
-                    break;
-
-                case 'tRNS':
-                    $transparency = $chunkData;
-                    break;
-
-                case 'IDAT':
-                    $idatChunks[] = $chunkData;
-                    break;
-
-                case 'IEND':
-                    break 2;
-            }
+        $bitsPerComponent = ord($segment[0]);
+        if ($bitsPerComponent !== 8) {
+            throw new \InvalidArgumentException("Unsupported JPEG precision: $bitsPerComponent bits");
         }
 
-        if ($interlace !== 0) {
-            throw new \InvalidArgumentException('Interlaced PNGs are not supported');
-        }
+        $height = (ord($segment[1]) << 8) | ord($segment[2]);
+        $width = (ord($segment[3]) << 8) | ord($segment[4]);
+        self::checkDimensions($width, $height);
 
-        // Decompress image data
-        $compressedData = implode('', $idatChunks);
-        $rawData = @gzuncompress($compressedData);
+        $components = ord($segment[5]);
 
-        if ($rawData === false) {
-            // Try inflate for raw deflate data
-            $rawData = @gzinflate($compressedData);
-            if ($rawData === false) {
-                throw new \InvalidArgumentException('Could not decompress PNG data');
-            }
-        }
-
-        // Decode filters and convert to PDF format
-        $result = self::decodePngData(
-            $rawData,
-            $width,
-            $height,
-            $bitDepth,
-            $colorType,
-            $palette,
-            $transparency
-        );
-
-        return $result;
-    }
-
-    /**
-     * Decode PNG filtered data.
-     *
-     * @return array{width: int, height: int, bitsPerComponent: int, colorSpace: string, data: string, softMask?: string}
-     */
-    private static function decodePngData(
-        string $rawData,
-        int $width,
-        int $height,
-        int $bitDepth,
-        int $colorType,
-        ?string $palette,
-        ?string $transparency
-    ): array {
-        // Calculate bytes per pixel and row
-        $channels = match ($colorType) {
-            0 => 1, // Grayscale
-            2 => 3, // RGB
-            3 => 1, // Indexed
-            4 => 2, // Grayscale + Alpha
-            6 => 4, // RGBA
-            default => throw new \InvalidArgumentException("Unsupported PNG color type: $colorType"),
-        };
-
-        $bitsPerPixel = $channels * $bitDepth;
-        $bytesPerPixel = (int) ceil($bitsPerPixel / 8);
-        $bytesPerRow = (int) ceil($width * $bitsPerPixel / 8);
-
-        // Remove filter bytes and decode
-        $decodedData = '';
-        $alphaData = '';
-        $prevRow = str_repeat("\x00", $bytesPerRow);
-        $pos = 0;
-
-        for ($y = 0; $y < $height; $y++) {
-            $filterType = ord($rawData[$pos]);
-            $row = substr($rawData, $pos + 1, $bytesPerRow);
-            $pos += 1 + $bytesPerRow;
-
-            // Apply filter
-            $row = self::applyPngFilter($filterType, $row, $prevRow, $bytesPerPixel);
-            $prevRow = $row;
-
-            // Extract pixel data based on color type
-            switch ($colorType) {
-                case 0: // Grayscale
-                case 2: // RGB
-                case 3: // Indexed
-                    $decodedData .= $row;
-                    break;
-
-                case 4: // Grayscale + Alpha
-                    for ($x = 0; $x < $width; $x++) {
-                        $offset = $x * 2;
-                        $decodedData .= $row[$offset];
-                        $alphaData .= $row[$offset + 1];
-                    }
-                    break;
-
-                case 6: // RGBA
-                    for ($x = 0; $x < $width; $x++) {
-                        $offset = $x * 4;
-                        $decodedData .= substr($row, $offset, 3);
-                        $alphaData .= $row[$offset + 3];
-                    }
-                    break;
-            }
-        }
-
-        // Determine color space
-        $colorSpace = match ($colorType) {
-            0, 4 => self::COLORSPACE_GRAY,
-            2, 6 => self::COLORSPACE_RGB,
-            3 => self::COLORSPACE_RGB, // Indexed will be expanded
-            default => self::COLORSPACE_RGB,
-        };
-
-        // Expand indexed color
-        if ($colorType === 3 && $palette !== null) {
-            $expandedData = '';
-            $len = strlen($decodedData);
-            for ($i = 0; $i < $len; $i++) {
-                $index = ord($decodedData[$i]) * 3;
-                $expandedData .= substr($palette, $index, 3);
-            }
-            $decodedData = $expandedData;
-        }
-
-        // Compress for PDF
-        $compressedData = gzcompress($decodedData, 6);
-        if ($compressedData === false) {
-            $compressedData = $decodedData;
-        }
-
-        $result = [
+        return [
             'width' => $width,
             'height' => $height,
-            'bitsPerComponent' => $bitDepth,
-            'colorSpace' => $colorSpace,
-            'data' => $compressedData,
+            'bitsPerComponent' => $bitsPerComponent,
+            'colorSpace' => match ($components) {
+                1 => self::COLORSPACE_GRAY,
+                3 => self::COLORSPACE_RGB,
+                4 => self::COLORSPACE_CMYK,
+                default => throw new \InvalidArgumentException("Unsupported JPEG components: $components"),
+            },
         ];
-
-        // Add soft mask if alpha channel exists
-        if ($alphaData !== '') {
-            $compressedAlpha = gzcompress($alphaData, 6);
-            if ($compressedAlpha !== false) {
-                $result['softMask'] = $compressedAlpha;
-            }
-        }
-
-        return $result;
-    }
-
-    /**
-     * Apply PNG filter to a row.
-     */
-    private static function applyPngFilter(
-        int $filterType,
-        string $row,
-        string $prevRow,
-        int $bytesPerPixel
-    ): string {
-        $len = strlen($row);
-        $result = '';
-
-        for ($i = 0; $i < $len; $i++) {
-            $x = ord($row[$i]);
-            $a = $i >= $bytesPerPixel ? ord($result[$i - $bytesPerPixel]) : 0;
-            $b = ord($prevRow[$i]);
-            $c = $i >= $bytesPerPixel ? ord($prevRow[$i - $bytesPerPixel]) : 0;
-
-            $value = match ($filterType) {
-                0 => $x, // None
-                1 => $x + $a, // Sub
-                2 => $x + $b, // Up
-                3 => $x + (int) floor(($a + $b) / 2), // Average
-                4 => $x + self::paethPredictor($a, $b, $c), // Paeth
-                default => $x,
-            };
-
-            $result .= chr($value & 0xFF);
-        }
-
-        return $result;
-    }
-
-    /**
-     * Paeth predictor function for PNG filtering.
-     */
-    private static function paethPredictor(int $a, int $b, int $c): int
-    {
-        $p = $a + $b - $c;
-        $pa = abs($p - $a);
-        $pb = abs($p - $b);
-        $pc = abs($p - $c);
-
-        if ($pa <= $pb && $pa <= $pc) {
-            return $a;
-        }
-        if ($pb <= $pc) {
-            return $b;
-        }
-        return $c;
     }
 }

@@ -74,6 +74,22 @@ final class FontFactory
     }
 
     /**
+     * Load a TrueType font (.ttf) that will be embedded in the document.
+     *
+     * @param bool $ignoreEmbeddingRestrictions Accept a font whose license bits
+     *                                          (OS/2 fsType) forbid embedding.
+     *                                          Only for a font that you have a
+     *                                          separate permission to embed.
+     *
+     * @throws FontException if the file cannot be read, is not a supported font
+     *                       or must not be embedded
+     */
+    public static function fromFile(string $path, bool $ignoreEmbeddingRestrictions = false): EmbeddableFont
+    {
+        return TrueTypeFont::fromFile($path, $ignoreEmbeddingRestrictions);
+    }
+
+    /**
      * Get a standard Type 1 font.
      */
     public static function standard(string $name): Type1Font

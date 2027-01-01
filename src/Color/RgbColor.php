@@ -41,7 +41,7 @@ final class RgbColor implements Color
             $hex = $hex[0] . $hex[0] . $hex[1] . $hex[1] . $hex[2] . $hex[2];
         }
 
-        if (strlen($hex) !== 6) {
+        if (strlen($hex) !== 6 || !ctype_xdigit($hex)) {
             throw new \InvalidArgumentException("Invalid hex color: $hex");
         }
 
@@ -189,7 +189,7 @@ final class RgbColor implements Color
     public function getStrokeOperator(): string
     {
         return sprintf(
-            '%.4f %.4f %.4f RG',
+            '%.4F %.4F %.4F RG',
             $this->red,
             $this->green,
             $this->blue
@@ -199,7 +199,7 @@ final class RgbColor implements Color
     public function getFillOperator(): string
     {
         return sprintf(
-            '%.4f %.4f %.4f rg',
+            '%.4F %.4F %.4F rg',
             $this->red,
             $this->green,
             $this->blue

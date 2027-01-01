@@ -5,12 +5,19 @@ declare(strict_types=1);
 namespace PdfLib\Import\Xlsx;
 
 use PdfLib\Document\PdfDocument;
-use PdfLib\Page\Page;
+use PdfLib\Font\Font;
+use PdfLib\Html\ConversionException;
+use PdfLib\Html\FontResolver;
+use PdfLib\Html\LayoutElement;
+use PdfLib\Html\LayoutEngine;
+use PdfLib\Html\LayoutPage;
+use PdfLib\Html\LayoutRenderer;
+use PdfLib\Html\LineBreaker;
+use PdfLib\Html\TextLine;
+use PdfLib\Html\TextRun;
+use PdfLib\Import\OfficeLimits;
+use PdfLib\Import\OfficePackage;
 use PdfLib\Page\PageSize;
-use ZipArchive;
-use DOMDocument;
-use DOMXPath;
-use DOMElement;
 
 /**
  * XLSX to PDF Converter.
@@ -18,9 +25,21 @@ use DOMElement;
  * Converts Microsoft Excel XLSX files to PDF format using pure PHP.
  * XLSX files are ZIP archives containing XML files following the
  * SpreadsheetML specification.
+ *
+ * Values are converted, not the formatting. Dates, times and percentages are
+ * recognized. Text wraps in its column, and sheets that are too wide continue on
+ * further pages. Longer runs of empty rows and columns are left out. Merged
+ * cells, charts and pictures are not supported. Files that exceed OfficeLimits
+ * or contain a DOCTYPE are refused.
  */
 class XlsxToPdfConverter
 {
+    private const MAX_EMPTY_ROWS = 20;
+    private const MAX_EMPTY_COLUMNS = 3;
+    private const MAX_COLUMN_WIDTH = 200.0;
+    private const PADDING = 3.0;
+    private const GRAY = [0.5, 0.5, 0.5];
+
     private PageSize $pageSize;
     private float $marginTop = 50;
     private float $marginRight = 50;
@@ -36,9 +55,17 @@ class XlsxToPdfConverter
     /** @var array<int> Sheets to convert (empty = all, 1-based) */
     private array $sheets = [];
 
+    private FontResolver $fonts;
+    private OfficeLimits $limits;
+
+    /** @var list<string> */
+    private array $warnings = [];
+
     public function __construct()
     {
         $this->pageSize = PageSize::a4();
+        $this->fonts = new FontResolver();
+        $this->limits = new OfficeLimits();
     }
 
     /**
@@ -63,71 +90,23 @@ class XlsxToPdfConverter
      */
     public function convertToString(string $xlsxPath): string
     {
-        $pdf = $this->toPdfDocument($xlsxPath);
-        $tempFile = tempnam(sys_get_temp_dir(), 'pdf_');
-        if ($tempFile === false) {
-            throw new \RuntimeException('Could not create temp file');
-        }
-        $pdf->save($tempFile);
-        $content = file_get_contents($tempFile);
-        unlink($tempFile);
-
-        if ($content === false) {
-            throw new \RuntimeException('Could not read temp file');
-        }
-
-        return $content;
+        return $this->toPdfDocument($xlsxPath)->render();
     }
 
     /**
      * Convert XLSX file to PdfDocument object.
+     *
+     * @throws ConversionException If the file is not valid or exceeds a limit
      */
     public function toPdfDocument(string $xlsxPath): PdfDocument
     {
-        if (!file_exists($xlsxPath)) {
-            throw new \InvalidArgumentException("XLSX file not found: $xlsxPath");
+        $reader = new XlsxReader(OfficePackage::open($xlsxPath, 'XLSX', $this->limits), $this->limits);
+        $sheets = $reader->read($this->sheets);
+        if ($sheets === [] && $this->sheets !== []) {
+            throw new \InvalidArgumentException('The workbook has none of the selected sheets');
         }
 
-        $zip = new ZipArchive();
-        if ($zip->open($xlsxPath) !== true) {
-            throw new \RuntimeException("Could not open XLSX file: $xlsxPath");
-        }
-
-        // Read shared strings
-        $sharedStringsXml = $zip->getFromName('xl/sharedStrings.xml');
-        $sharedStrings = $sharedStringsXml ? $this->parseSharedStrings($sharedStringsXml) : [];
-
-        // Read workbook to get sheet names
-        $workbookXml = $zip->getFromName('xl/workbook.xml');
-        if ($workbookXml === false) {
-            $zip->close();
-            throw new \RuntimeException("Invalid XLSX file: missing workbook.xml");
-        }
-
-        $sheetInfo = $this->parseWorkbook($workbookXml);
-
-        // Parse each sheet
-        $allSheets = [];
-        foreach ($sheetInfo as $index => $info) {
-            $sheetNum = $index + 1;
-
-            // Skip if specific sheets are requested and this isn't one
-            if (!empty($this->sheets) && !in_array($sheetNum, $this->sheets, true)) {
-                continue;
-            }
-
-            $sheetXml = $zip->getFromName("xl/worksheets/sheet{$sheetNum}.xml");
-            if ($sheetXml !== false) {
-                $allSheets[] = [
-                    'name' => $info['name'],
-                    'data' => $this->parseSheet($sheetXml, $sharedStrings),
-                ];
-            }
-        }
-
-        $zip->close();
-
-        return $this->renderToPdf($allSheets);
+        return $this->renderToPdf($sheets);
     }
 
     /**
@@ -188,7 +167,8 @@ class XlsxToPdfConverter
     }
 
     /**
-     * Create a new page for each sheet.
+     * Create a new page for each sheet. Otherwise a sheet follows the one before
+     * on the same page if there is space for its name and first rows.
      */
     public function setSheetPerPage(bool $perPage = true): self
     {
@@ -230,294 +210,308 @@ class XlsxToPdfConverter
     }
 
     /**
-     * Parse shared strings XML.
+     * Register a font for a family name used in the file.
      *
-     * @return array<string>
+     * Other families are mapped to Helvetica, Times or Courier. These only have
+     * the characters of Western European languages.
      */
-    private function parseSharedStrings(string $xml): array
-    {
-        $strings = [];
+    public function registerFont(
+        string $family,
+        Font $regular,
+        ?Font $bold = null,
+        ?Font $italic = null,
+        ?Font $boldItalic = null,
+    ): self {
+        $this->fonts->register($family, $regular, $bold, $italic, $boldItalic);
 
-        $dom = new DOMDocument();
-        $dom->loadXML($xml);
-
-        $xpath = new DOMXPath($dom);
-        $xpath->registerNamespace('x', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main');
-
-        $items = $xpath->query('//x:si');
-        if ($items !== false) {
-            foreach ($items as $item) {
-                $text = '';
-                $tNodes = $xpath->query('.//x:t', $item);
-                if ($tNodes !== false) {
-                    foreach ($tNodes as $t) {
-                        $text .= $t->nodeValue ?? '';
-                    }
-                }
-                $strings[] = $text;
-            }
-        }
-
-        return $strings;
+        return $this;
     }
 
     /**
-     * Parse workbook XML to get sheet info.
+     * Set limits for the size of the file and the result.
+     */
+    public function setLimits(OfficeLimits $limits): self
+    {
+        $this->limits = $limits;
+
+        return $this;
+    }
+
+    /**
+     * Get messages about characters that are missing in the last document.
      *
-     * @return array<array{name: string}>
+     * @return list<string>
      */
-    private function parseWorkbook(string $xml): array
+    public function getWarnings(): array
     {
-        $sheets = [];
-
-        $dom = new DOMDocument();
-        $dom->loadXML($xml);
-
-        $xpath = new DOMXPath($dom);
-        $xpath->registerNamespace('x', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main');
-
-        $sheetNodes = $xpath->query('//x:sheet');
-        if ($sheetNodes !== false) {
-            foreach ($sheetNodes as $sheet) {
-                if ($sheet instanceof DOMElement) {
-                    $sheets[] = [
-                        'name' => $sheet->getAttribute('name'),
-                    ];
-                }
-            }
-        }
-
-        return $sheets;
-    }
-
-    /**
-     * Parse a worksheet XML.
-     *
-     * @param array<string> $sharedStrings
-     * @return array<int, array<int, string>>
-     */
-    private function parseSheet(string $xml, array $sharedStrings): array
-    {
-        $data = [];
-
-        $dom = new DOMDocument();
-        $dom->loadXML($xml);
-
-        $xpath = new DOMXPath($dom);
-        $xpath->registerNamespace('x', 'http://schemas.openxmlformats.org/spreadsheetml/2006/main');
-
-        $rows = $xpath->query('//x:sheetData/x:row');
-        if ($rows !== false) {
-            foreach ($rows as $row) {
-                if (!$row instanceof DOMElement) {
-                    continue;
-                }
-                $rowNum = (int) $row->getAttribute('r');
-                $data[$rowNum] = [];
-
-                $cells = $xpath->query('./x:c', $row);
-                if ($cells !== false) {
-                    foreach ($cells as $cell) {
-                        if (!$cell instanceof DOMElement) {
-                            continue;
-                        }
-                        $cellRef = $cell->getAttribute('r');
-                        $colNum = $this->columnToNumber($cellRef);
-
-                        $value = '';
-                        $type = $cell->getAttribute('t');
-
-                        $vNode = $xpath->query('./x:v', $cell);
-                        if ($vNode !== false && $vNode->length > 0) {
-                            $item = $vNode->item(0);
-                            $rawValue = $item !== null ? ($item->nodeValue ?? '') : '';
-
-                            if ($type === 's') {
-                                // Shared string
-                                $index = (int) $rawValue;
-                                $value = $sharedStrings[$index] ?? '';
-                            } elseif ($type === 'b') {
-                                // Boolean
-                                $value = $rawValue === '1' ? 'TRUE' : 'FALSE';
-                            } else {
-                                // Number or inline string
-                                $value = $rawValue;
-                            }
-                        }
-
-                        // Check for inline string
-                        if ($type === 'inlineStr') {
-                            $isNode = $xpath->query('./x:is/x:t', $cell);
-                            if ($isNode !== false && $isNode->length > 0) {
-                                $item = $isNode->item(0);
-                                $value = $item !== null ? ($item->nodeValue ?? '') : '';
-                            }
-                        }
-
-                        // Check for formula result
-                        $fNode = $xpath->query('./x:f', $cell);
-                        if ($fNode !== false && $fNode->length > 0 && $value === '') {
-                            $item = $fNode->item(0);
-                            // Formula without cached value
-                            $value = '=' . ($item !== null ? ($item->nodeValue ?? '') : '');
-                        }
-
-                        $data[$rowNum][$colNum] = $value;
-                    }
-                }
-            }
-        }
-
-        return $data;
-    }
-
-    /**
-     * Convert column reference to number.
-     */
-    private function columnToNumber(string $cellRef): int
-    {
-        preg_match('/^([A-Z]+)/', $cellRef, $matches);
-        $col = $matches[1] ?? 'A';
-
-        $num = 0;
-        $len = strlen($col);
-        for ($i = 0; $i < $len; $i++) {
-            $num = $num * 26 + (ord($col[$i]) - ord('A') + 1);
-        }
-
-        return $num;
-    }
-
-    /**
-     * Convert column number to letter.
-     */
-    private function numberToColumn(int $num): string
-    {
-        $col = '';
-        while ($num > 0) {
-            $num--;
-            $col = chr(ord('A') + ($num % 26)) . $col;
-            $num = (int) ($num / 26);
-        }
-
-        return $col;
+        return $this->warnings;
     }
 
     /**
      * Render parsed sheets to PDF.
      *
-     * @param array<array{name: string, data: array<int, array<int, string>>}> $sheets
+     * @param list<array{name: string, rows: array<int, array<int, array{text: string, number: bool}>>}> $sheets
      */
     private function renderToPdf(array $sheets): PdfDocument
     {
-        $pdf = PdfDocument::create();
-
         $pageSize = $this->landscape ? $this->pageSize->landscape() : $this->pageSize;
-        $pageWidth = $pageSize->getWidth();
-        $pageHeight = $pageSize->getHeight();
-        $contentWidth = $pageWidth - $this->marginLeft - $this->marginRight;
+        $width = $pageSize->getWidth() - $this->marginLeft - $this->marginRight;
+        $height = $pageSize->getHeight() - $this->marginTop - $this->marginBottom;
+        $lineHeight = $this->defaultFontSize * 1.3;
+        $rowPadding = $this->defaultFontSize * 0.4;
+        $headerWidth = $this->showHeaders ? 30.0 : 0.0;
+        if ($width - $headerWidth < 40 || $height < 5 * ($lineHeight + $rowPadding) || $this->defaultFontSize <= 0) {
+            throw new \InvalidArgumentException('The margins leave no space for content');
+        }
 
-        foreach ($sheets as $sheetIndex => $sheet) {
-            $sheetName = $sheet['name'];
-            $data = $sheet['data'];
+        $pages = [];
+        $page = null;
+        $y = 0.0;
+        $newPage = function () use (&$pages, &$page, &$y, $pageSize): LayoutPage {
+            if (count($pages) >= $this->limits->maxPages) {
+                throw new ConversionException("The document has more than {$this->limits->maxPages} pages");
+            }
+            $page = new LayoutPage(count($pages) + 1, $pageSize->getWidth(), $pageSize->getHeight());
+            $pages[] = $page;
+            $y = $pageSize->getHeight() - $this->marginTop;
 
-            if (empty($data)) {
+            return $page;
+        };
+
+        $breaker = new LineBreaker();
+        $font = $this->fonts->resolve($this->defaultFontFamily);
+        $titleFont = $this->fonts->resolve($this->defaultFontFamily, true);
+        $run = fn(string $text, float $size, bool $bold = false, array $color = [0.0, 0.0, 0.0]): TextRun => new TextRun(
+            $text,
+            $bold ? $titleFont : $font,
+            $this->defaultFontFamily,
+            $size,
+            $bold,
+            color: [(float) ($color[0] ?? 0), (float) ($color[1] ?? 0), (float) ($color[2] ?? 0)],
+            lineHeight: 1.3,
+            preserve: true,
+        );
+        $draw = function (LayoutPage $page, TextLine $line, float $x, float $top): void {
+            foreach ($line->segments as $segment) {
+                foreach (LayoutEngine::createSegment($segment, $x, 0.0) as $element) {
+                    $page->addElement($element->setY($top - $line->ascent - $element->getY()));
+                }
+            }
+        };
+
+        foreach ($sheets as $sheet) {
+            $rows = self::addGaps($sheet['rows']);
+            if ($rows === []) {
                 continue;
             }
 
-            // Calculate column widths
-            $maxCol = 0;
-            $maxRow = 0;
-            foreach ($data as $rowNum => $row) {
-                $maxRow = max($maxRow, $rowNum);
-                foreach ($row as $colNum => $value) {
-                    $maxCol = max($maxCol, $colNum);
+            /** @var array<int, array<int, list<TextLine>>> $cells */
+            $cells = [];
+            $rowLines = [];
+            [$columnWidths, $runs] = $this->measureColumns($sheet['rows'], $breaker, $run, $width - $headerWidth);
+            foreach ($runs as $row => $cellRuns) {
+                foreach ($cellRuns as $column => $cellRun) {
+                    $cells[$row][$column] = $breaker->break([$cellRun], $columnWidths[$column] - 2 * self::PADDING);
+                    $rowLines[$row] = max($rowLines[$row] ?? 1, count($cells[$row][$column]));
                 }
             }
+            unset($runs);
 
-            // Simple column width calculation
-            $colWidth = $contentWidth / max($maxCol, 1);
-            $colWidth = min($colWidth, 100); // Max column width
-
-            $rowHeight = $this->defaultFontSize * 1.8;
-            $headerOffset = $this->showHeaders ? 20 : 0;
-
-            $currentY = $pageHeight - $this->marginTop;
-            $page = new Page($pageSize);
-
-            // Add sheet name as title
-            $page->addText($sheetName, $this->marginLeft, $currentY, [
-                'fontSize' => $this->defaultFontSize + 2,
-                'fontWeight' => 'bold',
-            ]);
-            $currentY -= $rowHeight * 1.5;
-
-            // Add column headers if enabled
-            if ($this->showHeaders && $maxCol > 0) {
-                for ($col = 1; $col <= $maxCol; $col++) {
-                    $x = $this->marginLeft + $headerOffset + ($col - 1) * $colWidth;
-                    $page->addText($this->numberToColumn($col), $x + 2, $currentY, [
-                        'fontSize' => $this->defaultFontSize - 1,
-                        'color' => [128, 128, 128],
-                    ]);
-                }
-                $currentY -= $rowHeight;
-            }
-
-            // Render data rows
-            for ($rowNum = 1; $rowNum <= $maxRow; $rowNum++) {
-                // Check if we need a new page
-                if ($currentY - $rowHeight < $this->marginBottom) {
-                    $pdf->addPageObject($page);
-                    $page = new Page($pageSize);
-                    $currentY = $pageHeight - $this->marginTop;
+            $titleHeight = ($this->defaultFontSize + 2) * 2;
+            foreach (self::splitColumns($columnWidths, $width - $headerWidth) as $index => $columns) {
+                $needed = $titleHeight + 4 * ($lineHeight + $rowPadding);
+                if ($page === null || $index > 0 || $this->sheetPerPage || $y - $needed < $this->marginBottom) {
+                    $page = $newPage();
+                } else {
+                    $y -= $lineHeight;
                 }
 
-                // Row header
-                if ($this->showHeaders) {
-                    $page->addText((string) $rowNum, $this->marginLeft, $currentY, [
-                        'fontSize' => $this->defaultFontSize - 1,
-                        'color' => [128, 128, 128],
-                    ]);
+                foreach (array_slice($breaker->break([$run($sheet['name'], $this->defaultFontSize + 2, true)], $width), 0, 1) as $line) {
+                    $draw($page, $line, $this->marginLeft, $y);
                 }
+                $y -= $titleHeight;
+                $this->drawColumnNames($page, $columns, $y, $lineHeight, $breaker, $run, $draw);
+                $y -= $this->showHeaders ? $lineHeight + $rowPadding : 0;
 
-                // Cell values
-                $row = $data[$rowNum] ?? [];
-                for ($col = 1; $col <= $maxCol; $col++) {
-                    $value = $row[$col] ?? '';
-                    $x = $this->marginLeft + $headerOffset + ($col - 1) * $colWidth;
+                foreach ($rows as $row) {
+                    $total = $rowLines[$row] ?? 1;
+                    $fullHeight = $total * $lineHeight + $rowPadding;
 
-                    // Truncate long values
-                    $maxChars = (int) ($colWidth / ($this->defaultFontSize * 0.5));
-                    if (strlen($value) > $maxChars) {
-                        $value = substr($value, 0, $maxChars - 2) . '..';
-                    }
+                    // A row stays on one page if it fits, otherwise its lines are spread
+                    for ($first = 0; $first < $total; $first += $count) {
+                        $count = (int) floor(($y - $this->marginBottom - $rowPadding + 0.001) / $lineHeight);
+                        $topOfPage = $pageSize->getHeight() - $this->marginTop - ($this->showHeaders ? $lineHeight + $rowPadding : 0);
+                        $fitsOnNext = $fullHeight <= $topOfPage - $this->marginBottom;
+                        if ($count < 1 || ($first === 0 && $count < $total && $fitsOnNext)) {
+                            $page = $newPage();
+                            $this->drawColumnNames($page, $columns, $y, $lineHeight, $breaker, $run, $draw);
+                            $y -= $this->showHeaders ? $lineHeight + $rowPadding : 0;
+                            $count = (int) floor(($y - $this->marginBottom - $rowPadding + 0.001) / $lineHeight);
+                        }
+                        $count = max(1, min($count, $total - $first));
+                        $rowHeight = $count * $lineHeight + $rowPadding;
 
-                    $page->addText($value, $x + 2, $currentY, [
-                        'fontSize' => $this->defaultFontSize,
-                        'fontFamily' => $this->defaultFontFamily,
-                    ]);
+                        if ($this->showHeaders && $first === 0) {
+                            foreach ($breaker->break([$run((string) $row, $this->defaultFontSize * 0.8, false, self::GRAY)], 100) as $line) {
+                                $draw($page, $line, $this->marginLeft, $y - $rowPadding / 2);
+                            }
+                        }
 
-                    // Draw gridlines
-                    if ($this->showGridlines) {
-                        $page->addRectangle($x, $currentY - $rowHeight + 4, $colWidth, $rowHeight, [
-                            'stroke' => [200, 200, 200],
-                            'lineWidth' => 0.5,
-                        ]);
+                        $x = $this->marginLeft + $headerWidth;
+                        foreach ($columns as $column => $columnWidth) {
+                            if ($this->showGridlines) {
+                                $page->addElement(
+                                    LayoutElement::rectangle($x, $y - $rowHeight, $columnWidth, $rowHeight)
+                                        ->setBorderColor([0.78, 0.78, 0.78])
+                                        ->setLineWidth(0.5),
+                                );
+                            }
+                            $isNumber = $sheet['rows'][$row][$column]['number'] ?? false;
+                            foreach (array_slice($cells[$row][$column] ?? [], $first, $count) as $number => $line) {
+                                $offset = $line->getOffset($columnWidth - 2 * self::PADDING, $isNumber ? 'right' : 'left');
+                                $draw($page, $line, $x + self::PADDING + $offset, $y - $rowPadding / 2 - $number * $lineHeight);
+                            }
+                            $x += $columnWidth;
+                        }
+                        $y -= $rowHeight;
                     }
                 }
-
-                $currentY -= $rowHeight;
-            }
-
-            $pdf->addPageObject($page);
-
-            // Add page break between sheets if needed
-            if ($this->sheetPerPage && $sheetIndex < count($sheets) - 1) {
-                // Next sheet will start on new page
             }
         }
 
-        return $pdf;
+        $this->warnings = FontResolver::describeMissing($breaker->getMissingCharacters());
+        if ($pages === []) {
+            // All sheets are empty
+            $newPage();
+        }
+
+        return (new LayoutRenderer($this->fonts))->render($pages, $pageSize);
+    }
+
+    /**
+     * Get the width of each column and the text of each cell.
+     *
+     * @param array<int, array<int, array{text: string, number: bool}>> $rows
+     * @param \Closure(string, float, bool=, array<float>=): TextRun $run
+     * @return array{array<int, float>, array<int, array<int, TextRun>>}
+     */
+    private function measureColumns(array $rows, LineBreaker $breaker, \Closure $run, float $available): array
+    {
+        $widths = $runs = [];
+        $limit = min(self::MAX_COLUMN_WIDTH, $available);
+
+        foreach ($rows as $row => $cells) {
+            foreach ($cells as $column => $cell) {
+                $cellRun = $run($cell['text'], $this->defaultFontSize);
+                $runs[$row][$column] = $cellRun;
+                $width = $breaker->measure([$cellRun])[1] + 2 * self::PADDING + 0.01;
+                // Numbers are not broken
+                $widths[$column] = max($widths[$column] ?? 24.0, min($width, $cell['number'] ? $available : $limit));
+            }
+        }
+
+        ksort($widths);
+        $previous = 0;
+        foreach (array_keys($widths) as $column) {
+            if ($column - $previous - 1 <= self::MAX_EMPTY_COLUMNS) {
+                for ($empty = $previous + 1; $empty < $column; $empty++) {
+                    $widths[$empty] = min(50.0, $available);
+                }
+            }
+            $previous = $column;
+        }
+        ksort($widths);
+
+        return [$widths, $runs];
+    }
+
+    /**
+     * Split columns into groups that fit on a page.
+     *
+     * @param array<int, float> $widths
+     * @return list<array<int, float>>
+     */
+    private static function splitColumns(array $widths, float $available): array
+    {
+        $groups = [];
+        $group = [];
+        $used = 0.0;
+
+        foreach ($widths as $column => $width) {
+            if ($group !== [] && $used + $width > $available) {
+                $groups[] = $group;
+                $group = [];
+                $used = 0.0;
+            }
+            $group[$column] = $width;
+            $used += $width;
+        }
+        if ($group !== []) {
+            $groups[] = $group;
+        }
+
+        return $groups;
+    }
+
+    /**
+     * Get the numbers of the rows to draw, with short gaps.
+     *
+     * @param array<int, mixed> $rows
+     * @return list<int>
+     */
+    private static function addGaps(array $rows): array
+    {
+        $numbers = [];
+        $previous = 0;
+
+        foreach (array_keys($rows) as $row) {
+            if ($row - $previous - 1 <= self::MAX_EMPTY_ROWS) {
+                for ($empty = $previous + 1; $empty < $row; $empty++) {
+                    $numbers[] = $empty;
+                }
+            }
+            $numbers[] = $row;
+            $previous = $row;
+        }
+
+        return $numbers;
+    }
+
+    /**
+     * @param array<int, float> $columns
+     * @param \Closure(string, float, bool=, array<float>=): TextRun $run
+     * @param \Closure(LayoutPage, TextLine, float, float): void $draw
+     */
+    private function drawColumnNames(
+        LayoutPage $page,
+        array $columns,
+        float $top,
+        float $lineHeight,
+        LineBreaker $breaker,
+        \Closure $run,
+        \Closure $draw,
+    ): void {
+        if (!$this->showHeaders) {
+            return;
+        }
+
+        $x = $this->marginLeft + 30.0;
+        foreach ($columns as $column => $width) {
+            $name = $run(self::getColumnName($column), $this->defaultFontSize * 0.8, false, self::GRAY);
+            foreach ($breaker->break([$name], $width) as $line) {
+                $draw($page, $line, $x + self::PADDING, $top - ($lineHeight - $line->getHeight()));
+            }
+            $x += $width;
+        }
+    }
+
+    private static function getColumnName(int $number): string
+    {
+        $name = '';
+        for (; $number > 0; $number = intdiv($number - 1, 26)) {
+            $name = chr(65 + ($number - 1) % 26) . $name;
+        }
+
+        return $name;
     }
 }

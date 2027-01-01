@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PdfLib\Export\Docx;
 
+use PdfLib\Export\Xml;
+
 /**
  * Represents a run of text in a DOCX document.
  *
@@ -144,13 +146,15 @@ class DocxRun
             $xml .= '<w:rPr>' . $rPr . '</w:rPr>';
         }
 
-        // Text content
-        $escapedText = htmlspecialchars($this->text, ENT_XML1 | ENT_QUOTES, 'UTF-8');
-
-        if ($this->preserveSpaces || str_contains($this->text, '  ') || str_starts_with($this->text, ' ') || str_ends_with($this->text, ' ')) {
-            $xml .= '<w:t xml:space="preserve">' . $escapedText . '</w:t>';
-        } else {
-            $xml .= '<w:t>' . $escapedText . '</w:t>';
+        // Text content. Tabs and line breaks are elements of their own.
+        $text = str_replace(["\r\n", "\r"], "\n", $this->text);
+        foreach (preg_split('/([\t\n])/', $text, -1, PREG_SPLIT_DELIM_CAPTURE) ?: [] as $part) {
+            $xml .= match ($part) {
+                "\t" => '<w:tab/>',
+                "\n" => '<w:br/>',
+                '' => '',
+                default => $this->getTextXml($part),
+            };
         }
 
         $xml .= '</w:r>';
@@ -158,15 +162,23 @@ class DocxRun
         return $xml;
     }
 
+    private function getTextXml(string $text): string
+    {
+        $preserve = $this->preserveSpaces || preg_match('/^ | $|  /D', $text) === 1;
+
+        return ($preserve ? '<w:t xml:space="preserve">' : '<w:t>') . Xml::escape($text) . '</w:t>';
+    }
+
     /**
-     * Get run properties XML.
+     * Get run properties XML, in the order the schema requires.
      */
     private function getRunPropertiesXml(): string
     {
         $props = '';
 
         if ($this->font !== null) {
-            $props .= '<w:rFonts w:ascii="' . $this->font . '" w:hAnsi="' . $this->font . '"/>';
+            $font = Xml::escape($this->font);
+            $props .= "<w:rFonts w:ascii=\"{$font}\" w:hAnsi=\"{$font}\"/>";
         }
 
         if ($this->bold) {
@@ -177,12 +189,12 @@ class DocxRun
             $props .= '<w:i/>';
         }
 
-        if ($this->underline) {
-            $props .= '<w:u w:val="single"/>';
-        }
-
         if ($this->strike) {
             $props .= '<w:strike/>';
+        }
+
+        if ($this->color !== null) {
+            $props .= '<w:color w:val="' . Xml::escape($this->color) . '"/>';
         }
 
         if ($this->fontSize !== null) {
@@ -190,12 +202,12 @@ class DocxRun
             $props .= '<w:szCs w:val="' . $this->fontSize . '"/>';
         }
 
-        if ($this->color !== null) {
-            $props .= '<w:color w:val="' . $this->color . '"/>';
+        if ($this->highlight !== null) {
+            $props .= '<w:highlight w:val="' . Xml::escape($this->highlight) . '"/>';
         }
 
-        if ($this->highlight !== null) {
-            $props .= '<w:highlight w:val="' . $this->highlight . '"/>';
+        if ($this->underline) {
+            $props .= '<w:u w:val="single"/>';
         }
 
         return $props;

@@ -24,19 +24,12 @@ final class Lexer
     /**
      * PDF whitespace characters.
      */
-    private const WHITESPACE = [
-        0x00, // Null
-        0x09, // Tab
-        0x0A, // Line feed
-        0x0C, // Form feed
-        0x0D, // Carriage return
-        0x20, // Space
-    ];
+    private const WHITESPACE = "\x00\t\n\x0C\r ";
 
     /**
      * PDF delimiter characters.
      */
-    private const DELIMITERS = ['(', ')', '<', '>', '[', ']', '{', '}', '/', '%'];
+    private const DELIMITERS = '()<>[]{}/%';
 
     public function __construct(string $data)
     {
@@ -54,10 +47,18 @@ final class Lexer
 
     /**
      * Set position in the stream.
+     *
+     * A position behind the last byte means the end of the stream.
+     *
+     * @throws ParseException if the position is negative
      */
     public function setPosition(int $position): void
     {
-        $this->position = $position;
+        if ($position < 0) {
+            throw new ParseException("Invalid offset $position");
+        }
+
+        $this->position = min($position, $this->length);
     }
 
     /**
@@ -125,35 +126,15 @@ final class Lexer
      */
     public function skipWhitespace(): void
     {
-        while (!$this->isEof()) {
-            $char = $this->data[$this->position];
-            $ord = ord($char);
+        while (true) {
+            $this->position += strspn($this->data, self::WHITESPACE, $this->position);
 
-            if (in_array($ord, self::WHITESPACE, true)) {
-                $this->position++;
-            } elseif ($char === '%') {
-                // Skip comment until end of line
-                $this->skipComment();
-            } else {
-                break;
+            if ($this->position >= $this->length || $this->data[$this->position] !== '%') {
+                return;
             }
-        }
-    }
 
-    /**
-     * Skip a comment (from % to end of line).
-     */
-    private function skipComment(): void
-    {
-        while (!$this->isEof()) {
-            $char = $this->read();
-            if ($char === "\n" || $char === "\r") {
-                // Handle \r\n as single line ending
-                if ($char === "\r" && $this->peek() === "\n") {
-                    $this->read();
-                }
-                break;
-            }
+            // The line ending after a comment is whitespace as well.
+            $this->position += strcspn($this->data, "\r\n", $this->position);
         }
     }
 
@@ -162,10 +143,7 @@ final class Lexer
      */
     public function isWhitespace(?string $char): bool
     {
-        if ($char === null) {
-            return false;
-        }
-        return in_array(ord($char), self::WHITESPACE, true);
+        return $char !== null && $char !== '' && strspn($char, self::WHITESPACE, 0, 1) === 1;
     }
 
     /**
@@ -173,10 +151,7 @@ final class Lexer
      */
     public function isDelimiter(?string $char): bool
     {
-        if ($char === null) {
-            return false;
-        }
-        return in_array($char, self::DELIMITERS, true);
+        return $char !== null && $char !== '' && strspn($char, self::DELIMITERS, 0, 1) === 1;
     }
 
     /**
@@ -193,87 +168,99 @@ final class Lexer
     public function readToken(): string
     {
         $this->skipWhitespace();
-        $token = '';
 
-        while ($this->isRegular($this->peek())) {
-            $token .= $this->read();
-        }
-
-        return $token;
+        return $this->readRegular();
     }
 
     /**
      * Read a number (integer or real).
+     *
+     * A lone sign or decimal point counts as zero, as in other readers.
+     *
+     * @throws ParseException if there is no number at the current position
      */
     public function readNumber(): int|float
     {
         $this->skipWhitespace();
-        $number = '';
-        $hasDecimal = false;
+        $start = $this->position;
+        $position = $start;
 
-        // Handle sign
-        $char = $this->peek();
-        if ($char === '+' || $char === '-') {
-            $number .= $this->read();
+        if ($position < $this->length && ($this->data[$position] === '+' || $this->data[$position] === '-')) {
+            $position++;
         }
 
-        while (!$this->isEof()) {
-            $char = $this->peek();
-
-            if ($char >= '0' && $char <= '9') {
-                $number .= $this->read();
-            } elseif ($char === '.' && !$hasDecimal) {
-                $hasDecimal = true;
-                $number .= $this->read();
-            } else {
-                break;
-            }
-        }
-
+        $position += strspn($this->data, '0123456789', $position);
+        $hasDecimal = $position < $this->length && $this->data[$position] === '.';
         if ($hasDecimal) {
-            return (float) $number;
+            $position++;
+            $position += strspn($this->data, '0123456789', $position);
         }
-        return (int) $number;
+
+        if ($position === $start) {
+            // Returning 0 without moving on would make callers loop forever.
+            throw ParseException::unexpectedToken('a number', $this->describeCurrent(), $start);
+        }
+
+        $number = substr($this->data, $start, $position - $start);
+        $this->position = $position;
+
+        return $hasDecimal ? (float) $number : (int) $number;
+    }
+
+    /**
+     * Describe the current byte for an error message.
+     */
+    private function describeCurrent(): string
+    {
+        $char = $this->peek();
+
+        return match (true) {
+            $char === null => 'end of file',
+            $char >= '!' && $char <= '~' => $char,
+            default => sprintf('byte 0x%02X', ord($char)),
+        };
     }
 
     /**
      * Read a literal string (enclosed in parentheses).
+     *
+     * Escape sequences are kept; PdfString::fromLiteral() decodes them.
      */
     public function readLiteralString(): string
     {
         $this->skipWhitespace();
+        $start = $this->position;
 
-        if ($this->read() !== '(') {
-            throw ParseException::unexpectedToken('(', $this->peek() ?? 'EOF', $this->position);
+        if ($this->peek() !== '(') {
+            throw ParseException::unexpectedToken('(', $this->describeCurrent(), $start);
         }
 
-        $result = '';
         $depth = 1;
+        $position = $start + 1;
 
-        while (!$this->isEof() && $depth > 0) {
-            $char = $this->read();
+        while (true) {
+            $position += strcspn($this->data, '()\\', $position);
+            if ($position >= $this->length) {
+                $this->position = $this->length;
+                throw ParseException::unexpectedEndOfFile($this->length);
+            }
 
+            $char = $this->data[$position];
             if ($char === '\\') {
-                // Escape sequence
-                $result .= '\\' . ($this->read() ?? '');
-            } elseif ($char === '(') {
-                $depth++;
-                $result .= $char;
-            } elseif ($char === ')') {
-                $depth--;
-                if ($depth > 0) {
-                    $result .= $char;
-                }
-            } else {
-                $result .= $char;
+                $position += 2;
+                continue;
+            }
+
+            $position++;
+            $depth += $char === '(' ? 1 : -1;
+            if ($depth === 0) {
+                break;
             }
         }
 
-        if ($depth !== 0) {
-            throw ParseException::unexpectedEndOfFile($this->position);
-        }
+        $this->position = $position;
 
-        return $result;
+        return substr($this->data, $start + 1, $position - $start - 2);
     }
 
     /**
@@ -282,28 +269,24 @@ final class Lexer
     public function readHexString(): string
     {
         $this->skipWhitespace();
+        $start = $this->position;
 
-        if ($this->read() !== '<') {
-            throw ParseException::unexpectedToken('<', $this->peek() ?? 'EOF', $this->position);
+        if ($this->peek() !== '<') {
+            throw ParseException::unexpectedToken('<', $this->describeCurrent(), $start);
         }
 
-        $hex = '';
-
-        while (!$this->isEof()) {
-            $char = $this->peek();
-
-            if ($char === '>') {
-                $this->read();
-                break;
-            } elseif (ctype_xdigit($char) || $this->isWhitespace($char)) {
-                if (!$this->isWhitespace($char)) {
-                    $hex .= $char;
-                }
-                $this->read();
-            } else {
-                throw ParseException::invalidObject("Invalid hex character: $char", $this->position);
-            }
+        $end = strcspn($this->data, '>', $start + 1) + $start + 1;
+        if ($end >= $this->length) {
+            $this->position = $this->length;
+            throw ParseException::unexpectedEndOfFile($this->length);
         }
+
+        $hex = str_replace(str_split(self::WHITESPACE), '', substr($this->data, $start + 1, $end - $start - 1));
+        if ($hex !== '' && !ctype_xdigit($hex)) {
+            throw ParseException::invalidObject('Invalid character in hexadecimal string', $start);
+        }
+
+        $this->position = $end + 1;
 
         return $hex;
     }
@@ -315,17 +298,22 @@ final class Lexer
     {
         $this->skipWhitespace();
 
-        if ($this->read() !== '/') {
-            throw ParseException::unexpectedToken('/', $this->peek() ?? 'EOF', $this->position);
+        if ($this->peek() !== '/') {
+            throw ParseException::unexpectedToken('/', $this->describeCurrent(), $this->position);
         }
+        $this->position++;
 
-        $name = '';
+        return $this->readRegular();
+    }
 
-        while ($this->isRegular($this->peek())) {
-            $name .= $this->read();
-        }
+    /**
+     * Read regular characters up to the next whitespace or delimiter.
+     */
+    private function readRegular(): string
+    {
+        $length = strcspn($this->data, self::WHITESPACE . self::DELIMITERS, $this->position);
 
-        return $name;
+        return $this->readBytes($length);
     }
 
     /**
@@ -334,27 +322,10 @@ final class Lexer
     public function matchKeyword(string $keyword): bool
     {
         $len = strlen($keyword);
-        $pos = $this->position;
-
-        if ($pos + $len > $this->length) {
-            return false;
-        }
-
-        for ($i = 0; $i < $len; $i++) {
-            if ($this->data[$pos + $i] !== $keyword[$i]) {
-                return false;
-            }
-        }
 
         // Make sure keyword ends at a delimiter or whitespace
-        if ($pos + $len < $this->length) {
-            $nextChar = $this->data[$pos + $len];
-            if ($this->isRegular($nextChar)) {
-                return false;
-            }
-        }
-
-        return true;
+        return substr($this->data, $this->position, $len) === $keyword
+            && !$this->isRegular($this->peekAt($len));
     }
 
     /**
@@ -374,7 +345,10 @@ final class Lexer
      */
     public function searchBackward(string $pattern, int $fromPosition): int
     {
-        $pos = strrpos($this->data, $pattern, $fromPosition - $this->length);
+        if ($fromPosition < 0) {
+            return -1;
+        }
+        $pos = strrpos($this->data, $pattern, min(0, $fromPosition - $this->length));
         return $pos !== false ? $pos : -1;
     }
 
@@ -417,21 +391,10 @@ final class Lexer
      */
     public function readLine(): string
     {
-        $line = '';
+        $line = $this->readBytes(strcspn($this->data, "\r\n", $this->position));
 
-        while (!$this->isEof()) {
-            $char = $this->read();
-
-            if ($char === "\n") {
-                break;
-            } elseif ($char === "\r") {
-                if ($this->peek() === "\n") {
-                    $this->read();
-                }
-                break;
-            }
-
-            $line .= $char;
+        if ($this->read() === "\r" && $this->peek() === "\n") {
+            $this->position++;
         }
 
         return $line;

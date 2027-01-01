@@ -146,4 +146,76 @@ class FontTest extends TestCase
         $this->assertTrue($font->hasCharacter('0'));
         $this->assertTrue($font->hasCharacter(' '));
     }
+
+    public function testStandardFontEncodesWinAnsi(): void
+    {
+        $font = Type1Font::helvetica();
+
+        $this->assertSame("Caf\xE9 \x80 \x93\x94 \x96\xA0\xAD", $font->encodeText("Café € “” –\u{A0}\u{AD}"));
+        $this->assertSame('a?b?c', $font->encodeText("aЖb😀c"));
+        $this->assertSame('a b c d', $font->encodeText("a\tb\nc\r\nd"));
+        $this->assertSame('?', $font->encodeText("\u{81}"), 'codes without a character are not used');
+    }
+
+    public function testStandardFontRejectsInvalidUtf8(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        Type1Font::helvetica()->encodeText("Caf\xE9");
+    }
+
+    /**
+     * Widths are those of the Adobe font metrics files.
+     */
+    public function testStandardFontMeasuresCharactersNotBytes(): void
+    {
+        $font = Type1Font::helvetica();
+
+        $this->assertSame(556, $font->getCharWidth('é'));
+        $this->assertSame(556, $font->getCharWidth('€'));
+        $this->assertSame(1000, $font->getCharWidth('—'));
+        $this->assertSame($font->getTextWidth('Cafe', 1000), $font->getTextWidth('Café', 1000));
+        $this->assertSame((722 + 556 + 278 + 556) * 1.0, $font->getTextWidth('Café', 1000));
+        $this->assertSame($font->getTextWidth('?', 10), $font->getTextWidth('Ж', 10), 'measured as encoded');
+        $this->assertSame(0, $font->getCharWidth(''));
+
+        $this->assertSame(980, Type1Font::timesRoman()->getCharWidth('™'));
+        $this->assertSame(722, Type1Font::timesBold()->getCharWidth('Ä'));
+        $this->assertSame(600, Type1Font::courier()->getCharWidth('ß'));
+    }
+
+    public function testHasCharacterChecksTheEncoding(): void
+    {
+        $font = Type1Font::helvetica();
+
+        $this->assertTrue($font->hasCharacter('é'));
+        $this->assertTrue($font->hasCharacter('€'));
+        $this->assertFalse($font->hasCharacter('Ж'));
+        $this->assertFalse($font->hasCharacter(''));
+        $this->assertTrue(Type1Font::symbol()->hasCharacter('α'));
+        $this->assertFalse(Type1Font::symbol()->hasCharacter('é'));
+    }
+
+    public function testSymbolicFontsUseTheirOwnEncoding(): void
+    {
+        $symbol = Type1Font::symbol();
+        $this->assertSame('ab', $symbol->encodeText('αβ'));
+        $this->assertSame('ab', $symbol->encodeText('ab'), 'codes can be given as ASCII');
+        $this->assertSame("\xE5", $symbol->encodeText('∑'));
+        $this->assertSame(631, $symbol->getCharWidth('α'));
+        $this->assertSame('?', $symbol->encodeText('é'));
+
+        $dingbats = Type1Font::zapfDingbats();
+        $this->assertSame('4l', $dingbats->encodeText('✔●'));
+        $this->assertSame('4', $dingbats->encodeText('4'));
+        $this->assertSame(846, $dingbats->getCharWidth('✔'));
+        $this->assertFalse($dingbats->toDictionary()->has('Encoding'));
+    }
+
+    public function testBoldVariant(): void
+    {
+        $this->assertSame('Helvetica-Bold', Type1Font::helvetica()->toBold()->getName());
+        $this->assertSame('Times-BoldItalic', Type1Font::timesItalic()->toBold()->getName());
+        $this->assertSame('Symbol', Type1Font::symbol()->toBold()->getName());
+    }
 }

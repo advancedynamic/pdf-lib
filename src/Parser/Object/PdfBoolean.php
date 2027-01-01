@@ -15,9 +15,8 @@ final class PdfBoolean extends PdfObject
     private static ?self $false = null;
 
     private function __construct(
-        private readonly bool $value
-    ) {
-    }
+        private readonly bool $value,
+    ) {}
 
     /**
      * Create a boolean from a PHP bool.

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace PdfLib\Security\Encryption;
 
 use PdfLib\Document\PdfDocument;
+use PdfLib\Exception\WriteException;
 use PdfLib\Parser\Object\PdfArray;
+use PdfLib\Parser\Object\PdfBoolean;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
 use PdfLib\Parser\Object\PdfNumber;
@@ -14,9 +16,19 @@ use PdfLib\Parser\Object\PdfReference;
 use PdfLib\Parser\Object\PdfStream;
 use PdfLib\Parser\Object\PdfString;
 use PdfLib\Parser\PdfParser;
+use PdfLib\Parser\XrefParser;
+use PdfLib\Writer\ObjectWriter;
+use PdfLib\Writer\XrefWriter;
 
 /**
  * PDF Encryptor - Encrypt PDF documents with passwords and permissions.
+ *
+ * The document is written anew with all object numbers unchanged. Object streams
+ * are unpacked, and earlier versions of incrementally updated objects are dropped.
+ * Existing digital signatures become invalid, as with any change to a signed file.
+ *
+ * Without an owner password the user password also gives owner access, so the
+ * permissions have no effect. Use RC4 only for very old readers; it is broken.
  *
  * @example
  * ```php
@@ -25,7 +37,7 @@ use PdfLib\Parser\PdfParser;
  *           ->setOwnerPassword('owner456')
  *           ->setEncryptionMode(Encryptor::AES_256)
  *           ->allowPrinting()
- *           ->denyModifying()
+ *           ->allowModifying(false)
  *           ->save('encrypted.pdf');
  * ```
  */
@@ -37,9 +49,12 @@ final class Encryptor
     public const AES_128 = 2;
     public const AES_256 = 3;
 
+    /**
+     * Gaps in the object numbers up to this size are filled with free entries.
+     */
+    private const MAX_FREE_ENTRIES = 100000;
+
     private ?PdfParser $parser = null;
-    private string $content = '';
-    private string $version = '1.7';
 
     private string $userPassword = '';
     private string $ownerPassword = '';
@@ -47,21 +62,25 @@ final class Encryptor
     private Permissions $permissions;
 
     private string $documentId = '';
-    private string $encryptionKey = '';
 
-    public function __construct(?string $filePath = null)
+    /**
+     * @param string|null $password Password of the file, if it is encrypted already
+     */
+    public function __construct(?string $filePath = null, #[\SensitiveParameter] ?string $password = null)
     {
         $this->permissions = Permissions::allowAll();
 
         if ($filePath !== null) {
-            $this->loadFile($filePath);
+            $this->loadFile($filePath, $password);
         }
     }
 
     /**
      * Load PDF from file.
+     *
+     * @param string|null $password Password of the file, if it is encrypted already
      */
-    public function loadFile(string $filePath): self
+    public function loadFile(string $filePath, #[\SensitiveParameter] ?string $password = null): self
     {
         if (!file_exists($filePath)) {
             throw new \InvalidArgumentException("PDF file not found: $filePath");
@@ -72,21 +91,32 @@ final class Encryptor
             throw new \RuntimeException("Could not read PDF file: $filePath");
         }
 
-        return $this->loadContent($content);
+        return $this->loadContent($content, $password);
     }
 
     /**
      * Load PDF from string content.
+     *
+     * A document that is encrypted already is only accepted with its user or owner
+     * password, which may be empty. Its encryption is replaced with the new one.
+     *
+     * @throws InvalidPasswordException if that password is missing or wrong
      */
-    public function loadContent(string $content): self
+    public function loadContent(string $content, #[\SensitiveParameter] ?string $password = null): self
     {
         if (!str_starts_with($content, '%PDF-')) {
             throw new \InvalidArgumentException('Invalid PDF content');
         }
 
-        $this->content = $content;
-        $this->parser = PdfParser::parseString($content);
-        $this->version = $this->parser->getVersion();
+        $parser = PdfParser::parseString($content, $password);
+        if ($password === null && $parser->isEncrypted()) {
+            // It opened with the empty user password, but replacing the
+            // encryption has to be asked for.
+            throw InvalidPasswordException::alreadyEncrypted();
+        }
+
+        $this->parser = $parser;
+        $this->documentId = '';
 
         return $this;
     }
@@ -240,7 +270,7 @@ final class Encryptor
             self::RC4_40 => Rc4Handler::rc4_40(),
             self::RC4_128 => Rc4Handler::rc4_128(),
             self::AES_128 => new Aes128Handler(),
-            self::AES_256 => new Aes256Handler(),
+            default => new Aes256Handler(),
         };
     }
 
@@ -253,398 +283,310 @@ final class Encryptor
             self::RC4_40 => '1.1',
             self::RC4_128 => '1.4',
             self::AES_128 => '1.5',
-            self::AES_256 => '1.7',
+            default => '1.7',
         };
     }
 
     /**
      * Encrypt and return the PDF content as a string.
+     *
+     * @throws WriteException if the document has no catalog
      */
     public function encryptToString(): string
     {
-        $this->ensureLoaded();
-
-        // Generate document ID if not already set
-        if ($this->documentId === '') {
-            $this->documentId = random_bytes(16);
+        $parser = $this->getParser();
+        $root = $parser->getTrailer()?->get('Root');
+        if (!$root instanceof PdfReference || $parser->getCatalog() === null) {
+            throw new WriteException('Cannot encrypt a document without a catalog');
         }
 
-        // Get handler and generate encryption data
+        $security = $this->buildSecurity();
         $handler = $this->getHandler();
-        $encryptData = $this->generateEncryptionData($handler);
-        $this->encryptionKey = $encryptData['key'];
+        $objectWriter = new ObjectWriter();
 
-        // Ensure version is high enough for encryption mode
-        $minVersion = $this->getMinimumVersion();
-        if (version_compare($this->version, $minVersion, '<')) {
-            $this->version = $minVersion;
+        $version = $parser->getVersion();
+        if (version_compare($version, $this->getMinimumVersion(), '<')) {
+            $version = $this->getMinimumVersion();
         }
 
-        // Rebuild PDF with encryption
-        return $this->rebuildEncryptedPdf($handler, $encryptData);
-    }
+        $output = "%PDF-{$version}\n%\xE2\xE3\xCF\xD3\n";
+        $entries = [];
+        $write = static function (PdfObject $object, int $number, int $generation) use (&$output, &$entries, $objectWriter): void {
+            $entries[$number] = ['offset' => strlen($output), 'generation' => $generation, 'inUse' => true];
+            $output .= $objectWriter->writeIndirect($object, $number, $generation);
+        };
 
-    /**
-     * Encrypt and return the PDF document object.
-     */
-    public function encrypt(): PdfDocument
-    {
-        $content = $this->encryptToString();
-        $doc = PdfDocument::create();
-        // The content is already encrypted, just return it wrapped in a document
-        // For now, we save to temp and reload - not ideal but functional
-        $tempFile = tempnam(sys_get_temp_dir(), 'pdf_enc_');
-        file_put_contents($tempFile, $content);
-        $doc = PdfDocument::load($tempFile);
-        unlink($tempFile);
-        return $doc;
-    }
-
-    /**
-     * Generate encryption data based on mode.
-     *
-     * @return array{key: string, O: string, U: string, OE?: string, UE?: string, Perms?: string}
-     */
-    private function generateEncryptionData(EncryptionHandler $handler): array
-    {
-        $ownerPassword = $this->ownerPassword ?: $this->userPassword;
-
-        if ($this->encryptionMode === self::AES_256) {
-            $aes256 = new Aes256Handler();
-            return $aes256->generateEncryptionData(
-                $this->userPassword,
-                $ownerPassword,
-                $this->permissions->getValue()
-            );
-        }
-
-        // RC4 and AES-128
-        $ownerKey = $handler->computeOwnerKey($ownerPassword, $this->userPassword);
-        $encryptionKey = $handler->computeEncryptionKey(
-            $this->userPassword,
-            $ownerKey,
-            $this->permissions->getValue(),
-            $this->documentId
-        );
-        // Pass documentId to computeUserKey (needed for Algorithm 5)
-        if ($handler instanceof Aes128Handler || $handler instanceof Rc4Handler) {
-            $userKey = $handler->computeUserKey($encryptionKey, $this->documentId);
-        } else {
-            $userKey = $handler->computeUserKey($encryptionKey);
-        }
-
-        return [
-            'key' => $encryptionKey,
-            'O' => $ownerKey,
-            'U' => $userKey,
-        ];
-    }
-
-    /**
-     * Rebuild PDF with encryption.
-     */
-    private function rebuildEncryptedPdf(EncryptionHandler $handler, array $encryptData): string
-    {
-        $output = "%PDF-{$this->version}\n";
-        $output .= "%\xE2\xE3\xCF\xD3\n";
-
-        $offsets = [];
-        $nextObjNum = 1;
-
-        // Collect all objects from the parser
-        $objects = $this->collectObjects();
-        $encryptObjNum = count($objects) + 1;
-
-        // Write all objects with encryption
-        foreach ($objects as $objNum => $objData) {
-            $offsets[$objNum] = strlen($output);
-            $object = $objData['object'];
-            $generation = $objData['generation'];
-
-            // Encrypt streams and strings (but not the encryption dict itself)
-            $encryptedObject = $this->encryptObject($object, $handler, $objNum, $generation);
-
-            $output .= "{$objNum} {$generation} obj\n";
-            $output .= $this->writeObject($encryptedObject);
-            $output .= "\nendobj\n";
-        }
-
-        // Write encryption dictionary
-        $offsets[$encryptObjNum] = strlen($output);
-        $output .= "{$encryptObjNum} 0 obj\n";
-        $output .= $this->buildEncryptionDictionary($encryptData);
-        $output .= "\nendobj\n";
-
-        // Write xref
-        $xrefOffset = strlen($output);
-        $output .= $this->writeXref($offsets, $encryptObjNum + 1);
-
-        // Write trailer
-        $output .= $this->writeTrailer($encryptObjNum + 1, $encryptObjNum);
-        $output .= "startxref\n{$xrefOffset}\n%%EOF\n";
-
-        return $output;
-    }
-
-    /**
-     * Collect all objects from the parsed PDF.
-     *
-     * @return array<int, array{object: PdfObject, generation: int}>
-     */
-    private function collectObjects(): array
-    {
-        $objects = [];
-        $xref = $this->parser->getXref();
-
-        foreach ($xref as $objNum => $entry) {
-            if ($objNum === 0 || !($entry['inUse'] ?? true)) {
+        foreach ($this->getObjectNumbers($parser) as $number) {
+            $object = $parser->getObject($number);
+            if ($object === null || $this->isFileStructure($object)) {
                 continue;
             }
 
-            try {
-                $object = $this->parser->getObject($objNum);
-                if ($object !== null) {
-                    $objects[$objNum] = [
-                        'object' => $object,
-                        'generation' => $entry['generation'] ?? 0,
-                    ];
-                }
-            } catch (\Exception $e) {
-                // Skip objects that can't be parsed
+            if ($number === $root->getObjectNumber() && $object instanceof PdfDictionary) {
+                $object = $this->declareExtension($object, $version);
             }
+            // Read it after the object, whose entry may have been corrected.
+            $generation = $parser->getXref()[$number]['generation'];
+            $write($this->encryptObject($object, $handler, $security['key'], $number, $generation), $number, $generation);
         }
 
-        return $objects;
+        $nextNumber = $parser->getNextObjectId();
+        $trailer = new PdfDictionary();
+        $trailer->set('Root', $root);
+
+        $info = $parser->getTrailer()->get('Info');
+        if ($info instanceof PdfDictionary) {
+            // Strings in the trailer itself are never encrypted.
+            $write($this->encryptObject($info, $handler, $security['key'], $nextNumber, 0), $nextNumber, 0);
+            $info = PdfReference::create($nextNumber++);
+        }
+        if ($info instanceof PdfReference) {
+            $trailer->set('Info', $info);
+        }
+
+        $write($security['dictionary'], $nextNumber, 0);
+        $trailer->set('Encrypt', PdfReference::create($nextNumber));
+        $trailer->set('ID', new PdfArray([PdfString::hex($this->getDocumentId()), PdfString::hex(random_bytes(16))]));
+        $trailer->set('Size', PdfNumber::int($nextNumber + 1));
+
+        $xrefOffset = strlen($output);
+        $output .= (new XrefWriter())->write($this->addFreeEntries($entries, $nextNumber), $trailer, $xrefOffset);
+
+        return $output . "startxref\n{$xrefOffset}\n%%EOF\n";
     }
 
     /**
-     * Encrypt a PDF object (streams and strings).
+     * Not available: PdfDocument cannot represent an encrypted document.
+     *
+     * It would be written again without encryption, and without the content of
+     * its pages.
+     *
+     * @deprecated Use encryptToString() or save()
+     *
+     * @throws \LogicException always
      */
-    private function encryptObject(PdfObject $object, EncryptionHandler $handler, int $objNum, int $generation): PdfObject
+    public function encrypt(): PdfDocument
     {
+        throw new \LogicException(
+            'PdfDocument cannot hold an encrypted document. Use encryptToString() or save() instead.',
+        );
+    }
+
+    /**
+     * Get the numbers of the objects to write, in ascending order.
+     *
+     * @return list<int>
+     */
+    private function getObjectNumbers(PdfParser $parser): array
+    {
+        $oldEncrypt = $parser->getTrailer()?->get('Encrypt');
+        $numbers = [];
+
+        foreach ($parser->getXref() as $number => $entry) {
+            $isOldEncrypt = $oldEncrypt instanceof PdfReference && $oldEncrypt->getObjectNumber() === $number;
+            if ($number > 0 && $entry['type'] !== XrefParser::ENTRY_FREE && !$isOldEncrypt) {
+                $numbers[] = $number;
+            }
+        }
+        sort($numbers);
+
+        return $numbers;
+    }
+
+    /**
+     * Check for streams that belong to the structure of the old file.
+     *
+     * Their objects are written one by one, and the new file has its own table.
+     */
+    private function isFileStructure(PdfObject $object): bool
+    {
+        return $object instanceof PdfStream
+            && in_array($object->getDictionary()->getType(), ['XRef', 'ObjStm'], true);
+    }
+
+    /**
+     * Announce AES-256 in the catalog of files before PDF 2.0.
+     */
+    private function declareExtension(PdfDictionary $catalog, string $version): PdfDictionary
+    {
+        if ($this->encryptionMode !== self::AES_256 || version_compare($version, '2.0', '>=')) {
+            return $catalog;
+        }
+
+        $extensions = $catalog->get('Extensions');
+        if ($extensions instanceof PdfReference) {
+            $extensions = $this->getParser()->resolveReference($extensions);
+        }
+        $extensions = $extensions instanceof PdfDictionary ? clone $extensions : new PdfDictionary();
+        $extensions->set('ADBE', PdfDictionary::fromValues([
+            'BaseVersion' => PdfName::create('1.7'),
+            'ExtensionLevel' => 8,
+        ]));
+
+        return (clone $catalog)->set('Extensions', $extensions);
+    }
+
+    /**
+     * Mark object numbers that are not used as free.
+     *
+     * @param array<int, array{offset: int, generation: int, inUse: bool}> $entries
+     * @return array<int, array{offset: int, generation: int, inUse: bool}>
+     */
+    private function addFreeEntries(array $entries, int $lastNumber): array
+    {
+        $free = ['offset' => 0, 'generation' => 65535, 'inUse' => false];
+        $entries[0] = $free;
+
+        // A table without gaps is what the specification asks for. With very
+        // large gaps, separate subsections are the lesser evil.
+        if ($lastNumber + 1 - count($entries) <= self::MAX_FREE_ENTRIES) {
+            for ($number = 1; $number < $lastNumber; $number++) {
+                $entries[$number] ??= $free;
+            }
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Get an encrypted copy of an object.
+     */
+    private function encryptObject(
+        PdfObject $object,
+        EncryptionHandler $handler,
+        string $key,
+        int $number,
+        int $generation,
+    ): PdfObject {
         if ($object instanceof PdfStream) {
-            // Encrypt stream data
-            $data = $object->getData();
-            $encryptedData = $handler->encrypt($data, $this->encryptionKey, $objNum, $generation);
+            $dictionary = StandardDecryptor::withoutCryptFilter($object, $this->getParser());
+            $dictionary = $this->encryptObject($dictionary, $handler, $key, $number, $generation);
+            assert($dictionary instanceof PdfDictionary);
 
-            $dict = clone $object->getDictionary();
-            $dict->set('Length', PdfNumber::int(strlen($encryptedData)));
-
-            return PdfStream::fromData($encryptedData, $dict);
+            return PdfStream::fromEncoded(
+                $dictionary,
+                $handler->encrypt($object->getData(), $key, $number, $generation),
+            );
         }
 
         if ($object instanceof PdfString) {
-            // Encrypt string content
-            $value = $object->getValue();
-            $encrypted = $handler->encrypt($value, $this->encryptionKey, $objNum, $generation);
-            return PdfString::hex(bin2hex($encrypted));
+            return PdfString::hex($handler->encrypt($object->getValue(), $key, $number, $generation));
         }
 
         if ($object instanceof PdfArray) {
-            // Recursively encrypt array elements
-            $newArray = [];
-            foreach ($object as $item) {
-                $newArray[] = $this->encryptObject($item, $handler, $objNum, $generation);
+            $items = [];
+            foreach ($object->getValue() as $item) {
+                $items[] = $this->encryptObject($item, $handler, $key, $number, $generation);
             }
-            return PdfArray::fromValues($newArray);
+
+            return new PdfArray($items);
         }
 
         if ($object instanceof PdfDictionary) {
-            // Recursively encrypt dictionary values
-            $newDict = new PdfDictionary();
-            foreach ($object->getValue() as $key => $value) {
-                $newDict->set($key, $this->encryptObject($value, $handler, $objNum, $generation));
+            $isSignature = StandardDecryptor::isSignature($object);
+            $entries = new PdfDictionary();
+            foreach ($object->getValue() as $name => $value) {
+                $name = (string) $name;
+                $entries->set(
+                    $name,
+                    $isSignature && $name === 'Contents'
+                        ? $value
+                        : $this->encryptObject($value, $handler, $key, $number, $generation),
+                );
             }
-            return $newDict;
+
+            return $entries;
         }
 
         return $object;
     }
 
     /**
-     * Write a PDF object to string.
+     * Get the first part of the file identifier, which the keys depend on.
      */
-    private function writeObject(PdfObject $object): string
+    private function getDocumentId(): string
     {
-        if ($object instanceof PdfStream) {
-            $dict = $object->getDictionary();
-            $data = $object->getData();
-            return $this->writeDictionary($dict) . "\nstream\n" . $data . "\nendstream";
-        }
-
-        if ($object instanceof PdfString) {
-            return $object->toPdfString();
-        }
-
-        if ($object instanceof PdfName) {
-            return $object->toPdfString();
-        }
-
-        if ($object instanceof PdfNumber) {
-            $value = $object->getValue();
-            if (is_int($value)) {
-                return (string) $value;
+        if ($this->documentId === '') {
+            $id = $this->parser?->getTrailer()?->get('ID');
+            if ($id instanceof PdfReference) {
+                $id = $this->parser?->resolveReference($id);
             }
-            $formatted = sprintf('%.10f', $value);
-            $formatted = rtrim($formatted, '0');
-            $formatted = rtrim($formatted, '.');
-            return $formatted;
+            $id = $id instanceof PdfArray ? $id->get(0) : null;
+            $this->documentId = $id instanceof PdfString && $id->length() > 0 ? $id->getValue() : random_bytes(16);
         }
 
-        if ($object instanceof \PdfLib\Parser\Object\PdfBoolean) {
-            return $object->getValue() ? 'true' : 'false';
-        }
-
-        if ($object instanceof \PdfLib\Parser\Object\PdfNull) {
-            return 'null';
-        }
-
-        if ($object instanceof PdfReference) {
-            return $object->toPdfString();
-        }
-
-        if ($object instanceof PdfArray) {
-            $parts = [];
-            foreach ($object as $item) {
-                $parts[] = $this->writeObject($item);
-            }
-            return '[' . implode(' ', $parts) . ']';
-        }
-
-        if ($object instanceof PdfDictionary) {
-            return $this->writeDictionary($object);
-        }
-
-        return 'null';
+        return $this->documentId;
     }
 
     /**
-     * Write a dictionary to string.
+     * Create the file encryption key and the encryption dictionary.
+     *
+     * @return array{key: string, dictionary: PdfDictionary}
      */
-    private function writeDictionary(PdfDictionary $dict): string
-    {
-        if ($dict->isEmpty()) {
-            return '<< >>';
-        }
-
-        $parts = [];
-        foreach ($dict->getValue() as $key => $value) {
-            $parts[] = '/' . $key . ' ' . $this->writeObject($value);
-        }
-
-        return "<<\n" . implode("\n", $parts) . "\n>>";
-    }
-
-    /**
-     * Build encryption dictionary string.
-     */
-    private function buildEncryptionDictionary(array $encryptData): string
+    private function buildSecurity(): array
     {
         $handler = $this->getHandler();
-        $v = $handler->getV();
-        $r = $handler->getR();
-        $p = $this->permissions->getValue();
+        $revision = $handler->getR();
+        $permissions = $this->permissions->getValue();
+        $userPassword = StandardKeyDerivation::encodeNewPassword($this->userPassword, $revision);
+        $ownerPassword = $this->ownerPassword === ''
+            ? $userPassword
+            : StandardKeyDerivation::encodeNewPassword($this->ownerPassword, $revision);
 
-        $dict = "<<\n";
-        $dict .= "/Filter /Standard\n";
-        $dict .= "/V {$v}\n";
-        $dict .= "/R {$r}\n";
+        $dictionary = new PdfDictionary();
+        $dictionary->set('Filter', PdfName::create('Standard'));
+        $dictionary->set('V', PdfNumber::int($handler->getV()));
+        $dictionary->set('R', PdfNumber::int($revision));
+        $dictionary->set('Length', PdfNumber::int($handler->getKeyLength()));
+        $dictionary->set('P', PdfNumber::int($permissions));
 
-        if ($this->encryptionMode === self::AES_256) {
-            // AES-256 specific
-            $dict .= "/Length 256\n";
-            $dict .= "/O <" . bin2hex($encryptData['O']) . ">\n";
-            $dict .= "/U <" . bin2hex($encryptData['U']) . ">\n";
-            $dict .= "/OE <" . bin2hex($encryptData['OE']) . ">\n";
-            $dict .= "/UE <" . bin2hex($encryptData['UE']) . ">\n";
-            $dict .= "/P {$p}\n";
-            $dict .= "/Perms <" . bin2hex($encryptData['Perms']) . ">\n";
-            $dict .= "/CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV3 /Length 32 >> >>\n";
-            $dict .= "/StmF /StdCF\n";
-            $dict .= "/StrF /StdCF\n";
-        } elseif ($this->encryptionMode === self::AES_128) {
-            // AES-128 specific
-            $dict .= "/Length 128\n";
-            $dict .= "/O <" . bin2hex($encryptData['O']) . ">\n";
-            $dict .= "/U <" . bin2hex($encryptData['U']) . ">\n";
-            $dict .= "/P {$p}\n";
-            $dict .= "/EncryptMetadata true\n";
-            $dict .= "/CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV2 /Length 16 >> >>\n";
-            $dict .= "/StmF /StdCF\n";
-            $dict .= "/StrF /StdCF\n";
+        if ($handler instanceof Aes256Handler) {
+            $data = $handler->generateEncryptionData($userPassword, $ownerPassword, $permissions);
+            $key = $data['key'];
+            foreach (['O', 'U', 'OE', 'UE', 'Perms'] as $name) {
+                $dictionary->set($name, PdfString::hex($data[$name]));
+            }
         } else {
-            // RC4
-            $dict .= "/Length " . $handler->getKeyLength() . "\n";
-            $dict .= "/O <" . bin2hex($encryptData['O']) . ">\n";
-            $dict .= "/U <" . bin2hex($encryptData['U']) . ">\n";
-            $dict .= "/P {$p}\n";
+            $ownerKey = $handler->computeOwnerKey($ownerPassword, $userPassword);
+            $key = $handler->computeEncryptionKey($userPassword, $ownerKey, $permissions, $this->getDocumentId());
+            $dictionary->set('O', PdfString::hex($ownerKey));
+            $dictionary->set('U', PdfString::hex(
+                StandardKeyDerivation::computeUserKey($key, $this->getDocumentId(), $revision),
+            ));
         }
 
-        $dict .= ">>";
-
-        return $dict;
-    }
-
-    /**
-     * Write xref table.
-     */
-    private function writeXref(array $offsets, int $size): string
-    {
-        $output = "xref\n";
-        $output .= "0 {$size}\n";
-
-        // Object 0 is always free
-        $output .= "0000000000 65535 f \n";
-
-        for ($i = 1; $i < $size; $i++) {
-            $offset = $offsets[$i] ?? 0;
-            $output .= sprintf("%010d %05d n \n", $offset, 0);
+        if ($handler->getV() >= 4) {
+            $filter = PdfDictionary::fromValues([
+                'Type' => PdfName::create('CryptFilter'),
+                'AuthEvent' => PdfName::create('DocOpen'),
+                'CFM' => PdfName::create($handler->getV() === 5 ? 'AESV3' : 'AESV2'),
+                'Length' => intdiv($handler->getKeyLength(), 8),
+            ]);
+            $dictionary->set('CF', PdfDictionary::fromValues(['StdCF' => $filter]));
+            $dictionary->set('StmF', PdfName::create('StdCF'));
+            $dictionary->set('StrF', PdfName::create('StdCF'));
+            $dictionary->set('EncryptMetadata', PdfBoolean::create(true));
         }
 
-        return $output;
-    }
-
-    /**
-     * Write trailer.
-     */
-    private function writeTrailer(int $size, int $encryptObjNum): string
-    {
-        // Get Root reference from parser
-        $trailer = $this->parser->getTrailer();
-        $rootRef = $trailer->get('Root');
-        $infoRef = $trailer->get('Info');
-
-        $output = "trailer\n<<\n";
-        $output .= "/Size {$size}\n";
-
-        if ($rootRef !== null) {
-            $output .= "/Root " . $rootRef->toPdfString() . "\n";
-        }
-
-        if ($infoRef !== null) {
-            $output .= "/Info " . $infoRef->toPdfString() . "\n";
-        }
-
-        $output .= "/Encrypt {$encryptObjNum} 0 R\n";
-        $output .= "/ID [<" . bin2hex($this->documentId) . "> <" . bin2hex($this->documentId) . ">]\n";
-        $output .= ">>\n";
-
-        return $output;
+        return ['key' => $key, 'dictionary' => $dictionary];
     }
 
     /**
      * Get encryption dictionary values.
      *
+     * For AES-256 the file key is random, so O, U, OE, UE and Perms differ from
+     * call to call and from those in the output of encryptToString().
+     *
      * @return array{
      *     Filter: string,
      *     V: int,
      *     R: int,
-     *     Length?: int,
+     *     Length: int,
      *     O: string,
      *     U: string,
      *     P: int,
-     *     EncryptMetadata?: bool,
-     *     CF?: array,
+     *     EncryptMetadata: bool,
+     *     CF?: array<string, array<string, int|string>>,
      *     StmF?: string,
      *     StrF?: string,
      *     OE?: string,
@@ -654,61 +596,43 @@ final class Encryptor
      */
     public function getEncryptionDictionary(): array
     {
+        $dictionary = $this->buildSecurity()['dictionary'];
+        $getString = static function (string $name) use ($dictionary): string {
+            $value = $dictionary->get($name);
+            return $value instanceof PdfString ? $value->getValue() : '';
+        };
         $handler = $this->getHandler();
-        $documentId = random_bytes(16);
 
-        $dict = [
+        $result = [
             'Filter' => 'Standard',
             'V' => $handler->getV(),
             'R' => $handler->getR(),
+            'Length' => $handler->getKeyLength(),
+            'O' => $getString('O'),
+            'U' => $getString('U'),
             'P' => $this->permissions->getValue(),
             'EncryptMetadata' => true,
         ];
 
-        if ($this->encryptionMode === self::AES_256) {
-            $aes256 = new Aes256Handler();
-            $encData = $aes256->generateEncryptionData(
-                $this->userPassword,
-                $this->ownerPassword ?: $this->userPassword,
-                $this->permissions->getValue()
-            );
-
-            $dict['O'] = $encData['O'];
-            $dict['U'] = $encData['U'];
-            $dict['OE'] = $encData['OE'];
-            $dict['UE'] = $encData['UE'];
-            $dict['Perms'] = $encData['Perms'];
-        } else {
-            $dict['Length'] = $handler->getKeyLength();
-
-            $ownerKey = $handler->computeOwnerKey(
-                $this->ownerPassword ?: $this->userPassword,
-                $this->userPassword
-            );
-
-            $encryptionKey = $handler->computeEncryptionKey(
-                $this->userPassword,
-                $ownerKey,
-                $this->permissions->getValue(),
-                $documentId
-            );
-
-            $dict['O'] = $ownerKey;
-            $dict['U'] = $handler->computeUserKey($encryptionKey);
-
-            if ($this->encryptionMode === self::AES_128) {
-                $dict['CF'] = [
-                    'StdCF' => [
-                        'CFM' => 'AESV2',
-                        'Length' => 16,
-                    ],
-                ];
-                $dict['StmF'] = 'StdCF';
-                $dict['StrF'] = 'StdCF';
-            }
+        if ($handler->getV() >= 4) {
+            $result['CF'] = [
+                'StdCF' => [
+                    'AuthEvent' => 'DocOpen',
+                    'CFM' => $handler->getV() === 5 ? 'AESV3' : 'AESV2',
+                    'Length' => intdiv($handler->getKeyLength(), 8),
+                ],
+            ];
+            $result['StmF'] = 'StdCF';
+            $result['StrF'] = 'StdCF';
         }
 
-        return $dict;
+        if ($handler->getV() === 5) {
+            $result['OE'] = $getString('OE');
+            $result['UE'] = $getString('UE');
+            $result['Perms'] = $getString('Perms');
+        }
+
+        return $result;
     }
 
     /**
@@ -729,12 +653,11 @@ final class Encryptor
     }
 
     /**
-     * Ensure PDF is loaded.
+     * Get the parser of the loaded document.
      */
-    private function ensureLoaded(): void
+    private function getParser(): PdfParser
     {
-        if ($this->parser === null) {
-            throw new \RuntimeException('No PDF loaded. Call loadFile() or loadContent() first.');
-        }
+        return $this->parser
+            ?? throw new \RuntimeException('No PDF loaded. Call loadFile() or loadContent() first.');
     }
 }

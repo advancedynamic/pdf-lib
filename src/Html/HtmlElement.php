@@ -233,7 +233,9 @@ class HtmlElement
             'div', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
             'ul', 'ol', 'li', 'table', 'tr', 'blockquote',
             'pre', 'hr', 'header', 'footer', 'section', 'article',
-            'nav', 'aside', 'figure', 'figcaption',
+            'nav', 'aside', 'figure', 'figcaption', 'main', 'address',
+            'dl', 'dt', 'dd', 'form', 'fieldset', 'legend', 'details',
+            'summary', 'center', 'caption', 'hgroup', 'dialog', 'search',
         ], true);
     }
 
@@ -245,6 +247,9 @@ class HtmlElement
         return in_array($this->tagName, [
             'span', 'a', 'strong', 'b', 'em', 'i', 'u',
             'code', 'sub', 'sup', 'small', 'mark', 'text',
+            's', 'strike', 'del', 'ins', 'big', 'kbd', 'samp', 'tt',
+            'var', 'cite', 'dfn', 'abbr', 'q', 'label', 'font', 'time',
+            'img', 'br',
         ], true);
     }
 
@@ -374,22 +379,22 @@ class HtmlElement
     }
 
     /**
-     * Get colspan for table cells.
+     * Get colspan for table cells, from 1 to 1000.
      */
     public function getColspan(): int
     {
         $colspan = $this->getAttribute('colspan');
 
-        return $colspan !== null ? (int) $colspan : 1;
+        return max(1, min(1000, (int) $colspan));
     }
 
     /**
-     * Get rowspan for table cells.
+     * Get rowspan for table cells, from 1 to 65534.
      */
     public function getRowspan(): int
     {
         $rowspan = $this->getAttribute('rowspan');
 
-        return $rowspan !== null ? (int) $rowspan : 1;
+        return max(1, min(65534, (int) $rowspan));
     }
 }

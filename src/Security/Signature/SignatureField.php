@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace PdfLib\Security\Signature;
 
+use PdfLib\Font\EmbeddableFont;
+
 /**
  * PDF Signature Field - Widget annotation for digital signatures.
  *
@@ -42,6 +44,7 @@ final class SignatureField
     private bool $visible = true;
     private ?string $backgroundImage = null;
     private ?string $customAppearance = null;
+    private ?EmbeddableFont $font = null;
 
     // Signature type
     private int $signatureType = self::TYPE_APPROVAL;
@@ -391,6 +394,26 @@ final class SignatureField
     public function setCustomAppearance(string $appearance): self
     {
         $this->customAppearance = $appearance;
+        return $this;
+    }
+
+    /**
+     * Get the font for the text of a visible signature.
+     */
+    public function getFont(): ?EmbeddableFont
+    {
+        return $this->font;
+    }
+
+    /**
+     * Set a font to embed for the text of a visible signature, instead of Helvetica.
+     *
+     * PDF/A needs one. A custom appearance uses it with the resource name /Helv, and
+     * shows text in the form that EmbeddableFont::encodeText() returns.
+     */
+    public function setFont(EmbeddableFont $font): self
+    {
+        $this->font = $font;
         return $this;
     }
 

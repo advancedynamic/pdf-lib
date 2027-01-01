@@ -35,7 +35,7 @@ final class RadioButtonGroup
 
     private string $name;
     private int $page = 1;
-    /** @var array<string, RadioButtonOption> */
+    /** @var array<int|string, RadioButtonOption> Numeric option values become integer keys */
     private array $options = [];
     private ?string $selectedValue = null;
     private bool $noToggleToOff = true;
@@ -134,8 +134,8 @@ final class RadioButtonGroup
     {
         if (isset($this->options[$value])) {
             $this->selectedValue = $value;
-            foreach ($this->options as $optValue => $option) {
-                $option->setSelected($optValue === $value);
+            foreach ($this->options as $option) {
+                $option->setSelected($option->getOptionValue() === $value);
             }
         }
         return $this;
@@ -156,7 +156,7 @@ final class RadioButtonGroup
     /**
      * Get all options.
      *
-     * @return array<string, RadioButtonOption>
+     * @return array<int|string, RadioButtonOption>
      */
     public function getOptions(): array
     {

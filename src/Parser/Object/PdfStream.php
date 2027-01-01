@@ -21,9 +21,8 @@ final class PdfStream extends PdfObject
     public function __construct(
         private PdfDictionary $dictionary,
         private string $data,
-        private bool $isDecoded = false
-    ) {
-    }
+        private bool $isDecoded = false,
+    ) {}
 
     /**
      * Create a stream from raw data (will be encoded on output).
@@ -70,12 +69,15 @@ final class PdfStream extends PdfObject
     }
 
     /**
-     * Set the stream data.
+     * Replace the stream data with unencoded data.
+     *
+     * The entries that describe the encoding of the old data are removed.
      */
     public function setData(string $data): self
     {
         $this->data = $data;
         $this->isDecoded = true;
+        $this->dictionary->remove(PdfName::FILTER)->remove('DecodeParms');
         return $this;
     }
 
@@ -136,7 +138,7 @@ final class PdfStream extends PdfObject
             $this->dictionary->set(PdfName::FILTER, PdfName::create($filters));
         } else {
             $filterArray = new PdfArray(
-                array_map(fn (string $f) => PdfName::create($f), $filters)
+                array_map(fn(string $f) => PdfName::create($f), $filters),
             );
             $this->dictionary->set(PdfName::FILTER, $filterArray);
         }

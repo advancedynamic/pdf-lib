@@ -88,11 +88,11 @@ final class DropdownField extends FormField
             // Each option is [exportValue, displayValue] or just string
             if ($option['value'] !== $option['display']) {
                 $optArray->push(PdfArray::fromValues([
-                    PdfString::literal($option['value']),
-                    PdfString::literal($option['display']),
+                    TextString::encode($option['value']),
+                    TextString::encode($option['display']),
                 ]));
             } else {
-                $optArray->push(PdfString::literal($option['value']));
+                $optArray->push(TextString::encode($option['value']));
             }
         }
         $dict->set('Opt', $optArray);
@@ -267,6 +267,14 @@ final class DropdownField extends FormField
     }
 
     /**
+     * Get font name.
+     */
+    public function getFontName(): string
+    {
+        return $this->fontName;
+    }
+
+    /**
      * Set font.
      */
     public function setFont(string $fontName, float $fontSize): static
@@ -294,7 +302,7 @@ final class DropdownField extends FormField
 
         if ($this->textColor !== null) {
             $da .= sprintf(
-                '%.3f %.3f %.3f rg ',
+                '%.3F %.3F %.3F rg ',
                 $this->textColor[0],
                 $this->textColor[1],
                 $this->textColor[2]
@@ -303,7 +311,7 @@ final class DropdownField extends FormField
             $da .= '0 g ';
         }
 
-        $da .= sprintf('/%s %.1f Tf', $this->fontName, $this->fontSize);
+        $da .= sprintf('/%s %.1F Tf', $this->fontName, $this->fontSize);
 
         return $da;
     }
@@ -349,24 +357,24 @@ final class DropdownField extends FormField
         // Background
         if ($this->backgroundColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f rg ',
+                '%.3F %.3F %.3F rg ',
                 $this->backgroundColor[0],
                 $this->backgroundColor[1],
                 $this->backgroundColor[2]
             );
-            $content .= sprintf('0 0 %.4f %.4f re f ', $width, $height);
+            $content .= sprintf('0 0 %.4F %.4F re f ', $width, $height);
         }
 
         // Border
         if ($this->borderColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f RG ',
+                '%.3F %.3F %.3F RG ',
                 $this->borderColor[0],
                 $this->borderColor[1],
                 $this->borderColor[2]
             );
-            $content .= sprintf('%.4f w ', $this->borderWidth);
-            $content .= sprintf('0 0 %.4f %.4f re S ', $width, $height);
+            $content .= sprintf('%.4F w ', $this->borderWidth);
+            $content .= sprintf('0 0 %.4F %.4F re S ', $width, $height);
         }
 
         // Dropdown arrow
@@ -374,9 +382,9 @@ final class DropdownField extends FormField
         $arrowX = $width - $arrowSize - 4;
         $arrowY = ($height - $arrowSize * 0.5) / 2;
         $content .= '0 g ';
-        $content .= sprintf('%.4f %.4f m ', $arrowX, $arrowY + $arrowSize * 0.5);
-        $content .= sprintf('%.4f %.4f l ', $arrowX + $arrowSize, $arrowY + $arrowSize * 0.5);
-        $content .= sprintf('%.4f %.4f l ', $arrowX + $arrowSize / 2, $arrowY);
+        $content .= sprintf('%.4F %.4F m ', $arrowX, $arrowY + $arrowSize * 0.5);
+        $content .= sprintf('%.4F %.4F l ', $arrowX + $arrowSize, $arrowY + $arrowSize * 0.5);
+        $content .= sprintf('%.4F %.4F l ', $arrowX + $arrowSize / 2, $arrowY);
         $content .= 'f ';
 
         // Selected text
@@ -384,7 +392,7 @@ final class DropdownField extends FormField
         if ($displayText !== null) {
             if ($this->textColor !== null) {
                 $content .= sprintf(
-                    '%.3f %.3f %.3f rg ',
+                    '%.3F %.3F %.3F rg ',
                     $this->textColor[0],
                     $this->textColor[1],
                     $this->textColor[2]
@@ -394,9 +402,9 @@ final class DropdownField extends FormField
             }
 
             $content .= 'BT ';
-            $content .= sprintf('/%s %.1f Tf ', $this->fontName, $this->fontSize);
+            $content .= sprintf('/%s %.1F Tf ', $this->fontName, $this->fontSize);
             $textY = ($height - $this->fontSize) / 2 + 2;
-            $content .= sprintf('%.4f %.4f Td ', 4.0, $textY);
+            $content .= sprintf('%.4F %.4F Td ', 4.0, $textY);
             $content .= sprintf('(%s) Tj ', $this->escapeText($displayText));
             $content .= 'ET ';
         }

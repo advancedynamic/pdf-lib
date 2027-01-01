@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace PdfLib\Form;
 
+use PdfLib\Font\FontFactory;
 use PdfLib\Parser\Object\PdfArray;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
 use PdfLib\Parser\Object\PdfNumber;
+use PdfLib\Parser\Object\PdfObject;
 use PdfLib\Parser\Object\PdfReference;
 use PdfLib\Parser\Object\PdfStream;
 use PdfLib\Parser\Object\PdfString;
@@ -139,10 +141,10 @@ final class FormWriter
         $widgetDict = $field->toWidgetDictionary($pageRef);
 
         // Generate and add appearance stream
-        $appearanceRef = $this->createAppearanceStream($field);
-        if ($appearanceRef !== null) {
+        $appearance = $this->createNormalAppearance($field);
+        if ($appearance !== null) {
             $apDict = new PdfDictionary();
-            $apDict->set('N', $appearanceRef);
+            $apDict->set('N', $appearance);
             $widgetDict->set('AP', $apDict);
         }
 
@@ -156,6 +158,35 @@ final class FormWriter
             $this->pageAnnotations[$page] = [];
         }
         $this->pageAnnotations[$page][] = $fieldRef;
+    }
+
+    /**
+     * Create the value of the /N entry: a stream, or one stream per state.
+     */
+    private function createNormalAppearance(FormField $field): ?PdfObject
+    {
+        if ($field instanceof CheckboxField) {
+            $states = new PdfDictionary();
+            foreach ([
+                $field->getExportValue() => $field->generateCheckedAppearance(),
+                'Off' => $field->generateUncheckedAppearance(),
+            ] as $state => $content) {
+                $reference = $this->createAppearanceStream($field, $content);
+                if ($reference !== null) {
+                    $states->set((string) $state, $reference);
+                }
+            }
+            return $states;
+        }
+
+        $value = $field->getValue();
+        if (is_string($value) && TextString::toWinAnsi($value) === null) {
+            // The standard fonts cannot show this text, but the viewer may.
+            $this->needsAppearances = true;
+            return null;
+        }
+
+        return $this->createAppearanceStream($field, $field->generateAppearance());
     }
 
     /**
@@ -178,6 +209,11 @@ final class FormWriter
 
             // Build widget dictionary for option
             $widgetDict = $option->toWidgetDictionary(null);
+
+            // The kids are widgets only. With a name they would be fields of their own.
+            foreach (['T', 'FT', 'Ff', 'V', 'DV'] as $key) {
+                $widgetDict->remove($key);
+            }
 
             // Add appearance streams
             if ($selectedAppRef !== null && $unselectedAppRef !== null) {
@@ -223,10 +259,9 @@ final class FormWriter
     /**
      * Create appearance stream for a field.
      */
-    private function createAppearanceStream(FormField $field): ?PdfReference
+    private function createAppearanceStream(FormField $field, string $content): ?PdfReference
     {
-        $content = $field->generateAppearance();
-        if (empty($content)) {
+        if ($content === '') {
             return null;
         }
 
@@ -310,9 +345,8 @@ final class FormWriter
         // Add field-specific fonts
         if ($field instanceof TextField || $field instanceof DropdownField || $field instanceof ListBoxField) {
             // These fields may use custom fonts
-            if (isset($this->fontRefs['Helvetica'])) {
-                $fontDict->set('Helvetica', $this->fontRefs['Helvetica']);
-            }
+            $fontName = $field->getFontName();
+            $fontDict->set($fontName, $this->getFontReference($fontName));
         }
 
         if ($fontDict->count() > 0) {
@@ -320,6 +354,30 @@ final class FormWriter
         }
 
         return $resources;
+    }
+
+    /**
+     * Get the font object for a font name used in a default appearance string.
+     */
+    private function getFontReference(string $fontName): PdfReference
+    {
+        $aliases = ['Helv' => 'Helvetica', 'ZaDb' => 'ZapfDingbats'];
+        $fontName = $aliases[$fontName] ?? $fontName;
+
+        if (!isset($this->fontRefs[$fontName])) {
+            // Throws for fonts that are not among the standard 14.
+            $baseFont = FontFactory::create($fontName)->getPostScriptName();
+            $font = new PdfDictionary();
+            $font->set('Type', PdfName::create('Font'));
+            $font->set('Subtype', PdfName::create('Type1'));
+            $font->set('BaseFont', PdfName::create($baseFont));
+            if (!in_array($baseFont, ['Symbol', 'ZapfDingbats'], true)) {
+                $font->set('Encoding', PdfName::create('WinAnsiEncoding'));
+            }
+            $this->fontRefs[$fontName] = $this->writer->addObject($font);
+        }
+
+        return $this->fontRefs[$fontName];
     }
 
     /**
@@ -366,6 +424,10 @@ final class FormWriter
         }
         if (isset($this->fontRefs['ZapfDingbats'])) {
             $fontDict->set('ZaDb', $this->fontRefs['ZapfDingbats']);
+        }
+        // Default appearance strings use the plain names.
+        foreach ($this->fontRefs as $fontName => $fontRef) {
+            $fontDict->set($fontName, $fontRef);
         }
         if ($fontDict->count() > 0) {
             $dr->set('Font', $fontDict);

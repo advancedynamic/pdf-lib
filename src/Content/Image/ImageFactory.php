@@ -9,21 +9,19 @@ namespace PdfLib\Content\Image;
  */
 final class ImageFactory
 {
+    private const MAX_FILE_SIZE = 64 * 1024 * 1024;
+    private const MAX_REDIRECTS = 3;
+    private const TIMEOUT = 30;
+
     /**
-     * Load an image from a file.
+     * Load an image from a local file.
+     *
+     * URLs and stream wrappers are refused. The path itself is not restricted:
+     * callers that take it from a document must check it.
      */
     public static function fromFile(string $path): Image
     {
-        if (!file_exists($path)) {
-            throw new \InvalidArgumentException("Image file not found: $path");
-        }
-
-        $data = file_get_contents($path);
-        if ($data === false) {
-            throw new \RuntimeException("Could not read image file: $path");
-        }
-
-        return self::fromString($data, $path);
+        return self::fromString(self::readFile($path), $path);
     }
 
     /**
@@ -49,11 +47,7 @@ final class ImageFactory
      */
     public static function jpeg(string $path): Image
     {
-        $data = file_get_contents($path);
-        if ($data === false) {
-            throw new \RuntimeException("Could not read JPEG file: $path");
-        }
-        return Image::fromJpegData($data);
+        return Image::fromJpegData(self::readFile($path));
     }
 
     /**
@@ -61,11 +55,7 @@ final class ImageFactory
      */
     public static function png(string $path): Image
     {
-        $data = file_get_contents($path);
-        if ($data === false) {
-            throw new \RuntimeException("Could not read PNG file: $path");
-        }
-        return Image::fromPngData($data);
+        return Image::fromPngData(self::readFile($path));
     }
 
     /**
@@ -106,34 +96,40 @@ final class ImageFactory
      */
     public static function fromImagick(\Imagick $imagick, string $format = 'png'): Image
     {
+        if (!in_array($format, ['jpeg', 'jpg', 'png'], true)) {
+            throw new \InvalidArgumentException("Unsupported format: $format");
+        }
+
         $imagick->setImageFormat($format);
         $data = $imagick->getImageBlob();
 
         return match ($format) {
             'jpeg', 'jpg' => Image::fromJpegData($data),
             'png' => Image::fromPngData($data),
-            default => throw new \InvalidArgumentException("Unsupported format: $format"),
         };
     }
 
     /**
-     * Create an image from a URL.
+     * Download an image over HTTP or HTTPS.
+     *
+     * By default only public Internet addresses are contacted, also after a
+     * redirect, so that a URL from a document cannot reach internal services.
+     *
+     * @param bool $allowPrivateHosts Also allow loopback, private and link-local
+     *                                addresses. Only for URLs that you trust.
+     *
+     * @throws \InvalidArgumentException if the URL is not allowed or the data is
+     *                                   not a supported image
+     * @throws \RuntimeException if the download fails
      */
-    public static function fromUrl(string $url): Image
+    public static function fromUrl(string $url, bool $allowPrivateHosts = false): Image
     {
-        $context = stream_context_create([
-            'http' => [
-                'timeout' => 30,
-                'user_agent' => 'PdfLib/1.0',
-            ],
-        ]);
-
-        $data = @file_get_contents($url, false, $context);
-        if ($data === false) {
-            throw new \RuntimeException("Could not fetch image from URL: $url");
-        }
-
-        return self::fromString($data, $url);
+        return self::fromString((new ImageDownloader(
+            self::MAX_FILE_SIZE,
+            self::MAX_REDIRECTS,
+            self::TIMEOUT,
+            $allowPrivateHosts,
+        ))->download($url), $url);
     }
 
     /**
@@ -146,6 +142,8 @@ final class ImageFactory
         int $green = 200,
         int $blue = 200
     ): Image {
+        Image::checkDimensions($width, $height);
+
         // Create raw RGB data
         $pixel = chr($red) . chr($green) . chr($blue);
         $row = str_repeat($pixel, $width);
@@ -202,11 +200,11 @@ final class ImageFactory
      */
     public static function isSupported(string $path): bool
     {
-        if (!file_exists($path)) {
+        if (!self::isLocalFile($path)) {
             return false;
         }
 
-        $data = file_get_contents($path, false, null, 0, 16);
+        $data = @file_get_contents($path, false, null, 0, 16);
         if ($data === false) {
             return false;
         }
@@ -223,5 +221,28 @@ final class ImageFactory
     public static function getSupportedFormats(): array
     {
         return ['jpeg', 'jpg', 'png'];
+    }
+
+    private static function isLocalFile(string $path): bool
+    {
+        // A single letter is a Windows drive, anything longer a stream wrapper.
+        return preg_match('/^[a-z][a-z0-9+.-]+:/i', $path) !== 1 && is_file($path);
+    }
+
+    private static function readFile(string $path): string
+    {
+        if (!self::isLocalFile($path)) {
+            throw new \InvalidArgumentException("Image file not found: $path");
+        }
+
+        $data = @file_get_contents($path, false, null, 0, self::MAX_FILE_SIZE + 1);
+        if ($data === false) {
+            throw new \RuntimeException("Could not read image file: $path");
+        }
+        if (strlen($data) > self::MAX_FILE_SIZE) {
+            throw new \InvalidArgumentException("Image file is too large: $path");
+        }
+
+        return $data;
     }
 }

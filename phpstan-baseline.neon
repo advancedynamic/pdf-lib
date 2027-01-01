@@ -1,0 +1,1391 @@
+parameters:
+	ignoreErrors:
+		-
+			message: "#^Parameter \\#1 \\$color of method PdfLib\\\\Content\\\\ContentStream\\:\\:setFillColor\\(\\) expects PdfLib\\\\Color\\\\Color, PdfLib\\\\Color\\\\Color\\|null given\\.$#"
+			count: 1
+			path: src/Content/Graphics/Shape.php
+
+		-
+			message: "#^Parameter \\#1 \\$color of method PdfLib\\\\Content\\\\ContentStream\\:\\:setStrokeColor\\(\\) expects PdfLib\\\\Color\\\\Color, PdfLib\\\\Color\\\\Color\\|null given\\.$#"
+			count: 1
+			path: src/Content/Graphics/Shape.php
+
+		-
+			message: "#^Cannot access offset 1 on array\\|false\\.$#"
+			count: 3
+			path: src/Content/Image/Image.php
+
+		-
+			message: "#^Property PdfLib\\\\Content\\\\Image\\\\Image\\:\\:\\$decode type has no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Content/Image/Image.php
+
+		-
+			message: "#^Property PdfLib\\\\Content\\\\Table\\\\Table\\:\\:\\$fontFamily is never read, only written\\.$#"
+			count: 1
+			path: src/Content/Table/Table.php
+
+		-
+			message: "#^Property PdfLib\\\\Content\\\\Table\\\\Table\\:\\:\\$headerBold is never read, only written\\.$#"
+			count: 1
+			path: src/Content/Table/Table.php
+
+		-
+			message: "#^Property PdfLib\\\\Content\\\\Table\\\\Table\\:\\:\\$headerRows is never read, only written\\.$#"
+			count: 1
+			path: src/Content/Table/Table.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getBackgroundColor\\(\\) should return string\\|null but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getBorderColor\\(\\) should return string\\|null but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getBorderWidth\\(\\) should return float\\|null but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getFontFamily\\(\\) should return string\\|null but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getFontSize\\(\\) should return float\\|null but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getPaddingBottom\\(\\) should return float but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getPaddingLeft\\(\\) should return float but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getPaddingRight\\(\\) should return float but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getPaddingTop\\(\\) should return float but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:getTextColor\\(\\) should return string\\|null but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:hasBorderBottom\\(\\) should return bool but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:hasBorderLeft\\(\\) should return bool but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:hasBorderRight\\(\\) should return bool but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Method PdfLib\\\\Content\\\\Table\\\\TableCell\\:\\:hasBorderTop\\(\\) should return bool but returns mixed\\.$#"
+			count: 1
+			path: src/Content/Table/TableCell.php
+
+		-
+			message: "#^Comparison operation \"\\>\" between int\\<1, max\\> and 0 is always true\\.$#"
+			count: 1
+			path: src/Content/Text/Paragraph.php
+
+		-
+			message: "#^Else branch is unreachable because ternary operator condition is always true\\.$#"
+			count: 1
+			path: src/Content/Text/Paragraph.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 6
+			path: src/Document/Metadata.php
+
+		-
+			message: "#^Cannot call method getFields\\(\\) on PdfLib\\\\Form\\\\AcroForm\\|null\\.$#"
+			count: 1
+			path: src/Document/PdfDocument.php
+
+		-
+			message: "#^Cannot call method getRadioGroups\\(\\) on PdfLib\\\\Form\\\\AcroForm\\|null\\.$#"
+			count: 1
+			path: src/Document/PdfDocument.php
+
+		-
+			message: "#^Parameter \\#1 \\$contentRefs of method PdfLib\\\\Page\\\\Page\\:\\:toDictionary\\(\\) expects array\\<string, PdfLib\\\\Parser\\\\Object\\\\PdfReference\\>, array\\<int, PdfLib\\\\Parser\\\\Object\\\\PdfReference\\> given\\.$#"
+			count: 1
+			path: src/Document/PdfDocument.php
+
+		-
+			message: "#^Parameter \\#1 \\$enabled of method PdfLib\\\\Writer\\\\PdfWriter\\:\\:setCompression\\(\\) expects bool, mixed given\\.$#"
+			count: 1
+			path: src/Document/PdfDocument.php
+
+		-
+			message: "#^Parameter \\#1 \\$level of method PdfLib\\\\Writer\\\\PdfWriter\\:\\:setCompressionLevel\\(\\) expects int, mixed given\\.$#"
+			count: 1
+			path: src/Document/PdfDocument.php
+
+		-
+			message: "#^Parameter \\#2 \\$compress of method PdfLib\\\\Writer\\\\StreamWriter\\:\\:createContentStream\\(\\) expects bool, mixed given\\.$#"
+			count: 1
+			path: src/Document/PdfDocument.php
+
+		-
+			message: "#^Argument of an invalid type array\\<int, string\\>\\|false supplied for foreach, only iterables are supported\\.$#"
+			count: 2
+			path: src/Export/Docx/DocxWriter.php
+
+		-
+			message: "#^Method PdfLib\\\\Export\\\\Docx\\\\DocxWriter\\:\\:getContent\\(\\) should return string but returns string\\|false\\.$#"
+			count: 1
+			path: src/Export/Docx/DocxWriter.php
+
+		-
+			message: "#^Argument of an invalid type array\\<int, string\\>\\|false supplied for foreach, only iterables are supported\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Call to an undefined method PdfLib\\\\Parser\\\\Object\\\\PdfArray\\:\\:getValues\\(\\)\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Call to an undefined method PdfLib\\\\Parser\\\\Object\\\\PdfStream\\:\\:getDecodedContent\\(\\)\\.$#"
+			count: 2
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Method PdfLib\\\\Export\\\\Docx\\\\PdfToDocxConverter\\:\\:decodeString\\(\\) should return string but returns string\\|null\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Parameter \\#1 \\$ref of method PdfLib\\\\Parser\\\\PdfParser\\:\\:resolveReference\\(\\) expects PdfLib\\\\Parser\\\\Object\\\\PdfReference, PdfLib\\\\Parser\\\\Object\\\\PdfObject given\\.$#"
+			count: 2
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Parameter \\#1 \\$ref of method PdfLib\\\\Parser\\\\PdfParser\\:\\:resolveReference\\(\\) expects PdfLib\\\\Parser\\\\Object\\\\PdfReference, PdfLib\\\\Parser\\\\Object\\\\PdfObject\\|null given\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Parameter \\#1 \\$ref of method PdfLib\\\\Parser\\\\PdfParser\\:\\:resolveReference\\(\\) expects PdfLib\\\\Parser\\\\Object\\\\PdfReference, mixed given\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function strtolower expects string, mixed given\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Property PdfLib\\\\Export\\\\Docx\\\\PdfToDocxConverter\\:\\:\\$extractImages is never read, only written\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Property PdfLib\\\\Export\\\\Docx\\\\PdfToDocxConverter\\:\\:\\$pageRange type has no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Property PdfLib\\\\Export\\\\Docx\\\\PdfToDocxConverter\\:\\:\\$preserveLayout is never read, only written\\.$#"
+			count: 1
+			path: src/Export/Docx/PdfToDocxConverter.php
+
+		-
+			message: "#^Argument of an invalid type array\\<int, string\\>\\|false supplied for foreach, only iterables are supported\\.$#"
+			count: 1
+			path: src/Export/Xlsx/PdfToXlsxConverter.php
+
+		-
+			message: "#^Call to an undefined method PdfLib\\\\Parser\\\\Object\\\\PdfArray\\:\\:getValues\\(\\)\\.$#"
+			count: 1
+			path: src/Export/Xlsx/PdfToXlsxConverter.php
+
+		-
+			message: "#^Call to an undefined method PdfLib\\\\Parser\\\\Object\\\\PdfStream\\:\\:getDecodedContent\\(\\)\\.$#"
+			count: 2
+			path: src/Export/Xlsx/PdfToXlsxConverter.php
+
+		-
+			message: "#^Method PdfLib\\\\Export\\\\Xlsx\\\\PdfToXlsxConverter\\:\\:decodeString\\(\\) should return string but returns string\\|null\\.$#"
+			count: 1
+			path: src/Export/Xlsx/PdfToXlsxConverter.php
+
+		-
+			message: "#^Parameter \\#1 \\$ref of method PdfLib\\\\Parser\\\\PdfParser\\:\\:resolveReference\\(\\) expects PdfLib\\\\Parser\\\\Object\\\\PdfReference, mixed given\\.$#"
+			count: 1
+			path: src/Export/Xlsx/PdfToXlsxConverter.php
+
+		-
+			message: "#^Property PdfLib\\\\Export\\\\Xlsx\\\\PdfToXlsxConverter\\:\\:\\$pageRange type has no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Export/Xlsx/PdfToXlsxConverter.php
+
+		-
+			message: "#^Variable \\$currentRow in empty\\(\\) always exists and is not falsy\\.$#"
+			count: 1
+			path: src/Export/Xlsx/PdfToXlsxConverter.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 2
+			path: src/Export/Xlsx/XlsxSheet.php
+
+		-
+			message: "#^Part \\$value \\(mixed\\) of encapsed string cannot be cast to string\\.$#"
+			count: 1
+			path: src/Export/Xlsx/XlsxSheet.php
+
+		-
+			message: "#^Argument of an invalid type array\\<int, string\\>\\|false supplied for foreach, only iterables are supported\\.$#"
+			count: 2
+			path: src/Export/Xlsx/XlsxWriter.php
+
+		-
+			message: "#^Method PdfLib\\\\Export\\\\Xlsx\\\\XlsxWriter\\:\\:getContent\\(\\) should return string but returns string\\|false\\.$#"
+			count: 1
+			path: src/Export/Xlsx/XlsxWriter.php
+
+		-
+			message: "#^Method PdfLib\\\\Font\\\\FontMetrics\\:\\:getBoundingBox\\(\\) should return array\\{int, int, int, int\\} but returns array\\<string, int\\>\\.$#"
+			count: 1
+			path: src/Font/FontMetrics.php
+
+		-
+			message: "#^Comparison operation \"\\<\\=\" between int\\<32, 255\\> and 255 is always true\\.$#"
+			count: 1
+			path: src/Font/Type1Font.php
+
+		-
+			message: "#^Parameter \\$bbox of class PdfLib\\\\Font\\\\FontMetrics constructor expects array\\<string, int\\>, array\\<int, int\\> given\\.$#"
+			count: 11
+			path: src/Font/Type1Font.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 2
+			path: src/Form/CheckboxField.php
+
+		-
+			message: "#^Parameter \\#1 \\$name of class PdfLib\\\\Form\\\\CheckboxField constructor expects string, mixed given\\.$#"
+			count: 1
+			path: src/Form/CheckboxField.php
+
+		-
+			message: "#^Cannot cast mixed to float\\.$#"
+			count: 1
+			path: src/Form/DropdownField.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 2
+			path: src/Form/DropdownField.php
+
+		-
+			message: "#^Parameter \\#1 \\$name of class PdfLib\\\\Form\\\\DropdownField constructor expects string, mixed given\\.$#"
+			count: 1
+			path: src/Form/DropdownField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\DropdownField\\:\\:\\$defaultValue \\(string\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/DropdownField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\DropdownField\\:\\:\\$options \\(array\\<int, array\\{value\\: string, display\\: string\\}\\>\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/DropdownField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\DropdownField\\:\\:\\$selectedValue \\(string\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/DropdownField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\DropdownField\\:\\:\\$textColor \\(array\\{float, float, float\\}\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/DropdownField.php
+
+		-
+			message: "#^Cannot cast mixed to float\\.$#"
+			count: 1
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Cannot cast mixed to int\\.$#"
+			count: 3
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 1
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Parameter \\#1 \\$rect of method PdfLib\\\\Form\\\\FormField\\:\\:setRect\\(\\) expects array\\{float, float, float, float\\}, mixed given\\.$#"
+			count: 1
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\FormField\\:\\:\\$backgroundColor \\(array\\{float, float, float\\}\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\FormField\\:\\:\\$borderColor \\(array\\{float, float, float\\}\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\FormField\\:\\:\\$borderStyle \\(string\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\FormField\\:\\:\\$mappingName \\(string\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\FormField\\:\\:\\$tooltip \\(string\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/FormField.php
+
+		-
+			message: "#^Cannot cast mixed to float\\.$#"
+			count: 1
+			path: src/Form/ListBoxField.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 2
+			path: src/Form/ListBoxField.php
+
+		-
+			message: "#^Parameter \\#1 \\$name of class PdfLib\\\\Form\\\\ListBoxField constructor expects string, mixed given\\.$#"
+			count: 1
+			path: src/Form/ListBoxField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\ListBoxField\\:\\:\\$defaultValues \\(array\\<int, string\\>\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/ListBoxField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\ListBoxField\\:\\:\\$options \\(array\\<int, array\\{value\\: string, display\\: string\\}\\>\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/ListBoxField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\ListBoxField\\:\\:\\$selectedValues \\(array\\<int, string\\>\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/ListBoxField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\ListBoxField\\:\\:\\$textColor \\(array\\{float, float, float\\}\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/ListBoxField.php
+
+		-
+			message: "#^Argument of an invalid type mixed supplied for foreach, only iterables are supported\\.$#"
+			count: 1
+			path: src/Form/RadioButtonGroup.php
+
+		-
+			message: "#^Cannot cast mixed to int\\.$#"
+			count: 1
+			path: src/Form/RadioButtonGroup.php
+
+		-
+			message: "#^Parameter \\#1 \\$data of static method PdfLib\\\\Form\\\\RadioButtonOption\\:\\:fromArray\\(\\) expects array\\<string, mixed\\>, mixed given\\.$#"
+			count: 1
+			path: src/Form/RadioButtonGroup.php
+
+		-
+			message: "#^Parameter \\#1 \\$name of class PdfLib\\\\Form\\\\RadioButtonGroup constructor expects string, mixed given\\.$#"
+			count: 1
+			path: src/Form/RadioButtonGroup.php
+
+		-
+			message: "#^Parameter \\#1 \\$value of method PdfLib\\\\Form\\\\RadioButtonGroup\\:\\:setSelectedValue\\(\\) expects string, mixed given\\.$#"
+			count: 1
+			path: src/Form/RadioButtonGroup.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 1
+			path: src/Form/RadioButtonOption.php
+
+		-
+			message: "#^Parameter \\#1 \\$groupName of class PdfLib\\\\Form\\\\RadioButtonOption constructor expects string, mixed given\\.$#"
+			count: 1
+			path: src/Form/RadioButtonOption.php
+
+		-
+			message: "#^Parameter \\#2 \\$value of class PdfLib\\\\Form\\\\RadioButtonOption constructor expects string, mixed given\\.$#"
+			count: 1
+			path: src/Form/RadioButtonOption.php
+
+		-
+			message: "#^Cannot cast mixed to float\\.$#"
+			count: 1
+			path: src/Form/TextField.php
+
+		-
+			message: "#^Cannot cast mixed to int\\.$#"
+			count: 2
+			path: src/Form/TextField.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 4
+			path: src/Form/TextField.php
+
+		-
+			message: "#^Parameter \\#1 \\$name of class PdfLib\\\\Form\\\\TextField constructor expects string, mixed given\\.$#"
+			count: 1
+			path: src/Form/TextField.php
+
+		-
+			message: "#^Property PdfLib\\\\Form\\\\TextField\\:\\:\\$textColor \\(array\\{float, float, float\\}\\|null\\) does not accept mixed\\.$#"
+			count: 1
+			path: src/Form/TextField.php
+
+		-
+			message: "#^Call to an undefined method PdfLib\\\\Page\\\\Page\\:\\:addImage\\(\\)\\.$#"
+			count: 1
+			path: src/Html/HtmlConverter.php
+
+		-
+			message: "#^Parameter \\#1 \\$path of function dirname expects string, string\\|false given\\.$#"
+			count: 1
+			path: src/Html/HtmlConverter.php
+
+		-
+			message: "#^Parameter \\#1 \\$styles of method PdfLib\\\\Html\\\\LayoutEngine\\:\\:setDefaultStyles\\(\\) expects array\\<string, array\\<string, mixed\\>\\>, array\\<string, mixed\\> given\\.$#"
+			count: 1
+			path: src/Html/HtmlConverter.php
+
+		-
+			message: "#^Property PdfLib\\\\Html\\\\HtmlConverter\\:\\:\\$enableLinks is never read, only written\\.$#"
+			count: 1
+			path: src/Html/HtmlConverter.php
+
+		-
+			message: "#^Property PdfLib\\\\Html\\\\HtmlConverter\\:\\:\\$fonts is never read, only written\\.$#"
+			count: 1
+			path: src/Html/HtmlConverter.php
+
+		-
+			message: "#^Parameter \\#2 \\$subject of function preg_match_all expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Html/HtmlParser.php
+
+		-
+			message: "#^Argument of an invalid type array\\<int, string\\>\\|false supplied for foreach, only iterables are supported\\.$#"
+			count: 1
+			path: src/Html/LayoutEngine.php
+
+		-
+			message: "#^Cannot call method addElement\\(\\) on PdfLib\\\\Html\\\\LayoutPage\\|null\\.$#"
+			count: 12
+			path: src/Html/LayoutEngine.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 1
+			path: src/Html/LayoutEngine.php
+
+		-
+			message: "#^Property PdfLib\\\\Html\\\\LayoutEngine\\:\\:\\$contentHeight is never read, only written\\.$#"
+			count: 1
+			path: src/Html/LayoutEngine.php
+
+		-
+			message: "#^Property PdfLib\\\\Html\\\\LayoutEngine\\:\\:\\$marginRight is never read, only written\\.$#"
+			count: 1
+			path: src/Html/LayoutEngine.php
+
+		-
+			message: "#^Strict comparison using \\=\\=\\= between non\\-empty\\-string and null will always evaluate to false\\.$#"
+			count: 1
+			path: src/Html/LayoutEngine.php
+
+		-
+			message: "#^Cannot call method getPage\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 5
+			path: src/Manipulation/Cropper.php
+
+		-
+			message: "#^Cannot call method getPageCount\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 2
+			path: src/Manipulation/Cropper.php
+
+		-
+			message: "#^Cannot call method resolveReference\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Manipulation/Cropper.php
+
+		-
+			message: "#^Cannot cast mixed to float\\.$#"
+			count: 12
+			path: src/Manipulation/Cropper.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 1
+			path: src/Manipulation/Cropper.php
+
+		-
+			message: "#^Method PdfLib\\\\Manipulation\\\\Cropper\\:\\:getBox\\(\\) should return array\\{float, float, float, float\\} but returns array\\{\\}\\.$#"
+			count: 1
+			path: src/Manipulation/Cropper.php
+
+		-
+			message: "#^Property PdfLib\\\\Manipulation\\\\Cropper\\:\\:\\$content is never read, only written\\.$#"
+			count: 1
+			path: src/Manipulation/Cropper.php
+
+		-
+			message: "#^Variable \\$box in empty\\(\\) always exists and is not falsy\\.$#"
+			count: 1
+			path: src/Manipulation/Cropper.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 1
+			path: src/Manipulation/Merger.php
+
+		-
+			message: "#^Method PdfLib\\\\Manipulation\\\\Optimizer\\:\\:updateReferences\\(\\) should return string but returns string\\|null\\.$#"
+			count: 1
+			path: src/Manipulation/Optimizer.php
+
+		-
+			message: "#^Parameter \\#1 \\$haystack of function str_contains expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Manipulation/Optimizer.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function rtrim expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Manipulation/Optimizer.php
+
+		-
+			message: "#^Property PdfLib\\\\Manipulation\\\\Optimizer\\:\\:\\$duplicates \\(array\\<string, int\\>\\) does not accept array\\<int\\|string, int\\>\\.$#"
+			count: 1
+			path: src/Manipulation/Optimizer.php
+
+		-
+			message: "#^Property PdfLib\\\\Manipulation\\\\Optimizer\\:\\:\\$objectMap \\(array\\<int, int\\>\\) does not accept array\\<int\\|string, int\\>\\.$#"
+			count: 1
+			path: src/Manipulation/Optimizer.php
+
+		-
+			message: "#^Cannot call method getPage\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 2
+			path: src/Manipulation/Rotator.php
+
+		-
+			message: "#^Cannot call method getPageCount\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 2
+			path: src/Manipulation/Rotator.php
+
+		-
+			message: "#^Cannot call method resolveReference\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Manipulation/Rotator.php
+
+		-
+			message: "#^Cannot cast mixed to string\\.$#"
+			count: 1
+			path: src/Manipulation/Rotator.php
+
+		-
+			message: "#^Property PdfLib\\\\Manipulation\\\\Rotator\\:\\:\\$content is never read, only written\\.$#"
+			count: 1
+			path: src/Manipulation/Rotator.php
+
+		-
+			message: "#^Cannot call method getPageCount\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 2
+			path: src/Manipulation/Splitter.php
+
+		-
+			message: "#^Call to an undefined method PdfLib\\\\Parser\\\\Object\\\\PdfObject\\:\\:toArray\\(\\)\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Cannot call method getPages\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#1 \\$pages of method PdfLib\\\\Manipulation\\\\Stamper\\:\\:stampAppliesToPage\\(\\) expects array\\<int\\>\\|string, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#1 \\$position of method PdfLib\\\\Manipulation\\\\Stamper\\:\\:calculatePosition\\(\\) expects string, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#1 \\$text of method PdfLib\\\\Page\\\\Page\\:\\:addText\\(\\) expects string, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#2 \\$x of method PdfLib\\\\Page\\\\Page\\:\\:addText\\(\\) expects float, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#3 \\$subject of function str_replace expects array\\|string, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#3 \\$y of method PdfLib\\\\Page\\\\Page\\:\\:addText\\(\\) expects float, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#4 \\$margin of method PdfLib\\\\Manipulation\\\\Stamper\\:\\:calculatePosition\\(\\) expects float, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#5 \\$fontSize of method PdfLib\\\\Manipulation\\\\Stamper\\:\\:calculatePosition\\(\\) expects float, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#6 \\$text of method PdfLib\\\\Manipulation\\\\Stamper\\:\\:calculatePosition\\(\\) expects string, mixed given\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Property PdfLib\\\\Manipulation\\\\Stamper\\:\\:\\$content is never read, only written\\.$#"
+			count: 1
+			path: src/Manipulation/Stamper.php
+
+		-
+			message: "#^Parameter \\#1 \\$items of class PdfLib\\\\Parser\\\\Object\\\\PdfArray constructor expects array\\<int, PdfLib\\\\Parser\\\\Object\\\\PdfObject\\>, array\\<string, PdfLib\\\\Parser\\\\Object\\\\PdfReference\\> given\\.$#"
+			count: 1
+			path: src/Page/Page.php
+
+		-
+			message: "#^Parameter \\#1 \\$width of method PdfLib\\\\Content\\\\ContentStream\\:\\:setLineWidth\\(\\) expects float, mixed given\\.$#"
+			count: 2
+			path: src/Page/Page.php
+
+		-
+			message: "#^Parameter \\#2 \\$fontSize of class PdfLib\\\\Content\\\\Text\\\\TextStyle constructor expects float, mixed given\\.$#"
+			count: 1
+			path: src/Page/Page.php
+
+		-
+			message: "#^Property PdfLib\\\\Page\\\\Page\\:\\:\\$annotations is never read, only written\\.$#"
+			count: 1
+			path: src/Page/Page.php
+
+		-
+			message: "#^Parameter \\#1 \\$array of static method PdfLib\\\\Page\\\\PageBox\\:\\:fromArray\\(\\) expects array\\{float\\|int, float\\|int, float\\|int, float\\|int\\}, array\\<int, mixed\\> given\\.$#"
+			count: 1
+			path: src/Page/PageBox.php
+
+		-
+			message: "#^Comparison operation \"\\>\" between int\\<1, max\\> and 0 is always true\\.$#"
+			count: 1
+			path: src/Parser/Lexer.php
+
+		-
+			message: "#^Else branch is unreachable because previous condition is always true\\.$#"
+			count: 1
+			path: src/Parser/Lexer.php
+
+		-
+			message: "#^Elseif branch is unreachable because previous condition is always true\\.$#"
+			count: 1
+			path: src/Parser/Lexer.php
+
+		-
+			message: "#^Expression on left side of \\?\\? is not nullable\\.$#"
+			count: 1
+			path: src/Parser/Lexer.php
+
+		-
+			message: "#^Strict comparison using \\=\\=\\= between '\\(' and '\\\\\\\\' will always evaluate to false\\.$#"
+			count: 1
+			path: src/Parser/Lexer.php
+
+		-
+			message: "#^Strict comparison using \\=\\=\\= between \\*NEVER\\* and '\\)' will always evaluate to false\\.$#"
+			count: 1
+			path: src/Parser/Lexer.php
+
+		-
+			message: "#^Unreachable statement \\- code above always terminates\\.$#"
+			count: 1
+			path: src/Parser/Lexer.php
+
+		-
+			message: "#^Parameter \\#1 \\$key of method PdfLib\\\\Parser\\\\Object\\\\PdfDictionary\\:\\:set\\(\\) expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Parser/Object/PdfDictionary.php
+
+		-
+			message: "#^Parameter \\#1 \\$codepoint of function chr expects int, float\\|int given\\.$#"
+			count: 1
+			path: src/Parser/Object/PdfName.php
+
+		-
+			message: "#^Parameter \\#1 \\$codepoint of function chr expects int, float\\|int given\\.$#"
+			count: 1
+			path: src/Parser/Object/PdfString.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function hex2bin expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Parser/Object/PdfString.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function strlen expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Parser/Object/PdfString.php
+
+		-
+			message: "#^Strict comparison using \\!\\=\\= between '\\<' and '\\<' will always evaluate to false\\.$#"
+			count: 1
+			path: src/Parser/ObjectParser.php
+
+		-
+			message: "#^Call to an undefined method PdfLib\\\\Parser\\\\Object\\\\PdfArray\\:\\:getItems\\(\\)\\.$#"
+			count: 1
+			path: src/Parser/PdfParser.php
+
+		-
+			message: "#^Offset 'generation' on array\\{type\\: 'n', offset\\: int, generation\\: int, streamObject\\?\\: int, index\\?\\: int\\} on left side of \\?\\? always exists and is not nullable\\.$#"
+			count: 1
+			path: src/Parser/PdfParser.php
+
+		-
+			message: "#^Parameter \\#2 \\$entry of method PdfLib\\\\Parser\\\\PdfParser\\:\\:getCompressedObject\\(\\) expects array\\{streamObject\\: int, index\\: int\\}, array\\{type\\: 'c', offset\\: int, generation\\: int, streamObject\\?\\: int, index\\?\\: int\\} given\\.$#"
+			count: 1
+			path: src/Parser/PdfParser.php
+
+		-
+			message: "#^Cannot access offset 1 on array\\|false\\.$#"
+			count: 1
+			path: src/Parser/StreamParser.php
+
+		-
+			message: "#^Offset int\\<0, max\\> does not exist on string\\|null\\.$#"
+			count: 2
+			path: src/Parser/StreamParser.php
+
+		-
+			message: "#^Parameter \\#1 \\$haystack of function str_ends_with expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Parser/StreamParser.php
+
+		-
+			message: "#^Parameter \\#1 \\$haystack of function str_starts_with expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Parser/StreamParser.php
+
+		-
+			message: "#^Parameter \\#1 \\$haystack of function strpos expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Parser/StreamParser.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function hex2bin expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Parser/StreamParser.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function strlen expects string, string\\|null given\\.$#"
+			count: 2
+			path: src/Parser/StreamParser.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function substr expects string, string\\|null given\\.$#"
+			count: 3
+			path: src/Parser/StreamParser.php
+
+		-
+			message: "#^Cannot cast mixed to int\\.$#"
+			count: 2
+			path: src/Parser/XrefParser.php
+
+		-
+			message: "#^Parameter \\#2 \\$w of method PdfLib\\\\Parser\\\\XrefParser\\:\\:parseXrefStreamEntries\\(\\) expects array\\<int, int\\>, array\\<int, mixed\\> given\\.$#"
+			count: 1
+			path: src/Parser/XrefParser.php
+
+		-
+			message: "#^Cannot call method get\\(\\) on PdfLib\\\\Parser\\\\Object\\\\PdfDictionary\\|null\\.$#"
+			count: 2
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Cannot call method getObject\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Cannot call method getTrailer\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Cannot call method getXref\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Match expression does not handle remaining values\\: int\\<min, \\-1\\>\\|int\\<4, max\\>$#"
+			count: 2
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Encryption\\\\Encryptor\\:\\:buildEncryptionDictionary\\(\\) has parameter \\$encryptData with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Encryption\\\\Encryptor\\:\\:getEncryptionDictionary\\(\\) return type has no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Encryption\\\\Encryptor\\:\\:rebuildEncryptedPdf\\(\\) has parameter \\$encryptData with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Encryption\\\\Encryptor\\:\\:writeXref\\(\\) has parameter \\$offsets with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Negated boolean expression is always false\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Offset 'generation' on array\\{type\\: string, offset\\: int, generation\\: int, streamObject\\?\\: int, index\\?\\: int\\} on left side of \\?\\? always exists and is not nullable\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Offset 'inUse' on array\\{type\\: string, offset\\: int, generation\\: int, streamObject\\?\\: int, index\\?\\: int\\} on left side of \\?\\? does not exist\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Property PdfLib\\\\Security\\\\Encryption\\\\Encryptor\\:\\:\\$content is never read, only written\\.$#"
+			count: 1
+			path: src/Security/Encryption/Encryptor.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Certificate\\:\\:dnToString\\(\\) has parameter \\$dn with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Signature/Certificate.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Certificate\\:\\:extractCommonName\\(\\) has parameter \\$dn with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Signature/Certificate.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Certificate\\:\\:parseCrlUrls\\(\\) has parameter \\$parsed with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Signature/Certificate.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Certificate\\:\\:parseKeyUsage\\(\\) has parameter \\$parsed with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Signature/Certificate.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Certificate\\:\\:parseOcspUrl\\(\\) has parameter \\$parsed with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Signature/Certificate.php
+
+		-
+			message: "#^Parameter \\#1 \\$dn of method PdfLib\\\\Security\\\\Signature\\\\Certificate\\:\\:dnToString\\(\\) expects array, mixed given\\.$#"
+			count: 1
+			path: src/Security/Signature/Certificate.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function base64_decode expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Security/Signature/Certificate.php
+
+		-
+			message: "#^Parameter \\#3 \\$subject of function preg_replace expects array\\|string, string\\|null given\\.$#"
+			count: 2
+			path: src/Security/Signature/Certificate.php
+
+		-
+			message: "#^Cannot access offset 0 on string\\|true\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\LtvValidator\\:\\:checkCrlRevocation\\(\\) never returns null so it can be removed from the return type\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\LtvValidator\\:\\:fetchCrl\\(\\) should return string\\|null but returns string\\|true\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\LtvValidator\\:\\:fetchOcspResponse\\(\\) should return string\\|null but returns string\\|true\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\LtvValidator\\:\\:parseOcspStatus\\(\\) never returns null so it can be removed from the return type\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Parameter \\#1 \\$response of method PdfLib\\\\Security\\\\Signature\\\\LtvValidator\\:\\:isValidOcspResponse\\(\\) expects string, string\\|true given\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function strlen expects string, string\\|true given\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Property PdfLib\\\\Security\\\\Signature\\\\LtvValidator\\:\\:\\$checkCrl is never read, only written\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Property PdfLib\\\\Security\\\\Signature\\\\LtvValidator\\:\\:\\$checkOcsp is never read, only written\\.$#"
+			count: 1
+			path: src/Security/Signature/LtvValidator.php
+
+		-
+			message: "#^Cannot access offset 'ContactInfo' on mixed\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Cannot access offset 'Location' on mixed\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Cannot access offset 'Name' on mixed\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Cannot access offset 'Reason' on mixed\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Cannot cast mixed to int\\.$#"
+			count: 2
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Parameter \\#1 \\$contactInfo of method PdfLib\\\\Security\\\\Signature\\\\SignatureField\\:\\:setContactInfo\\(\\) expects string, mixed given\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Parameter \\#1 \\$location of method PdfLib\\\\Security\\\\Signature\\\\SignatureField\\:\\:setLocation\\(\\) expects string, mixed given\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Parameter \\#1 \\$name of class PdfLib\\\\Security\\\\Signature\\\\SignatureField constructor expects string, mixed given\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Parameter \\#1 \\$name of method PdfLib\\\\Security\\\\Signature\\\\SignatureField\\:\\:setSignerName\\(\\) expects string, mixed given\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Parameter \\#1 \\$reason of method PdfLib\\\\Security\\\\Signature\\\\SignatureField\\:\\:setReason\\(\\) expects string, mixed given\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Parameter \\#1 \\$rect of method PdfLib\\\\Security\\\\Signature\\\\SignatureField\\:\\:setRect\\(\\) expects array\\{float, float, float, float\\}, mixed given\\.$#"
+			count: 1
+			path: src/Security/Signature/SignatureField.php
+
+		-
+			message: "#^Cannot access offset 1 on array\\<string\\>\\|false\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot access offset 1 on array\\{string, non\\-empty\\-string\\}\\|false\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot access offset 1 on array\\{string, numeric\\-string\\}\\|false\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getDer\\(\\) on PdfLib\\\\Security\\\\Signature\\\\Certificate\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getIssuerDN\\(\\) on phpseclib3\\\\File\\\\X509\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getNextObjectId\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getPageReference\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getPages\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getPem\\(\\) on PdfLib\\\\Security\\\\Signature\\\\Certificate\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getRootReference\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getSerialNumberBytes\\(\\) on PdfLib\\\\Security\\\\Signature\\\\Certificate\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getTimestamp\\(\\) on PdfLib\\\\Security\\\\Signature\\\\TimestampClient\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method getTrailer\\(\\) on PdfLib\\\\Parser\\\\PdfParser\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Cannot call method withPadding\\(\\) on phpseclib3\\\\Crypt\\\\Common\\\\PrivateKey\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Signer\\:\\:buildIssuerDn\\(\\) should return string but returns mixed\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Signer\\:\\:buildUpdatedCatalogObject\\(\\) should return string but returns string\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Signer\\:\\:buildUpdatedPageObject\\(\\) should return string but returns string\\|null\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Signer\\:\\:embedSignature\\(\\) has parameter \\$byteRanges with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Signer\\:\\:extractDataToSign\\(\\) has parameter \\$byteRanges with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\Signer\\:\\:updateByteRange\\(\\) has parameter \\$byteRanges with no value type specified in iterable type array\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Offset 'cert' on array\\{cert\\: string, password\\: string, key\\?\\: string, reason\\?\\: string, location\\?\\: string\\} in isset\\(\\) always exists and is not nullable\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Offset 'contact' on array\\{cert\\: string, password\\: string, key\\?\\: string, reason\\?\\: string, location\\?\\: string\\} in isset\\(\\) does not exist\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Offset 'password' on array\\{cert\\: string, password\\: string, key\\?\\: string, reason\\?\\: string, location\\?\\: string\\} in isset\\(\\) always exists and is not nullable\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Offset 1 on array\\{array\\<int, string\\>, array\\<int, non\\-falsy\\-string\\>\\} on left side of \\?\\? always exists and is not nullable\\.$#"
+			count: 2
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Parameter \\#1 \\$filename of function file_exists expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Parameter \\#2 \\$keyPath of method PdfLib\\\\Security\\\\Signature\\\\Signer\\:\\:setCertificate\\(\\) expects string, string\\|null given\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Parameter \\#3 \\$offset of function strpos expects int, int\\<0, max\\>\\|false given\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Property PdfLib\\\\Security\\\\Signature\\\\Signer\\:\\:\\$privateKeyPassword is never read, only written\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Result of \\|\\| is always false\\.$#"
+			count: 1
+			path: src/Security/Signature/Signer.php
+
+		-
+			message: "#^Method PdfLib\\\\Security\\\\Signature\\\\TimestampClient\\:\\:sendRequest\\(\\) should return string but returns string\\|true\\.$#"
+			count: 1
+			path: src/Security/Signature/TimestampClient.php
+
+		-
+			message: "#^Cannot call method addText\\(\\) on PdfLib\\\\Page\\\\Page\\|null\\.$#"
+			count: 9
+			path: tests/ExportConverterTest.php
+
+		-
+			message: "#^Parameter \\#2 \\$string of method PHPUnit\\\\Framework\\\\Assert\\:\\:assertStringStartsWith\\(\\) expects string, string\\|false given\\.$#"
+			count: 2
+			path: tests/ExportConverterTest.php
+
+		-
+			message: "#^Cannot call method getValue\\(\\) on PdfLib\\\\Parser\\\\Object\\\\PdfObject\\|null\\.$#"
+			count: 3
+			path: tests/FontTest.php
+
+		-
+			message: "#^Cannot call method getValue\\(\\) on PdfLib\\\\Form\\\\FormField\\|null\\.$#"
+			count: 2
+			path: tests/Form/AcroFormTest.php
+
+		-
+			message: "#^Cannot call method getValue\\(\\) on PdfLib\\\\Parser\\\\Object\\\\PdfObject\\|null\\.$#"
+			count: 4
+			path: tests/Form/CheckboxFieldTest.php
+
+		-
+			message: "#^Cannot call method getValue\\(\\) on PdfLib\\\\Parser\\\\Object\\\\PdfObject\\|null\\.$#"
+			count: 2
+			path: tests/Form/JavaScriptActionTest.php
+
+		-
+			message: "#^Cannot call method getValue\\(\\) on PdfLib\\\\Parser\\\\Object\\\\PdfObject\\|null\\.$#"
+			count: 5
+			path: tests/Form/TextFieldTest.php
+
+		-
+			message: "#^Cannot call method equals\\(\\) on PdfLib\\\\Color\\\\Color\\|null\\.$#"
+			count: 2
+			path: tests/GraphicsTest.php
+
+		-
+			message: "#^Offset 'height' does not exist on array\\{x\\: float, y\\: float, width\\: float, height\\: float\\}\\|null\\.$#"
+			count: 2
+			path: tests/GraphicsTest.php
+
+		-
+			message: "#^Offset 'width' does not exist on array\\{x\\: float, y\\: float, width\\: float, height\\: float\\}\\|null\\.$#"
+			count: 3
+			path: tests/GraphicsTest.php
+
+		-
+			message: "#^Offset 'x' does not exist on array\\{x\\: float, y\\: float, width\\: float, height\\: float\\}\\|null\\.$#"
+			count: 2
+			path: tests/GraphicsTest.php
+
+		-
+			message: "#^Parameter \\#2 \\$string of method PHPUnit\\\\Framework\\\\Assert\\:\\:assertStringStartsWith\\(\\) expects string, string\\|false given\\.$#"
+			count: 2
+			path: tests/HtmlConverterTest.php
+
+		-
+			message: "#^Cannot call method getValue\\(\\) on PdfLib\\\\Parser\\\\Object\\\\PdfObject\\|null\\.$#"
+			count: 6
+			path: tests/ImageTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$jpegData of static method PdfLib\\\\Content\\\\Image\\\\Image\\:\\:fromJpegData\\(\\) expects string, string\\|false given\\.$#"
+			count: 1
+			path: tests/ImageTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$pngData of static method PdfLib\\\\Content\\\\Image\\\\Image\\:\\:fromPngData\\(\\) expects string, string\\|false given\\.$#"
+			count: 2
+			path: tests/ImageTest.php
+
+		-
+			message: "#^Parameter \\#2 \\$string of method PHPUnit\\\\Framework\\\\Assert\\:\\:assertStringStartsWith\\(\\) expects string, string\\|false given\\.$#"
+			count: 1
+			path: tests/ImageTest.php
+
+		-
+			message: "#^Parameter \\#4 \\$color of function imagefill expects int, int\\<0, max\\>\\|false given\\.$#"
+			count: 7
+			path: tests/ImageTest.php
+
+		-
+			message: "#^Parameter \\#6 \\$color of function imagefilledellipse expects int, int\\<0, max\\>\\|false given\\.$#"
+			count: 3
+			path: tests/ImageTest.php
+
+		-
+			message: "#^Parameter \\#6 \\$color of function imageline expects int, int\\<0, max\\>\\|false given\\.$#"
+			count: 1
+			path: tests/ImageTest.php
+
+		-
+			message: "#^Parameter \\#6 \\$color of function imagerectangle expects int, int\\<0, max\\>\\|false given\\.$#"
+			count: 2
+			path: tests/ImageTest.php
+
+		-
+			message: "#^Parameter \\#2 \\$haystack of method PHPUnit\\\\Framework\\\\Assert\\:\\:assertStringContainsString\\(\\) expects string, string\\|false given\\.$#"
+			count: 1
+			path: tests/Import/ImportConverterTest.php
+
+		-
+			message: "#^Parameter \\#2 \\$string of method PHPUnit\\\\Framework\\\\Assert\\:\\:assertStringStartsWith\\(\\) expects string, string\\|false given\\.$#"
+			count: 2
+			path: tests/Import/ImportConverterTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$certificate of function openssl_x509_export expects OpenSSLCertificate\\|string, OpenSSLCertificate\\|false given\\.$#"
+			count: 1
+			path: tests/Security/SequentialSigningTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$csr of function openssl_csr_sign expects OpenSSLCertificateSigningRequest\\|string, OpenSSLCertificateSigningRequest\\|false given\\.$#"
+			count: 1
+			path: tests/Security/SequentialSigningTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$num of function number_format expects float, int\\<0, max\\>\\|false given\\.$#"
+			count: 1
+			path: tests/Security/SequentialSigningTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$prefix of method PHPUnit\\\\Framework\\\\Assert\\:\\:assertStringStartsWith\\(\\) expects non\\-empty\\-string, string given\\.$#"
+			count: 1
+			path: tests/Security/SequentialSigningTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function trim expects string, string\\|null given\\.$#"
+			count: 1
+			path: tests/Security/SequentialSigningTest.php
+
+		-
+			message: "#^Parameter \\#2 \\$array of function array_map expects array, array\\<int, string\\>\\|false given\\.$#"
+			count: 1
+			path: tests/Security/SequentialSigningTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$certificate of function openssl_x509_export expects OpenSSLCertificate\\|string, OpenSSLCertificate\\|false given\\.$#"
+			count: 2
+			path: tests/SecurityTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$csr of function openssl_csr_sign expects OpenSSLCertificateSigningRequest\\|string, OpenSSLCertificateSigningRequest\\|false given\\.$#"
+			count: 2
+			path: tests/SecurityTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$der of static method PdfLib\\\\Security\\\\Signature\\\\Certificate\\:\\:fromDer\\(\\) expects string, string\\|false given\\.$#"
+			count: 1
+			path: tests/SecurityTest.php
+
+		-
+			message: "#^Parameter \\#1 \\$string of function base64_decode expects string, string\\|null given\\.$#"
+			count: 1
+			path: tests/SecurityTest.php
+
+		-
+			message: "#^Parameter \\#2 \\$haystack of method PHPUnit\\\\Framework\\\\Assert\\:\\:assertStringContainsString\\(\\) expects string, string\\|false given\\.$#"
+			count: 8
+			path: tests/SecurityTest.php
+
+		-
+			message: "#^Parameter \\#2 \\$subject of function preg_match_all expects string, string\\|false given\\.$#"
+			count: 12
+			path: tests/SecurityTest.php
+
+		-
+			message: "#^Parameter \\#3 \\$subject of function preg_replace expects array\\|string, string\\|null given\\.$#"
+			count: 2
+			path: tests/SecurityTest.php
+
+		-
+			message: "#^Cannot call method getHeight\\(\\) on PdfLib\\\\Content\\\\Table\\\\TableCell\\|null\\.$#"
+			count: 1
+			path: tests/TableTest.php
+
+		-
+			message: "#^Cannot call method getWidth\\(\\) on PdfLib\\\\Content\\\\Table\\\\TableCell\\|null\\.$#"
+			count: 1
+			path: tests/TableTest.php

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PdfLib\Parser;
 
 use PdfLib\Exception\ParseException;
+use PdfLib\Parser\Object\PdfArray;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfNumber;
 use PdfLib\Parser\Object\PdfStream;
@@ -32,10 +33,47 @@ final class XrefParser
      */
     public const ENTRY_COMPRESSED = 'c';
 
+    /**
+     * Highest object number conforming readers have to support (ISO 32000, Annex C).
+     */
+    public const MAX_OBJECT_NUMBER = 8388607;
+
+    /**
+     * Number of entries accepted for any file, however small.
+     */
+    private const MIN_ENTRY_LIMIT = 100000;
+
+    /**
+     * How often all sections together may use up the entry limit. Updates that
+     * repeat the whole table need more than one.
+     */
+    private const ENTRY_BUDGET = 10;
+
+    private readonly StreamParser $streamParser;
+
+    /**
+     * Entries and decoded bytes of all sections read so far.
+     */
+    private int $entryCount = 0;
+    private int $decodedBytes = 0;
+
     public function __construct(
         private readonly Lexer $lexer,
-        private readonly ObjectParser $objectParser
+        private readonly ObjectParser $objectParser,
+        ?StreamParser $streamParser = null,
     ) {
+        $this->streamParser = $streamParser ?? new StreamParser();
+    }
+
+    /**
+     * Get the maximum number of entries accepted for this file.
+     *
+     * Compressed cross-reference data can declare millions of objects in a few
+     * bytes. A real object needs at least some bytes in the file.
+     */
+    public function getEntryLimit(): int
+    {
+        return min(self::MAX_OBJECT_NUMBER + 1, max(self::MIN_ENTRY_LIMIT, intdiv($this->lexer->getLength(), 2)));
     }
 
     /**
@@ -64,7 +102,6 @@ final class XrefParser
     private function parseTraditionalXref(): array
     {
         $this->lexer->skipKeyword('xref');
-        $this->lexer->skipWhitespace();
 
         $entries = [];
 
@@ -79,44 +116,29 @@ final class XrefParser
 
             // Read first object number and count
             $firstObject = $this->lexer->readNumber();
-            if (!is_int($firstObject)) {
-                break;
-            }
-
-            $this->lexer->skipWhitespace();
             $count = $this->lexer->readNumber();
-            if (!is_int($count)) {
-                throw ParseException::invalidXref('Invalid entry count');
+            $this->assertSubsection($firstObject, $count);
+
+            $this->countEntries($count);
+
+            for ($i = 0; $i < $count; $i++) {
+                // An entry has 20 bytes, but the line ending and the padding vary.
+                $start = $this->lexer->getPosition();
+                $line = $this->lexer->getSubstring($start, 64);
+                if (preg_match('/^[\x00\s]*+(\d{1,18})[ \t]++(\d{1,10})[ \t]++([nf])(?![a-zA-Z])/', $line, $match) !== 1) {
+                    throw ParseException::invalidXref("Invalid entry for object " . ($firstObject + $i));
+                }
+                $this->lexer->setPosition($start + strlen($match[0]));
+
+                $entries[$firstObject + $i] = [
+                    'type' => $match[3] === 'n' ? self::ENTRY_IN_USE : self::ENTRY_FREE,
+                    'offset' => (int) $match[1],
+                    'generation' => (int) $match[2],
+                ];
             }
 
-            // Parse entries
-            for ($i = 0; $i < $count; $i++) {
-                $this->lexer->skipWhitespace();
-
-                // Read 10-digit offset
-                $offsetStr = $this->lexer->readBytes(10);
-                $offset = (int) $offsetStr;
-
-                $this->lexer->read(); // Space
-
-                // Read 5-digit generation
-                $genStr = $this->lexer->readBytes(5);
-                $generation = (int) $genStr;
-
-                $this->lexer->read(); // Space
-
-                // Read type (n or f)
-                $type = $this->lexer->read();
-
-                // Skip end of line
-                $this->lexer->skipWhitespace();
-
-                $objectNumber = $firstObject + $i;
-                $entries[$objectNumber] = [
-                    'type' => $type === 'n' ? self::ENTRY_IN_USE : self::ENTRY_FREE,
-                    'offset' => $offset,
-                    'generation' => $generation,
-                ];
+            if (count($entries) > $this->getEntryLimit()) {
+                throw ParseException::invalidXref('Too many entries');
             }
         }
 
@@ -130,6 +152,19 @@ final class XrefParser
             'entries' => $entries,
             'trailer' => $trailer,
         ];
+    }
+
+    /**
+     * Limit the work for all sections of a file together.
+     *
+     * A short file can have thousands of sections that all name the same data.
+     */
+    private function countEntries(int $count): void
+    {
+        $this->entryCount += $count;
+        if ($this->entryCount > self::ENTRY_BUDGET * $this->getEntryLimit()) {
+            throw ParseException::invalidXref('Too many entries in all sections');
+        }
     }
 
     /**
@@ -155,37 +190,15 @@ final class XrefParser
             throw ParseException::invalidXref('Invalid xref stream type');
         }
 
-        // Get W array (field widths)
-        $wObj = $dict->get('W');
-        if (!$wObj instanceof \PdfLib\Parser\Object\PdfArray) {
-            throw ParseException::invalidXref('Missing W array in xref stream');
-        }
-        $w = $wObj->toArray();
-
-        // Get Index array (optional)
-        $indexObj = $dict->get('Index');
-        $subsections = [];
-        if ($indexObj instanceof \PdfLib\Parser\Object\PdfArray) {
-            $indexArr = $indexObj->toArray();
-            for ($i = 0; $i < count($indexArr); $i += 2) {
-                $subsections[] = [
-                    'first' => (int) $indexArr[$i],
-                    'count' => (int) $indexArr[$i + 1],
-                ];
-            }
-        } else {
-            // Default: single subsection starting at 0
-            $sizeObj = $dict->get('Size');
-            $size = $sizeObj instanceof PdfNumber ? $sizeObj->toInt() : 0;
-            $subsections[] = [
-                'first' => 0,
-                'count' => $size,
-            ];
-        }
+        $widths = $this->getWidths($dict);
 
         // Decode stream data
-        $data = $this->decodeStreamData($stream);
-        $entries = $this->parseXrefStreamEntries($data, $w, $subsections);
+        $data = $this->streamParser->decode($stream);
+        $this->decodedBytes += strlen($data);
+        if ($this->decodedBytes > $this->streamParser->getMaxDecodedSize()) {
+            throw ParseException::invalidXref('The cross-reference streams are too large');
+        }
+        $entries = $this->parseXrefStreamEntries($data, $widths, $this->getSubsections($dict));
 
         return [
             'entries' => $entries,
@@ -194,48 +207,110 @@ final class XrefParser
     }
 
     /**
+     * Check the range of a subsection.
+     *
+     * @phpstan-assert int<0, 8388607> $first
+     * @phpstan-assert int<0, 8388608> $count
+     */
+    private function assertSubsection(int|float $first, int|float $count): void
+    {
+        if (
+            !is_int($first) || !is_int($count) || $first < 0 || $count < 0
+            || $first > self::MAX_OBJECT_NUMBER || $count > self::MAX_OBJECT_NUMBER + 1 - $first
+        ) {
+            throw ParseException::invalidXref("Invalid subsection $first $count");
+        }
+    }
+
+    /**
+     * Get the widths of the fields of an entry from /W.
+     *
+     * @return array{int, int, int}
+     */
+    private function getWidths(PdfDictionary $dict): array
+    {
+        $array = $dict->get('W');
+        $widths = [];
+        for ($i = 0; $i < 3; $i++) {
+            $width = $array instanceof PdfArray ? $array->get($i) : null;
+            if (!$width instanceof PdfNumber || $width->toInt() < 0 || $width->toInt() > 8) {
+                throw ParseException::invalidXref('Invalid W array in xref stream');
+            }
+            $widths[] = $width->toInt();
+        }
+
+        if ($widths[1] === 0) {
+            throw ParseException::invalidXref('Invalid W array in xref stream');
+        }
+
+        return [$widths[0], $widths[1], $widths[2]];
+    }
+
+    /**
+     * Get the subsections from /Index, or the default from /Size.
+     *
+     * @return list<array{first: int, count: int}>
+     */
+    private function getSubsections(PdfDictionary $dict): array
+    {
+        $index = $dict->get('Index');
+        if ($index instanceof PdfArray) {
+            $numbers = $index->getValue();
+        } else {
+            $numbers = [PdfNumber::int(0), $dict->get('Size')];
+        }
+
+        $subsections = [];
+        foreach (array_chunk($numbers, 2) as $pair) {
+            $first = $pair[0];
+            $count = $pair[1] ?? null;
+            if (!$first instanceof PdfNumber || !$count instanceof PdfNumber) {
+                throw ParseException::invalidXref('Invalid Index array in xref stream');
+            }
+            $first = $first->getValue();
+            $count = $count->getValue();
+            $this->assertSubsection($first, $count);
+            $subsections[] = ['first' => $first, 'count' => $count];
+        }
+
+        return $subsections;
+    }
+
+    /**
      * Parse entries from xref stream data.
      *
+     * Reading stops at the end of the data, whatever number of entries is declared.
+     *
      * @param string $data Decoded stream data
-     * @param array<int, int> $w Field widths
-     * @param array<int, array{first: int, count: int}> $subsections
+     * @param array{int, int, int} $w Field widths
+     * @param list<array{first: int, count: int}> $subsections
      * @return array<int, array{type: string, offset: int, generation: int, streamObject?: int, index?: int}>
      */
     private function parseXrefStreamEntries(string $data, array $w, array $subsections): array
     {
         $entries = [];
         $offset = 0;
-        $entrySize = array_sum($w);
+        $entrySize = $w[0] + $w[1] + $w[2];
+        $available = intdiv(strlen($data), $entrySize);
+        $limit = $this->getEntryLimit();
 
         foreach ($subsections as $subsection) {
-            $firstObject = $subsection['first'];
-            $count = $subsection['count'];
+            $count = min($subsection['count'], $available);
+            $available -= $count;
+
+            if ($count > $limit - count($entries)) {
+                throw ParseException::invalidXref('Too many entries');
+            }
+            $this->countEntries($count);
 
             for ($i = 0; $i < $count; $i++) {
-                $objectNumber = $firstObject + $i;
+                // The type defaults to 1 (in use) if its width is 0
+                $type = $w[0] === 0 ? 1 : $this->readField($data, $offset, $w[0]);
+                $field2 = $this->readField($data, $offset + $w[0], $w[1]);
+                $field3 = $this->readField($data, $offset + $w[0] + $w[1], $w[2]);
+                $offset += $entrySize;
 
-                // Read fields
-                $field1 = $this->readField($data, $offset, $w[0]);
-                $offset += $w[0];
-
-                $field2 = $this->readField($data, $offset, $w[1]);
-                $offset += $w[1];
-
-                $field3 = $this->readField($data, $offset, $w[2]);
-                $offset += $w[2];
-
-                // Default type is 1 (in use) if W[0] is 0
-                if ($w[0] === 0) {
-                    $field1 = 1;
-                }
-
-                // Interpret fields based on type
-                $entry = match ($field1) {
-                    0 => [
-                        'type' => self::ENTRY_FREE,
-                        'offset' => $field2, // Next free object number
-                        'generation' => $field3, // Generation for next use
-                    ],
+                $entries[$subsection['first'] + $i] = match ($type) {
                     1 => [
                         'type' => self::ENTRY_IN_USE,
                         'offset' => $field2, // Byte offset
@@ -248,10 +323,14 @@ final class XrefParser
                         'streamObject' => $field2, // Object stream number
                         'index' => $field3, // Index within stream
                     ],
-                    default => throw ParseException::invalidXref("Unknown xref entry type: $field1"),
+                    // 0 is a free object. Unknown types stand for the null
+                    // object, which has the same effect.
+                    default => [
+                        'type' => self::ENTRY_FREE,
+                        'offset' => $field2, // Next free object number
+                        'generation' => $field3, // Generation for next use
+                    ],
                 };
-
-                $entries[$objectNumber] = $entry;
             }
         }
 
@@ -263,10 +342,6 @@ final class XrefParser
      */
     private function readField(string $data, int $offset, int $width): int
     {
-        if ($width === 0) {
-            return 0;
-        }
-
         $value = 0;
         for ($i = 0; $i < $width; $i++) {
             $value = ($value << 8) | ord($data[$offset + $i]);
@@ -276,58 +351,18 @@ final class XrefParser
     }
 
     /**
-     * Decode stream data (handle filters).
-     */
-    private function decodeStreamData(PdfStream $stream): string
-    {
-        $data = $stream->getData();
-        $filters = $stream->getFilters();
-
-        // For now, only handle FlateDecode
-        foreach ($filters as $filter) {
-            $data = match ($filter) {
-                'FlateDecode' => $this->decodeFlateDecode($data),
-                default => $data, // Skip unknown filters for now
-            };
-        }
-
-        return $data;
-    }
-
-    /**
-     * Decode FlateDecode (zlib) compressed data.
-     */
-    private function decodeFlateDecode(string $data): string
-    {
-        $decoded = @gzuncompress($data);
-        if ($decoded === false) {
-            // Try with zlib header
-            $decoded = @gzinflate($data);
-        }
-        if ($decoded === false) {
-            throw ParseException::corruptedFile('Failed to decompress FlateDecode stream');
-        }
-        return $decoded;
-    }
-
-    /**
      * Find the startxref position in the file.
      */
     public function findStartXref(): int
     {
         // Search backwards from end of file for 'startxref'
-        $searchLength = min(1024, $this->lexer->getLength());
-        $endPos = $this->lexer->getLength();
-        $startPos = $endPos - $searchLength;
-
-        $pos = $this->lexer->searchBackward('startxref', $endPos);
+        $pos = $this->lexer->searchBackward('startxref', $this->lexer->getLength());
         if ($pos === -1) {
             throw ParseException::corruptedFile('Could not find startxref marker');
         }
 
         // Position after 'startxref' keyword
         $this->lexer->setPosition($pos + 9);
-        $this->lexer->skipWhitespace();
 
         // Read the xref offset
         $xrefOffset = $this->lexer->readNumber();

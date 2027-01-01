@@ -4,10 +4,19 @@ declare(strict_types=1);
 
 namespace PdfLib\Content\Table;
 
+use PdfLib\Color\ColorFactory;
+use PdfLib\Color\RgbColor;
+use PdfLib\Content\Text\TextStyle;
+use PdfLib\Content\Text\TextWrapper;
+use PdfLib\Font\Font;
+use PdfLib\Font\FontFactory;
+use PdfLib\Font\Type1Font;
 use PdfLib\Page\Page;
 
 /**
  * Table layout and rendering for PDF.
+ *
+ * Cell text is UTF-8. It is wrapped to the width of the cell.
  *
  * @example
  * ```php
@@ -32,8 +41,8 @@ final class Table
     /** @var array<int, float> Row heights */
     private array $rowHeights = [];
 
-    /** @var array<int, array<int, bool>> Cell occupancy tracking for colspan/rowspan */
-    private array $occupancy = [];
+    /** @var array<int, int> First row that is not covered by a rowspan, by column */
+    private array $freeRows = [];
 
     private float $x = 0;
     private float $y = 0;
@@ -45,7 +54,8 @@ final class Table
     private float $borderWidth = 0.2;
     private string $borderColor = '#000000';
     private float $fontSize = 10.0;
-    private string $fontFamily = 'Helvetica';
+    private Font $font;
+    private ?Font $headerFont = null;
 
     // Header styling
     private string $headerBackgroundColor = '#E0E0E0';
@@ -55,11 +65,9 @@ final class Table
     // Auto-sizing
     private bool $autoSize = true;
 
-    /** @var array<int> Header row indices */
-    private array $headerRows = [];
-
     public function __construct()
     {
+        $this->font = Type1Font::helvetica();
     }
 
     /**
@@ -126,6 +134,9 @@ final class Table
 
     // Style methods
 
+    /**
+     * Set the padding of cells that do not set their own.
+     */
     public function setCellPadding(float $padding): self
     {
         $this->cellPadding = $padding;
@@ -150,9 +161,35 @@ final class Table
         return $this;
     }
 
+    /**
+     * Use a standard font by name or alias, for example "Times" or "Arial".
+     *
+     * @throws \InvalidArgumentException if the font is unknown; for a font
+     *                                   file, use setFont()
+     */
     public function setFontFamily(string $family): self
     {
-        $this->fontFamily = $family;
+        return $this->setFont(FontFactory::create($family));
+    }
+
+    /**
+     * Use a font for all cells that do not have their own font family.
+     */
+    public function setFont(Font $font): self
+    {
+        $this->font = $font;
+        return $this;
+    }
+
+    /**
+     * Use a font for header cells.
+     *
+     * By default, headers use the bold variant of the table font if it is a
+     * standard font, and the table font itself otherwise.
+     */
+    public function setHeaderFont(?Font $font): self
+    {
+        $this->headerFont = $font;
         return $this;
     }
 
@@ -168,6 +205,9 @@ final class Table
         return $this;
     }
 
+    /**
+     * Use the bold variant of a standard font for header cells.
+     */
     public function setHeaderBold(bool $bold): self
     {
         $this->headerBold = $bold;
@@ -202,8 +242,6 @@ final class Table
      */
     public function addHeaderRow(array $cells, array $style = []): self
     {
-        $rowIndex = count($this->rows);
-        $this->headerRows[] = $rowIndex;
         return $this->addRow($cells, $style, true);
     }
 
@@ -286,6 +324,12 @@ final class Table
      */
     public function calculate(): void
     {
+        foreach ($this->rows as $row) {
+            foreach ($row as $cell) {
+                $cell->setDefaultPadding($this->cellPadding);
+            }
+        }
+
         if ($this->autoSize) {
             $this->calculateColumnWidths();
         }
@@ -295,42 +339,93 @@ final class Table
 
     /**
      * Calculate column widths based on content.
+     *
+     * Columns share the table width in proportion to their content, but each is
+     * wide enough for its longest word as long as all of them fit.
      */
     private function calculateColumnWidths(): void
     {
+        $this->columnWidths = [];
+        if ($this->numColumns === 0) {
+            return;
+        }
         if ($this->tableWidth <= 0) {
             $this->tableWidth = 500; // Default width
         }
 
-        // Initialize column widths
-        $contentWidths = array_fill(0, $this->numColumns, 0);
+        $contentWidths = $this->collectColumnWidths($this->measureCellWidth(...));
+        $wordWidths = $this->collectColumnWidths($this->measureWordWidth(...));
+        if (array_sum($wordWidths) >= $this->tableWidth) {
+            $this->columnWidths = $this->shareWidth($this->tableWidth, $wordWidths);
+            return;
+        }
 
-        // Measure content width for single-span cells
+        $freeWidth = $this->tableWidth;
+        do {
+            $widths = $this->shareWidth($freeWidth, $contentWidths);
+            $narrow = array_filter(
+                $widths,
+                static fn(float $width, int $column): bool => $width < $wordWidths[$column],
+                ARRAY_FILTER_USE_BOTH,
+            );
+            foreach (array_keys($narrow) as $column) {
+                $this->columnWidths[$column] = $wordWidths[$column];
+                $freeWidth -= $wordWidths[$column];
+                unset($contentWidths[$column]);
+            }
+        } while ($narrow !== []);
+
+        $this->columnWidths += $widths;
+    }
+
+    /**
+     * Collect the width that each column needs for its cells.
+     *
+     * @param callable(TableCell): float $measure
+     *
+     * @return array<int, float>
+     */
+    private function collectColumnWidths(callable $measure): array
+    {
+        $widths = array_fill(0, $this->numColumns, 0.0);
+        $spanningCells = [];
         foreach ($this->rows as $row) {
-            foreach ($row as $cell) {
+            foreach ($row as $column => $cell) {
                 if ($cell->getColspan() === 1) {
-                    $colIndex = $cell->getColIndex();
-                    $textWidth = $this->measureTextWidth($cell->getContent());
-                    $cellWidth = $textWidth + $cell->getHorizontalPadding();
-                    $contentWidths[$colIndex] = max($contentWidths[$colIndex], $cellWidth);
+                    $widths[$column] = max($widths[$column], $measure($cell));
+                } else {
+                    $spanningCells[] = [$column, $cell];
                 }
             }
         }
 
-        // Calculate total content width
-        $totalContent = array_sum($contentWidths);
-
-        if ($totalContent > 0) {
-            // Scale columns to fit table width
-            $scale = $this->tableWidth / $totalContent;
-            foreach ($contentWidths as $i => $width) {
-                $this->columnWidths[$i] = $width * $scale;
+        // Widen columns evenly for cells that span them
+        foreach ($spanningCells as [$column, $cell]) {
+            $colspan = $cell->getColspan();
+            $missing = $measure($cell) - array_sum(array_slice($widths, $column, $colspan));
+            for ($i = 0; $i < $colspan && $missing > 0; $i++) {
+                $widths[$column + $i] += $missing / $colspan;
             }
-        } else {
-            // Equal width columns
-            $colWidth = $this->tableWidth / $this->numColumns;
-            $this->columnWidths = array_fill(0, $this->numColumns, $colWidth);
         }
+
+        return $widths;
+    }
+
+    /**
+     * Divide a width in proportion to the given widths, or evenly if all are 0.
+     *
+     * @param array<int, float> $widths
+     *
+     * @return array<int, float>
+     */
+    private function shareWidth(float $total, array $widths): array
+    {
+        $sum = array_sum($widths);
+
+        return array_map(
+            static fn(float $width): float => $sum > 0 ? $width * $total / $sum : $total / count($widths),
+            $widths,
+        );
     }
 
     /**
@@ -338,39 +433,28 @@ final class Table
      */
     private function calculateRowHeights(): void
     {
+        $this->rowHeights = [];
+        $spanningCells = [];
+
         // First pass: calculate heights for non-spanned cells
         foreach ($this->rows as $rowIndex => $row) {
-            $maxHeight = 0;
-
+            $height = $this->fontSize + $this->cellPadding * 2;
             foreach ($row as $cell) {
-                if ($cell->getRowspan() === 1) {
-                    $cellHeight = $this->measureCellHeight($cell);
-                    $maxHeight = max($maxHeight, $cellHeight);
+                if ($this->getVisibleRowspan($cell) === 1) {
+                    $height = max($height, $this->measureCellHeight($cell));
+                } else {
+                    $spanningCells[] = [$rowIndex, $cell];
                 }
             }
-
-            $this->rowHeights[$rowIndex] = max($maxHeight, $this->fontSize + $this->cellPadding * 2);
+            $this->rowHeights[$rowIndex] = $height;
         }
 
-        // Second pass: adjust for rowspan cells
-        foreach ($this->rows as $rowIndex => $row) {
-            foreach ($row as $cell) {
-                if ($cell->getRowspan() > 1) {
-                    $cellHeight = $this->measureCellHeight($cell);
-                    $spanHeight = 0;
-
-                    for ($i = 0; $i < $cell->getRowspan(); $i++) {
-                        $spanHeight += $this->rowHeights[$rowIndex + $i] ?? 0;
-                    }
-
-                    if ($cellHeight > $spanHeight) {
-                        // Distribute extra height
-                        $extra = ($cellHeight - $spanHeight) / $cell->getRowspan();
-                        for ($i = 0; $i < $cell->getRowspan(); $i++) {
-                            $this->rowHeights[$rowIndex + $i] += $extra;
-                        }
-                    }
-                }
+        // Second pass: distribute the extra height of rowspan cells
+        foreach ($spanningCells as [$rowIndex, $cell]) {
+            $rowspan = $this->getVisibleRowspan($cell);
+            $extra = $this->measureCellHeight($cell) - array_sum(array_slice($this->rowHeights, $rowIndex, $rowspan));
+            for ($i = 0; $i < $rowspan && $extra > 0; $i++) {
+                $this->rowHeights[$rowIndex + $i] += $extra / $rowspan;
             }
         }
     }
@@ -380,33 +464,23 @@ final class Table
      */
     private function calculateCellPositions(): void
     {
+        $columnX = [$this->x];
+        for ($column = 0; $column < $this->numColumns; $column++) {
+            $columnX[] = $columnX[$column] + ($this->columnWidths[$column] ?? 0.0);
+        }
+
         $currentY = $this->y;
-
         foreach ($this->rows as $rowIndex => $row) {
-            $currentX = $this->x;
-
-            foreach ($row as $colIndex => $cell) {
-                // Calculate cell width (including colspan)
-                $cellWidth = 0;
-                for ($i = 0; $i < $cell->getColspan(); $i++) {
-                    $cellWidth += $this->columnWidths[$colIndex + $i] ?? 0;
-                }
-
-                // Calculate cell height (including rowspan)
-                $cellHeight = 0;
-                for ($i = 0; $i < $cell->getRowspan(); $i++) {
-                    $cellHeight += $this->rowHeights[$rowIndex + $i] ?? 0;
-                }
-
-                $cell->setX($currentX);
+            foreach ($row as $column => $cell) {
+                $cell->setX($columnX[$column]);
                 $cell->setY($currentY);
-                $cell->setWidth($cellWidth);
-                $cell->setHeight($cellHeight);
-
-                $currentX += $cellWidth;
+                $cell->setWidth($this->getSpanWidth($cell));
+                $cell->setHeight(array_sum(
+                    array_slice($this->rowHeights, $rowIndex, $this->getVisibleRowspan($cell)),
+                ));
             }
 
-            $currentY -= $this->rowHeights[$rowIndex] ?? 0;
+            $currentY -= $this->rowHeights[$rowIndex];
         }
     }
 
@@ -425,9 +499,12 @@ final class Table
     }
 
     /**
-     * Render a single cell.
+     * Render a single cell of this table. Needs calculate() before.
+     *
+     * render() does this for all cells. It is for callers that do something else
+     * around each of them.
      */
-    private function renderCell(Page $page, TableCell $cell): void
+    public function renderCell(Page $page, TableCell $cell): void
     {
         $x = $cell->getX();
         $y = $cell->getY();
@@ -436,7 +513,7 @@ final class Table
 
         // Draw background
         $bgColor = $cell->getBackgroundColor();
-        if ($bgColor !== null) {
+        if ($bgColor !== null && strtolower($bgColor) !== 'transparent') {
             $page->addRectangle($x, $y - $height, $width, $height, [
                 'fill' => true,
                 'fillColor' => $this->parseColor($bgColor),
@@ -480,49 +557,36 @@ final class Table
         }
 
         // Draw text
-        $content = $cell->getContent();
-        if ($content !== '') {
-            $fontSize = $cell->getFontSize() ?? $this->fontSize;
-            $textColor = $cell->getTextColor();
-            $textColorRgb = $textColor !== null ? $this->parseColor($textColor) : [0.0, 0.0, 0.0];
+        if ($cell->getContent() === '') {
+            return;
+        }
 
-            // Calculate text position based on alignment
-            $paddingLeft = $cell->getPaddingLeft();
-            $paddingTop = $cell->getPaddingTop();
+        $style = $this->createTextStyle($cell);
+        $fontSize = $style->getFontSize();
+        $wrapper = new TextWrapper($style);
+        $lines = $this->wrapContent($cell, $style);
+        $availableWidth = $width - $cell->getHorizontalPadding();
+        $extraLines = (count($lines) - 1) * $style->getLeading();
 
-            $textX = $x + $paddingLeft;
-            $textY = $y - $paddingTop - $fontSize;
+        // Baseline of the first line
+        $textY = match ($cell->getVAlign()) {
+            TableCell::VALIGN_MIDDLE => $y - ($height + $fontSize - $extraLines) / 2,
+            TableCell::VALIGN_BOTTOM => $y - $height + $cell->getPaddingBottom() + $extraLines,
+            default => $y - $cell->getPaddingTop() - $fontSize,
+        };
 
-            // Horizontal alignment
-            $textWidth = $this->measureTextWidth($content);
-            $availableWidth = $width - $cell->getHorizontalPadding();
-
-            switch ($cell->getHAlign()) {
-                case TableCell::ALIGN_CENTER:
-                    $textX = $x + ($width - $textWidth) / 2;
-                    break;
-                case TableCell::ALIGN_RIGHT:
-                    $textX = $x + $width - $cell->getPaddingRight() - $textWidth;
-                    break;
+        foreach ($lines as ['text' => $line, 'endsParagraph' => $endsParagraph]) {
+            if ($line !== '') {
+                $textWidth = $style->getTextWidth($line);
+                $textX = match ($cell->getHAlign()) {
+                    TableCell::ALIGN_CENTER => $x + ($width - $textWidth) / 2,
+                    TableCell::ALIGN_RIGHT => $x + $width - $cell->getPaddingRight() - $textWidth,
+                    default => $x + $cell->getPaddingLeft(),
+                };
+                $isJustified = $cell->getHAlign() === TableCell::ALIGN_JUSTIFY && !$endsParagraph;
+                $page->addText($line, $textX, $textY, $isJustified ? $wrapper->justify($line, $availableWidth) : $style);
             }
-
-            // Vertical alignment
-            $textHeight = $fontSize;
-            $availableHeight = $height - $cell->getVerticalPadding();
-
-            switch ($cell->getVAlign()) {
-                case TableCell::VALIGN_MIDDLE:
-                    $textY = $y - ($height + $textHeight) / 2;
-                    break;
-                case TableCell::VALIGN_BOTTOM:
-                    $textY = $y - $height + $cell->getPaddingBottom();
-                    break;
-            }
-
-            $page->addText($content, $textX, $textY, [
-                'fontSize' => $fontSize,
-                'color' => $textColorRgb,
-            ]);
+            $textY -= $style->getLeading();
         }
     }
 
@@ -540,13 +604,8 @@ final class Table
      */
     private function markCellOccupied(int $rowIndex, int $colIndex, int $colspan, int $rowspan): void
     {
-        for ($r = 0; $r < $rowspan; $r++) {
-            for ($c = 0; $c < $colspan; $c++) {
-                if ($r === 0 && $c === 0) {
-                    continue; // Skip the original cell
-                }
-                $this->occupancy[$rowIndex + $r][$colIndex + $c] = true;
-            }
+        for ($i = 0; $i < $colspan; $i++) {
+            $this->freeRows[$colIndex + $i] = max($this->freeRows[$colIndex + $i] ?? 0, $rowIndex + $rowspan);
         }
     }
 
@@ -555,16 +614,84 @@ final class Table
      */
     private function isCellOccupied(int $rowIndex, int $colIndex): bool
     {
-        return $this->occupancy[$rowIndex][$colIndex] ?? false;
+        return ($this->freeRows[$colIndex] ?? 0) > $rowIndex;
     }
 
     /**
-     * Measure text width (approximation).
+     * Get the number of existing rows that a cell covers.
      */
-    private function measureTextWidth(string $text): float
+    private function getVisibleRowspan(TableCell $cell): int
     {
-        // Rough approximation: average character width is ~0.5 * font size
-        return strlen($text) * $this->fontSize * 0.5;
+        return min($cell->getRowspan(), count($this->rows) - $cell->getRowIndex());
+    }
+
+    /**
+     * Get the width of the columns that a cell covers.
+     */
+    private function getSpanWidth(TableCell $cell): float
+    {
+        $width = 0.0;
+        for ($i = 0; $i < $cell->getColspan(); $i++) {
+            $width += $this->columnWidths[$cell->getColIndex() + $i] ?? 0.0;
+        }
+
+        return $width;
+    }
+
+    private function createTextStyle(TableCell $cell): TextStyle
+    {
+        $family = $cell->getFontFamily();
+        $font = $family !== null ? FontFactory::create($family) : $this->font;
+        if ($cell->isHeader() && $family === null && $this->headerFont !== null) {
+            $font = $this->headerFont;
+        } elseif ($cell->isHeader() && $this->headerBold && $font instanceof Type1Font) {
+            $font = $font->toBold();
+        }
+
+        return new TextStyle(
+            $font,
+            $cell->getFontSize() ?? $this->fontSize,
+            new RgbColor(...$this->parseColor($cell->getTextColor() ?? '#000000')),
+        );
+    }
+
+    /**
+     * @return list<array{text: string, endsParagraph: bool}>
+     */
+    private function wrapContent(TableCell $cell, TextStyle $style): array
+    {
+        // The smallest positive width still wraps, 0 would turn wrapping off.
+        $width = max(0.001, $this->getSpanWidth($cell) - $cell->getHorizontalPadding());
+
+        return (new TextWrapper($style))->wrap($cell->getContent(), $width);
+    }
+
+    /**
+     * Measure the width of a cell whose content is not wrapped.
+     */
+    private function measureCellWidth(TableCell $cell): float
+    {
+        $style = $this->createTextStyle($cell);
+        $width = 0.0;
+        foreach ((new TextWrapper($style))->wrap($cell->getContent(), 0) as $line) {
+            $width = max($width, $style->getTextWidth($line['text']));
+        }
+
+        return $width + $cell->getHorizontalPadding();
+    }
+
+    /**
+     * Measure the width of a cell whose content is wrapped after each word.
+     */
+    private function measureWordWidth(TableCell $cell): float
+    {
+        $style = $this->createTextStyle($cell);
+        $width = 0.0;
+        foreach (preg_split('/[ \t\r\n\f\x0B]+/', $cell->getContent()) ?: [] as $word) {
+            $width = max($width, $style->getTextWidth($word));
+        }
+
+        return $width + $cell->getHorizontalPadding();
     }
 
     /**
@@ -572,37 +699,24 @@ final class Table
      */
     private function measureCellHeight(TableCell $cell): float
     {
-        $fontSize = $cell->getFontSize() ?? $this->fontSize;
-        $lines = substr_count($cell->getContent(), "\n") + 1;
-        return ($lines * $fontSize * 1.2) + $cell->getVerticalPadding();
+        $style = $this->createTextStyle($cell);
+
+        return count($this->wrapContent($cell, $style)) * $style->getLeading() + $cell->getVerticalPadding();
     }
 
     /**
-     * Parse color string to RGB array.
+     * Parse color string to RGB array. Unknown colors are shown as black.
      *
      * @return array{float, float, float}
      */
     private function parseColor(string $color): array
     {
-        // Remove # prefix
-        $color = ltrim($color, '#');
-
-        // Parse hex color
-        if (strlen($color) === 6) {
-            $r = hexdec(substr($color, 0, 2)) / 255;
-            $g = hexdec(substr($color, 2, 2)) / 255;
-            $b = hexdec(substr($color, 4, 2)) / 255;
-            return [$r, $g, $b];
+        try {
+            $rgb = ColorFactory::parse($color)->toRgb();
+        } catch (\InvalidArgumentException) {
+            $rgb = RgbColor::black();
         }
 
-        // Short form (#RGB)
-        if (strlen($color) === 3) {
-            $r = hexdec($color[0] . $color[0]) / 255;
-            $g = hexdec($color[1] . $color[1]) / 255;
-            $b = hexdec($color[2] . $color[2]) / 255;
-            return [$r, $g, $b];
-        }
-
-        return [0.0, 0.0, 0.0]; // Default black
+        return [$rgb->getRed(), $rgb->getGreen(), $rgb->getBlue()];
     }
 }

@@ -11,178 +11,375 @@ use DOMText;
 
 /**
  * Parses HTML into a structured element tree.
+ *
+ * Nothing is loaded while parsing. External style sheets and scripts are ignored.
  */
 class HtmlParser
 {
+    private const MAX_BYTES = 10_000_000;
+    private const MAX_TEXT_BYTES = 5_000_000;
+    private const MAX_ELEMENTS = 100_000;
+    private const MAX_ATTRIBUTES = 500_000;
+    private const MAX_ATTRIBUTES_PER_TAG = 256;
+
+    private const SKIPPED = [
+        'script', 'style', 'head', 'meta', 'link', 'title', 'base', 'template', 'iframe', 'object',
+        'embed', 'applet', 'svg', 'math', 'canvas', 'video', 'audio', 'select', 'input', 'datalist',
+    ];
+
+    private const ATTRIBUTES = [
+        'href', 'src', 'width', 'height', 'alt', 'colspan', 'rowspan', 'start', 'value', 'border', 'cellpadding',
+    ];
+
     private string $html;
     private string $encoding;
+    private StyleSheet $styleSheet;
+    private int $count = 0;
+    private int $textBytes = 0;
 
-    /** @var array<string, string> Extracted CSS styles */
-    private array $styles = [];
+    /** @var array<string, string> */
+    private array $rootStyles = [];
 
+    /**
+     * @param string $encoding Encoding for HTML that has no byte order mark or charset declaration
+     */
     public function __construct(string $html, string $encoding = 'UTF-8')
     {
         $this->html = $html;
         $this->encoding = $encoding;
+        $this->styleSheet = new StyleSheet();
     }
 
     /**
      * Parse HTML and return element tree.
      *
      * @return array<HtmlElement>
+     * @throws ConversionException If the HTML is too large or nested too deeply
      */
     public function parse(): array
     {
-        $dom = new DOMDocument();
-
-        // Suppress warnings for malformed HTML
-        libxml_use_internal_errors(true);
-
-        // Wrap in proper HTML structure if needed
-        $html = $this->prepareHtml($this->html);
-
-        $dom->loadHTML($html, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
-
-        libxml_clear_errors();
-
-        // Extract styles from <style> tags
-        $this->extractStyles($dom);
-
-        // Find body or root element
-        $body = $dom->getElementsByTagName('body')->item(0);
-        if ($body === null) {
-            $body = $dom->documentElement;
+        if (strlen($this->html) > self::MAX_BYTES) {
+            throw new ConversionException('The HTML is larger than ' . self::MAX_BYTES . ' bytes');
         }
 
-        if ($body === null) {
+        $this->styleSheet = new StyleSheet();
+        $this->count = $this->textBytes = 0;
+        $this->rootStyles = [];
+
+        $html = $this->prepareHtml();
+        $dom = new DOMDocument();
+        // Collected errors need far more memory than the HTML they are about
+        $previous = libxml_use_internal_errors(false);
+        try {
+            libxml_clear_errors();
+            $dom->loadHTML($html, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD | LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING);
+            $error = libxml_get_last_error();
+            // libxml stops after a fatal error and drops the rest of the document
+            if ($error !== false && $error->level === LIBXML_ERR_FATAL) {
+                throw new ConversionException('The HTML cannot be parsed: ' . trim($error->message));
+            }
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+        }
+
+        foreach ($dom->getElementsByTagName('style') as $style) {
+            $this->styleSheet->add(mb_decode_numericentity($style->textContent, [0x80, 0x10FFFF, 0, 0x1FFFFF], 'UTF-8'));
+        }
+
+        $root = $dom->documentElement;
+        if ($root === null) {
             return [];
         }
+        $body = $dom->getElementsByTagName('body')->item(0) ?? $root;
 
-        return $this->parseNode($body);
+        $this->rootStyles = $this->getStyles($root);
+        if ($body !== $root) {
+            $this->rootStyles = array_replace($this->rootStyles, $this->getStyles($body));
+        }
+
+        return $this->parseNode($body, true);
+    }
+
+    /**
+     * Get the styles of the html and body elements. Available after parse().
+     *
+     * @return array<string, string>
+     */
+    public function getRootStyles(): array
+    {
+        return $this->rootStyles;
     }
 
     /**
      * Prepare HTML for parsing.
+     *
+     * The result is pure ASCII, so libxml can not guess a wrong encoding.
      */
-    private function prepareHtml(string $html): string
+    private function prepareHtml(): string
     {
-        // Add encoding meta tag if not present
-        if (stripos($html, '<meta') === false) {
-            $html = '<?xml encoding="' . $this->encoding . '">' . $html;
+        [$html, $hasHtml, $hasBody] = self::scan(str_replace("\0", '', $this->toUtf8()));
+        if (preg_match('/[\x80-\xFF]/', $html) === 1) {
+            $html = mb_encode_numericentity($html, [0x80, 0x10FFFF, 0, 0x1FFFFF], 'UTF-8');
         }
 
-        // Wrap in basic structure if no html/body tags
-        if (stripos($html, '<body') === false && stripos($html, '<html') === false) {
-            $html = '<html><body>' . $html . '</body></html>';
+        if (!$hasHtml) {
+            return $hasBody ? '<html>' . $html . '</html>' : '<html><body>' . $html . '</body></html>';
         }
 
         return $html;
     }
 
     /**
-     * Extract CSS from style tags.
+     * Remove comments, declarations, scripts and meta elements, and check limits.
+     *
+     * libxml needs quadratic time for the attributes of a tag and about 100 bytes
+     * for each element, so this has to be limited before it gets the HTML.
+     *
+     * @return array{string, bool, bool} HTML, and whether it has html and body elements
      */
-    private function extractStyles(DOMDocument $dom): void
+    private static function scan(string $html): array
     {
-        $styleTags = $dom->getElementsByTagName('style');
+        $result = '';
+        $length = strlen($html);
+        $position = $copied = 0;
+        $elements = $endTags = $attributes = 0;
+        $hasHtml = $hasBody = false;
 
-        foreach ($styleTags as $styleTag) {
-            $css = $styleTag->textContent;
-            $this->parseCss($css);
+        while ($position < $length && ($position = strpos($html, '<', $position)) !== false) {
+            $start = $position;
+            $next = $html[$start + 1] ?? '';
+
+            if ($next === '!' || $next === '?') {
+                $isComment = substr($html, $start, 4) === '<!--';
+                $end = strpos($html, $isComment ? '-->' : '>', $start + 2);
+                $end = $end === false ? $length : $end + ($isComment ? 3 : 1);
+            } elseif ($next === '/') {
+                $position++;
+                // An end tag without start tag can create an element too
+                if (++$endTags > self::MAX_ELEMENTS) {
+                    throw new ConversionException('The HTML has more than ' . self::MAX_ELEMENTS . ' end tags');
+                }
+                continue;
+            } elseif (!ctype_alpha($next)) {
+                // Text like "3 < 4", which libxml would drop
+                $result .= substr($html, $copied, $start - $copied) . '&lt;';
+                $position = $copied = $start + 1;
+                continue;
+            } else {
+                $nameLength = strcspn($html, " \t\r\n\f/><", $start + 1);
+                $name = strtolower(substr($html, $start + 1, min($nameLength, 20)));
+                [$position, $count] = self::skipAttributes($html, $start + 1 + $nameLength);
+                $attributes += $count;
+                if ($attributes > self::MAX_ATTRIBUTES) {
+                    throw new ConversionException('The HTML has more than ' . self::MAX_ATTRIBUTES . ' attributes');
+                }
+                if (++$elements > self::MAX_ELEMENTS) {
+                    throw new ConversionException('The HTML has more than ' . self::MAX_ELEMENTS . ' elements');
+                }
+
+                $hasHtml = $hasHtml || $name === 'html';
+                $hasBody = $hasBody || $name === 'body';
+                if ($name === 'style') {
+                    $position = self::findEndTag($html, $name, $position);
+                }
+                if ($name !== 'script' && $name !== 'meta') {
+                    continue;
+                }
+                $end = $position;
+                if ($name === 'script' && $html[$end - 2] !== '/') {
+                    $end = self::findEndTag($html, $name, $end);
+                    $end = $end < $length ? strpos($html, '>', $end) : false;
+                    $end = $end === false ? $length : $end + 1;
+                }
+            }
+
+            $result .= substr($html, $copied, $start - $copied);
+            $position = $copied = $end;
         }
+
+        return [$result . substr($html, $copied), $hasHtml, $hasBody];
     }
 
     /**
-     * Parse CSS string into styles array.
+     * @return array{int, int} Position after the tag, and the number of attributes
      */
-    private function parseCss(string $css): void
+    private static function skipAttributes(string $html, int $position): array
     {
-        // Remove comments
-        $css = preg_replace('/\/\*.*?\*\//s', '', $css);
+        $length = strlen($html);
+        $space = " \t\r\n\f";
 
-        // Parse rules
-        preg_match_all('/([^{]+)\{([^}]+)\}/s', $css, $matches, PREG_SET_ORDER);
+        for ($count = 0; $count <= self::MAX_ATTRIBUTES_PER_TAG; $count++) {
+            $position += strspn($html, $space . '/', $position);
+            if ($position >= $length) {
+                return [$length, $count];
+            }
+            if ($html[$position] === '>') {
+                return [$position + 1, $count];
+            }
 
-        foreach ($matches as $match) {
-            $selectors = array_map('trim', explode(',', $match[1]));
-            $rules = $match[2];
-
-            foreach ($selectors as $selector) {
-                $this->styles[$selector] = ($this->styles[$selector] ?? '') . $rules;
+            // A name can start with "="
+            $position++;
+            $position += strcspn($html, $space . '/>=', $position);
+            $value = $position + strspn($html, $space, $position);
+            if (($html[$value] ?? '') !== '=') {
+                continue;
+            }
+            $value++;
+            $value += strspn($html, $space, $value);
+            $quote = $html[$value] ?? '';
+            if ($quote === '"' || $quote === "'") {
+                $end = strpos($html, $quote, $value + 1);
+                $position = $end === false ? $length : $end + 1;
+            } else {
+                $position = $value + strcspn($html, $space . '>', $value);
             }
         }
+
+        throw new ConversionException('A tag has more than ' . self::MAX_ATTRIBUTES_PER_TAG . ' attributes');
     }
 
     /**
-     * Parse a DOM node and its children.
-     *
-     * @return array<HtmlElement>
+     * Find the end tag of an element whose content is not markup.
      */
-    private function parseNode(DOMNode $node): array
+    private static function findEndTag(string $html, string $name, int $position): int
+    {
+        return preg_match("~</$name~i", $html, $match, PREG_OFFSET_CAPTURE, $position) === 1 ? $match[0][1] : strlen($html);
+    }
+
+    /**
+     * Convert the HTML to UTF-8. Invalid sequences become question marks.
+     */
+    private function toUtf8(): string
+    {
+        $html = $this->html;
+        foreach (["\xEF\xBB\xBF" => 'UTF-8', "\xFE\xFF" => 'UTF-16BE', "\xFF\xFE" => 'UTF-16LE'] as $mark => $encoding) {
+            if (str_starts_with($html, $mark)) {
+                return self::decode(substr($html, strlen($mark)), $encoding) ?? '';
+            }
+        }
+
+        $start = substr($html, 0, 4096);
+        if (preg_match('/<meta\b[^>]*?\bcharset\s*=\s*["\']?\s*([\w.:-]+)/i', $start, $match) === 1) {
+            // A document in UTF-16 could not have been searched
+            if (stripos($match[1], 'utf-16') === 0) {
+                return mb_scrub($html, 'UTF-8');
+            }
+            // If it is unknown, use the configured encoding, as browsers do
+            $result = self::decode($html, $match[1]);
+            if ($result !== null) {
+                return $result;
+            }
+        }
+
+        return self::decode($html, $this->encoding)
+            ?? throw new \InvalidArgumentException("Unknown encoding: {$this->encoding}");
+    }
+
+    /**
+     * Convert text to UTF-8. Returns null if the encoding is not known.
+     */
+    public static function decode(string $text, string $encoding): ?string
+    {
+        $encoding = match (strtolower($encoding)) {
+            'utf8', 'utf-8' => 'UTF-8',
+            // Browsers treat these the same
+            'iso-8859-1', 'iso8859-1', 'latin1', 'us-ascii', 'ascii', 'windows-1252', 'cp1252' => 'Windows-1252',
+            default => $encoding,
+        };
+        if ($encoding === 'UTF-8') {
+            return mb_scrub($text, 'UTF-8');
+        }
+
+        try {
+            $result = mb_convert_encoding($text, 'UTF-8', $encoding);
+        } catch (\ValueError) {
+            return null;
+        }
+
+        return is_string($result) ? $result : '';
+    }
+
+    /**
+     * Parse the children of a DOM node.
+     *
+     * @param bool $isBlock Whether spaces next to block elements can be dropped
+     * @return list<HtmlElement>
+     */
+    private function parseNode(DOMNode $node, bool $isBlock): array
     {
         $elements = [];
+        $space = null;
 
         foreach ($node->childNodes as $child) {
-            $element = $this->parseChildNode($child);
-            if ($element !== null) {
-                $elements[] = $element;
+            if ($child instanceof DOMText) {
+                $this->textBytes += strlen($child->data);
+                if ($this->textBytes > self::MAX_TEXT_BYTES) {
+                    throw new ConversionException('The HTML has more than ' . self::MAX_TEXT_BYTES . ' bytes of text');
+                }
+                $element = new HtmlElement('text', $child->data);
+                if (!$isBlock || trim($child->data, " \t\r\n\f") !== '') {
+                    if ($space !== null) {
+                        $elements[] = $space;
+                    }
+                    $elements[] = $element;
+                    $space = null;
+                } elseif ($elements !== [] && !end($elements)->isBlock()) {
+                    // Kept if another inline element follows
+                    $space = $element;
+                }
+                continue;
             }
+
+            $element = $child instanceof DOMElement ? $this->parseElement($child) : null;
+            if ($element === null) {
+                continue;
+            }
+            if ($space !== null && !$element->isBlock()) {
+                $elements[] = $space;
+            }
+            $space = null;
+            $elements[] = $element;
         }
 
         return $elements;
     }
 
-    /**
-     * Parse a child node.
-     */
-    private function parseChildNode(DOMNode $node): ?HtmlElement
+    private function parseElement(DOMElement $node): ?HtmlElement
     {
-        if ($node instanceof DOMText) {
-            $text = trim($node->textContent);
-            if ($text !== '') {
-                return new HtmlElement('text', $text);
-            }
-            return null;
-        }
-
-        if (!$node instanceof DOMElement) {
-            return null;
-        }
-
         $tagName = strtolower($node->tagName);
-
-        // Skip certain elements
-        if (in_array($tagName, ['script', 'style', 'head', 'meta', 'link', 'title'], true)) {
+        if (in_array($tagName, self::SKIPPED, true)) {
             return null;
+        }
+        if (++$this->count > self::MAX_ELEMENTS) {
+            throw new ConversionException('The HTML has more than ' . self::MAX_ELEMENTS . ' elements');
         }
 
         $element = new HtmlElement($tagName);
 
-        // Parse attributes
-        $this->parseAttributes($element, $node);
-
-        // Parse inline styles
-        $this->parseInlineStyle($element, $node);
-
-        // Apply CSS from style tags
-        $this->applyCssStyles($element, $tagName, $node);
-
-        // Parse children
-        $children = $this->parseNode($node);
-        foreach ($children as $child) {
-            $element->addChild($child);
+        if ($node->hasAttribute('id')) {
+            $element->setId($node->getAttribute('id'));
+        }
+        if ($node->hasAttribute('class')) {
+            $element->setClasses(explode(' ', $node->getAttribute('class')));
+        }
+        foreach (self::ATTRIBUTES as $name) {
+            if ($node->hasAttribute($name)) {
+                $element->setAttribute($name, $node->getAttribute($name));
+            }
+        }
+        foreach ($this->getStyles($node) as $property => $value) {
+            $element->setStyle($property, $value);
         }
 
-        // For self-closing or text-containing elements
         if ($tagName === 'br') {
             $element->setContent("\n");
         } elseif ($tagName === 'img') {
             $element->setContent($node->getAttribute('src'));
-        } elseif (in_array($tagName, ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'td', 'th', 'span', 'strong', 'em', 'b', 'i', 'u', 'a'], true)) {
-            // Collect text content
-            $textContent = $this->getTextContent($node);
-            if ($textContent !== '' && empty($children)) {
-                $element->setContent($textContent);
+        } else {
+            $isBlock = $tagName !== 'pre' && ($element->isBlock() || in_array($tagName, ['td', 'th', 'thead', 'tbody', 'tfoot'], true));
+            foreach ($this->parseNode($node, $isBlock) as $child) {
+                $element->addChild($child);
             }
         }
 
@@ -190,166 +387,56 @@ class HtmlParser
     }
 
     /**
-     * Get text content of a node.
-     */
-    private function getTextContent(DOMNode $node): string
-    {
-        $text = '';
-        foreach ($node->childNodes as $child) {
-            if ($child instanceof DOMText) {
-                $text .= $child->textContent;
-            }
-        }
-        return trim($text);
-    }
-
-    /**
-     * Parse element attributes.
-     */
-    private function parseAttributes(HtmlElement $element, DOMElement $node): void
-    {
-        // Common attributes
-        if ($node->hasAttribute('id')) {
-            $element->setId($node->getAttribute('id'));
-        }
-
-        if ($node->hasAttribute('class')) {
-            $element->setClasses(explode(' ', $node->getAttribute('class')));
-        }
-
-        if ($node->hasAttribute('href')) {
-            $element->setAttribute('href', $node->getAttribute('href'));
-        }
-
-        if ($node->hasAttribute('src')) {
-            $element->setAttribute('src', $node->getAttribute('src'));
-        }
-
-        if ($node->hasAttribute('width')) {
-            $element->setAttribute('width', $node->getAttribute('width'));
-        }
-
-        if ($node->hasAttribute('height')) {
-            $element->setAttribute('height', $node->getAttribute('height'));
-        }
-
-        if ($node->hasAttribute('alt')) {
-            $element->setAttribute('alt', $node->getAttribute('alt'));
-        }
-
-        if ($node->hasAttribute('align')) {
-            $element->setStyle('text-align', $node->getAttribute('align'));
-        }
-
-        if ($node->hasAttribute('valign')) {
-            $element->setStyle('vertical-align', $node->getAttribute('valign'));
-        }
-
-        if ($node->hasAttribute('bgcolor')) {
-            $element->setStyle('background-color', $node->getAttribute('bgcolor'));
-        }
-
-        if ($node->hasAttribute('border')) {
-            $border = $node->getAttribute('border');
-            if ($border !== '0') {
-                $element->setStyle('border', $border . 'px solid #000000');
-            }
-        }
-
-        if ($node->hasAttribute('cellpadding')) {
-            $element->setStyle('padding', $node->getAttribute('cellpadding') . 'px');
-        }
-
-        if ($node->hasAttribute('colspan')) {
-            $element->setAttribute('colspan', $node->getAttribute('colspan'));
-        }
-
-        if ($node->hasAttribute('rowspan')) {
-            $element->setAttribute('rowspan', $node->getAttribute('rowspan'));
-        }
-    }
-
-    /**
-     * Parse inline style attribute.
-     */
-    private function parseInlineStyle(HtmlElement $element, DOMElement $node): void
-    {
-        if (!$node->hasAttribute('style')) {
-            return;
-        }
-
-        $styleStr = $node->getAttribute('style');
-        $styles = $this->parseStyleString($styleStr);
-
-        foreach ($styles as $property => $value) {
-            $element->setStyle($property, $value);
-        }
-    }
-
-    /**
-     * Apply CSS styles from style tags.
-     */
-    private function applyCssStyles(HtmlElement $element, string $tagName, DOMElement $node): void
-    {
-        // Tag selector
-        if (isset($this->styles[$tagName])) {
-            $styles = $this->parseStyleString($this->styles[$tagName]);
-            foreach ($styles as $property => $value) {
-                if (!$element->hasStyle($property)) {
-                    $element->setStyle($property, $value);
-                }
-            }
-        }
-
-        // Class selectors
-        if ($node->hasAttribute('class')) {
-            $classes = explode(' ', $node->getAttribute('class'));
-            foreach ($classes as $class) {
-                $selector = '.' . trim($class);
-                if (isset($this->styles[$selector])) {
-                    $styles = $this->parseStyleString($this->styles[$selector]);
-                    foreach ($styles as $property => $value) {
-                        if (!$element->hasStyle($property)) {
-                            $element->setStyle($property, $value);
-                        }
-                    }
-                }
-            }
-        }
-
-        // ID selector
-        if ($node->hasAttribute('id')) {
-            $selector = '#' . $node->getAttribute('id');
-            if (isset($this->styles[$selector])) {
-                $styles = $this->parseStyleString($this->styles[$selector]);
-                foreach ($styles as $property => $value) {
-                    if (!$element->hasStyle($property)) {
-                        $element->setStyle($property, $value);
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Parse a CSS style string into property => value array.
+     * Get styles from attributes, style sheets and the style attribute, with shorthands replaced.
      *
      * @return array<string, string>
      */
-    private function parseStyleString(string $styleStr): array
+    private function getStyles(DOMElement $node): array
     {
-        $styles = [];
-        $declarations = array_filter(array_map('trim', explode(';', $styleStr)));
+        [$normal, $important] = $this->styleSheet->match($node);
+        [$inline, $inlineImportant] = Css::parseDeclarations($node->getAttribute('style'));
 
-        foreach ($declarations as $declaration) {
-            $parts = explode(':', $declaration, 2);
-            if (count($parts) === 2) {
-                $property = trim($parts[0]);
-                $value = trim($parts[1]);
-                $styles[$property] = $value;
+        return array_replace(self::getAttributeStyles($node), $normal, $inline, $important, $inlineImportant);
+    }
+
+    /**
+     * Get styles for presentational attributes.
+     *
+     * @return array<string, string>
+     */
+    private static function getAttributeStyles(DOMElement $node): array
+    {
+        $tagName = strtolower($node->tagName);
+        $styles = [];
+
+        foreach (['align' => 'text-align', 'valign' => 'vertical-align', 'bgcolor' => 'background-color'] as $name => $property) {
+            if ($node->hasAttribute($name) && ($name !== 'align' || !in_array($tagName, ['table', 'img'], true))) {
+                $styles[$property] = $node->getAttribute($name);
             }
         }
+        if ($tagName === 'table' && (int) $node->getAttribute('border') > 0) {
+            $styles['border'] = (int) $node->getAttribute('border') . 'px solid #000000';
+        }
+        if ($tagName === 'font') {
+            foreach (['color' => 'color', 'face' => 'font-family'] as $name => $property) {
+                if ($node->hasAttribute($name)) {
+                    $styles[$property] = $node->getAttribute($name);
+                }
+            }
+        }
+        if ($tagName === 'center') {
+            $styles['text-align'] = 'center';
+        }
+        if ($tagName === 'ol' && $node->hasAttribute('type')) {
+            $styles['list-style-type'] = match ($node->getAttribute('type')) {
+                'a' => 'lower-alpha',
+                'A' => 'upper-alpha',
+                'i' => 'lower-roman',
+                'I' => 'upper-roman',
+                default => 'decimal',
+            };
+        }
 
-        return $styles;
+        return Css::expand($styles);
     }
 }

@@ -124,7 +124,7 @@ final class CmykColor implements Color
     public function getStrokeOperator(): string
     {
         return sprintf(
-            '%.4f %.4f %.4f %.4f K',
+            '%.4F %.4F %.4F %.4F K',
             $this->cyan,
             $this->magenta,
             $this->yellow,
@@ -135,7 +135,7 @@ final class CmykColor implements Color
     public function getFillOperator(): string
     {
         return sprintf(
-            '%.4f %.4f %.4f %.4f k',
+            '%.4F %.4F %.4F %.4F k',
             $this->cyan,
             $this->magenta,
             $this->yellow,

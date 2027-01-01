@@ -137,7 +137,7 @@ final class StreamWriter
     private function decodeAsciiHex(string $data): string
     {
         // Remove whitespace and end marker
-        $data = preg_replace('/\s/', '', $data);
+        $data = (string) preg_replace('/\s/', '', $data);
         $data = rtrim($data, '>');
 
         // Pad odd-length data
@@ -157,7 +157,8 @@ final class StreamWriter
      */
     private function encodeAscii85(string $data): string
     {
-        $result = '<~';
+        // PDF streams have no "<~" prefix, only the "~>" end marker.
+        $result = '';
         $len = strlen($data);
 
         for ($i = 0; $i < $len; $i += 4) {
@@ -168,7 +169,7 @@ final class StreamWriter
             $chunk = str_pad($chunk, 4, "\x00");
 
             // Convert to 32-bit value
-            $value = unpack('N', $chunk)[1];
+            $value = (ord($chunk[0]) << 24) | (ord($chunk[1]) << 16) | (ord($chunk[2]) << 8) | ord($chunk[3]);
 
             // Handle all zeros
             if ($value === 0 && $chunkLen === 4) {
@@ -180,7 +181,7 @@ final class StreamWriter
             $encoded = '';
             for ($j = 0; $j < 5; $j++) {
                 $encoded = chr(($value % 85) + 33) . $encoded;
-                $value = (int) ($value / 85);
+                $value = intdiv($value, 85);
             }
 
             // Only output the appropriate number of characters
@@ -196,7 +197,7 @@ final class StreamWriter
     private function decodeAscii85(string $data): string
     {
         // Remove whitespace
-        $data = preg_replace('/\s/', '', $data);
+        $data = (string) preg_replace('/\s/', '', $data);
 
         // Remove markers
         if (str_starts_with($data, '<~')) {
@@ -254,8 +255,11 @@ final class StreamWriter
      */
     public function createContentStream(string $content, bool $compress = true): PdfStream
     {
-        $filter = $compress ? self::FILTER_FLATE : null;
-        return $this->createStream($content, null, $filter);
+        if (!$compress) {
+            // A null filter would fall back to the default filter.
+            return PdfStream::fromData($content);
+        }
+        return $this->createStream($content, null, self::FILTER_FLATE);
     }
 
     /**

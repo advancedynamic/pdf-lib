@@ -95,12 +95,12 @@ final class GrayColor implements Color
 
     public function getStrokeOperator(): string
     {
-        return sprintf('%.4f G', $this->gray);
+        return sprintf('%.4F G', $this->gray);
     }
 
     public function getFillOperator(): string
     {
-        return sprintf('%.4f g', $this->gray);
+        return sprintf('%.4F g', $this->gray);
     }
 
     public function toRgb(): RgbColor

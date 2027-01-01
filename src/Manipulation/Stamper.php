@@ -5,12 +5,24 @@ declare(strict_types=1);
 namespace PdfLib\Manipulation;
 
 use PdfLib\Document\PdfDocument;
+use PdfLib\Font\Font;
+use PdfLib\Font\Type1Font;
 use PdfLib\Page\Page;
-use PdfLib\Page\PageSize;
-use PdfLib\Parser\PdfParser;
 
 /**
  * PDF Stamper - Add watermarks, page numbers, headers/footers.
+ *
+ * Stamps are added to the pages of the document, over their content or, with
+ * LAYER_BACKGROUND, behind it. A stamp behind a page that paints its whole area,
+ * such as a scan, cannot be seen. Everything else in the document is kept as
+ * described in PdfLib\Document\PdfDocument.
+ *
+ * Positions, and the x and y of a stamp, are measured from the lower left corner
+ * of the page as it is displayed: cropped and rotated.
+ *
+ * All methods that add stamps accept these options: font (a PdfLib\Font\Font),
+ * fontSize, color, opacity (0 to 1), rotation (degrees counter-clockwise),
+ * position, margin, x, y, pages and layer.
  *
  * @example
  * ```php
@@ -22,6 +34,8 @@ use PdfLib\Parser\PdfParser;
  */
 final class Stamper
 {
+    use LoadsDocument;
+
     // Position constants
     public const POSITION_TOP_LEFT = 'top-left';
     public const POSITION_TOP_CENTER = 'top-center';
@@ -37,76 +51,23 @@ final class Stamper
     public const LAYER_FOREGROUND = 'foreground';
     public const LAYER_BACKGROUND = 'background';
 
-    private ?PdfParser $parser = null;
-    private string $content = '';
-    private string $version = '1.7';
-
-    /** @var array<int, array{type: string, config: array<string, mixed>, layer: string}> */
+    /** @var list<array{type: string, config: array<string, mixed>, layer: string}> */
     private array $stamps = [];
-
-    public function __construct(?string $filePath = null)
-    {
-        if ($filePath !== null) {
-            $this->loadFile($filePath);
-        }
-    }
-
-    /**
-     * Load PDF from file.
-     */
-    public function loadFile(string $filePath): self
-    {
-        if (!file_exists($filePath)) {
-            throw new \InvalidArgumentException("PDF file not found: $filePath");
-        }
-
-        $content = file_get_contents($filePath);
-        if ($content === false) {
-            throw new \RuntimeException("Could not read PDF file: $filePath");
-        }
-
-        return $this->loadContent($content);
-    }
-
-    /**
-     * Load PDF from string content.
-     */
-    public function loadContent(string $content): self
-    {
-        if (!str_starts_with($content, '%PDF-')) {
-            throw new \InvalidArgumentException('Invalid PDF content');
-        }
-
-        $this->content = $content;
-        $this->parser = PdfParser::parseString($content);
-        $this->version = $this->parser->getVersion();
-
-        return $this;
-    }
 
     /**
      * Add a text stamp.
      *
-     * @param array{
-     *     fontSize?: float,
-     *     color?: array{float, float, float},
-     *     opacity?: float,
-     *     rotation?: float,
-     *     position?: string,
-     *     x?: float,
-     *     y?: float,
-     *     pages?: array<int>|string
-     * } $config
+     * @param array<string, mixed> $config Options, see above
      */
     public function addTextStamp(
         string $text,
         array $config = [],
-        string $layer = self::LAYER_FOREGROUND
+        string $layer = self::LAYER_FOREGROUND,
     ): self {
         $this->stamps[] = [
             'type' => 'text',
             'config' => array_merge(['text' => $text], $config),
-            'layer' => $layer,
+            'layer' => self::getLayerName($config['layer'] ?? $layer),
         ];
 
         return $this;
@@ -115,18 +76,13 @@ final class Stamper
     /**
      * Add a watermark (centered, rotated text).
      *
-     * @param array{
-     *     fontSize?: float,
-     *     color?: array{float, float, float},
-     *     opacity?: float,
-     *     pages?: array<int>|string
-     * } $config
+     * @param array<string, mixed> $config Options, see above
      */
     public function addWatermark(
         string $text,
         float $rotation = 45.0,
         float $opacity = 0.3,
-        array $config = []
+        array $config = [],
     ): self {
         return $this->addTextStamp($text, array_merge([
             'position' => self::POSITION_CENTER,
@@ -179,17 +135,12 @@ final class Stamper
      * Add page numbers.
      *
      * @param string $format Format string with {page} and {total} placeholders
-     * @param array{
-     *     fontSize?: float,
-     *     color?: array{float, float, float},
-     *     margin?: float,
-     *     pages?: array<int>|string
-     * } $config
+     * @param array<string, mixed> $config Options, see above
      */
     public function addPageNumbers(
         string $format = 'Page {page} of {total}',
         string $position = self::POSITION_BOTTOM_CENTER,
-        array $config = []
+        array $config = [],
     ): self {
         $this->stamps[] = [
             'type' => 'page_number',
@@ -198,7 +149,7 @@ final class Stamper
                 'position' => $position,
                 'fontSize' => 10.0,
             ], $config),
-            'layer' => self::LAYER_FOREGROUND,
+            'layer' => self::getLayerName($config['layer'] ?? self::LAYER_FOREGROUND),
         ];
 
         return $this;
@@ -207,12 +158,7 @@ final class Stamper
     /**
      * Add a header.
      *
-     * @param array{
-     *     fontSize?: float,
-     *     color?: array{float, float, float},
-     *     margin?: float,
-     *     pages?: array<int>|string
-     * } $config
+     * @param array<string, mixed> $config Options, see above
      */
     public function addHeader(string $text, array $config = []): self
     {
@@ -226,12 +172,7 @@ final class Stamper
     /**
      * Add a footer.
      *
-     * @param array{
-     *     fontSize?: float,
-     *     color?: array{float, float, float},
-     *     margin?: float,
-     *     pages?: array<int>|string
-     * } $config
+     * @param array<string, mixed> $config Options, see above
      */
     public function addFooter(string $text, array $config = []): self
     {
@@ -246,17 +187,12 @@ final class Stamper
      * Add a date stamp.
      *
      * @param string $format PHP date format
-     * @param array{
-     *     fontSize?: float,
-     *     color?: array{float, float, float},
-     *     margin?: float,
-     *     pages?: array<int>|string
-     * } $config
+     * @param array<string, mixed> $config Options, see above
      */
     public function addDateStamp(
         string $format = 'Y-m-d',
         string $position = self::POSITION_TOP_RIGHT,
-        array $config = []
+        array $config = [],
     ): self {
         return $this->addTextStamp(date($format), array_merge([
             'position' => $position,
@@ -296,34 +232,22 @@ final class Stamper
      */
     public function apply(): PdfDocument
     {
-        $this->ensureLoaded();
+        $document = $this->openDocument();
+        $totalPages = $document->getPageCount();
 
-        $pageDicts = $this->parser->getPages();
-        $totalPages = count($pageDicts);
+        foreach ($document->getPages()->all() as $index => $page) {
+            foreach ($this->stamps as $stamp) {
+                if (!$this->stampAppliesToPage($stamp['config']['pages'] ?? 'all', $index + 1, $totalPages)) {
+                    continue;
+                }
 
-        $document = PdfDocument::create();
-        $document->setVersion($this->version);
-
-        foreach ($pageDicts as $pageIndex => $pageDict) {
-            $pageNum = $pageIndex + 1;
-
-            // Get page dimensions
-            $mediaBox = $pageDict->get('MediaBox');
-            $width = 612.0;
-            $height = 792.0;
-
-            if ($mediaBox !== null) {
-                $box = $mediaBox->toArray();
-                $width = (float) ($box[2] ?? 612);
-                $height = (float) ($box[3] ?? 792);
+                $draw = fn(Page $page) => $this->drawStamp($page, $stamp, $index + 1, $totalPages);
+                if ($stamp['layer'] === self::LAYER_BACKGROUND) {
+                    $page->drawBehind($draw);
+                } else {
+                    $draw($page);
+                }
             }
-
-            $page = new Page(PageSize::create($width, $height));
-
-            // Apply stamps to this page
-            $this->applyStampsToPage($page, $pageNum, $totalPages, $width, $height);
-
-            $document->addPageObject($page);
         }
 
         return $document;
@@ -346,77 +270,111 @@ final class Stamper
         return $this->save($outputPath);
     }
 
-    /**
-     * Ensure PDF is loaded.
-     */
-    private function ensureLoaded(): void
+    private static function getLayerName(mixed $layer): string
     {
-        if ($this->parser === null) {
-            throw new \RuntimeException('No PDF loaded. Call loadFile() or loadContent() first.');
+        if ($layer !== self::LAYER_FOREGROUND && $layer !== self::LAYER_BACKGROUND) {
+            throw new \InvalidArgumentException('Layer must be one of the LAYER constants');
         }
+
+        return $layer;
     }
 
     /**
-     * Apply stamps to a single page.
+     * Draw one stamp on a page.
+     *
+     * @param array{type: string, config: array<string, mixed>, layer: string} $stamp
      */
-    private function applyStampsToPage(
-        Page $page,
-        int $pageNum,
-        int $totalPages,
-        float $width,
-        float $height
-    ): void {
-        foreach ($this->stamps as $stamp) {
-            $config = $stamp['config'];
-
-            // Check if this stamp applies to this page
-            $pages = $config['pages'] ?? 'all';
-            if (!$this->stampAppliesToPage($pages, $pageNum, $totalPages)) {
-                continue;
-            }
-
-            // Get text content
-            $text = $config['text'] ?? '';
-            if ($stamp['type'] === 'page_number') {
-                $format = $config['format'] ?? 'Page {page} of {total}';
-                $text = str_replace(['{page}', '{total}'], [(string) $pageNum, (string) $totalPages], $format);
-            }
-
-            // Calculate position
-            $position = $config['position'] ?? self::POSITION_CENTER;
-            $margin = $config['margin'] ?? 36.0;
-            $fontSize = $config['fontSize'] ?? 12.0;
-            [$x, $y] = $this->calculatePosition($position, $width, $height, $margin, $fontSize, $text);
-
-            // Override with explicit x/y if provided
-            $x = $config['x'] ?? $x;
-            $y = $config['y'] ?? $y;
-
-            // Get color
-            $color = $config['color'] ?? [0.0, 0.0, 0.0];
-
-            // Get rotation
-            $rotation = $config['rotation'] ?? 0.0;
-
-            // Get opacity
-            $opacity = $config['opacity'] ?? 1.0;
-
-            // Add text to page
-            $page->addText($text, $x, $y, [
-                'fontSize' => $fontSize,
-                'color' => $color,
-                'rotation' => $rotation,
-                'opacity' => $opacity,
+    private function drawStamp(Page $page, array $stamp, int $pageNum, int $totalPages): void
+    {
+        $config = $stamp['config'];
+        $text = self::stringOption($config, 'text', '');
+        if ($stamp['type'] === 'page_number') {
+            $text = strtr(self::stringOption($config, 'format', 'Page {page} of {total}'), [
+                '{page}' => (string) $pageNum,
+                '{total}' => (string) $totalPages,
             ]);
         }
+
+        $font = $config['font'] ?? Type1Font::helvetica();
+        if (!$font instanceof Font) {
+            throw new \InvalidArgumentException('Option "font" must be a ' . Font::class);
+        }
+        $fontSize = self::numberOption($config, 'fontSize', 12.0);
+        $rotation = self::numberOption($config, 'rotation', 0.0);
+
+        // Only the part of the page inside the MediaBox is displayed.
+        $box = $page->getCropBox()->intersection($page->getMediaBox()) ?? $page->getMediaBox();
+        $isSideways = $page->getRotation() % 180 !== 0;
+        $width = $isSideways ? $box->getHeight() : $box->getWidth();
+        $height = $isSideways ? $box->getWidth() : $box->getHeight();
+
+        $textWidth = $font->getTextWidth($text, $fontSize);
+        [$x, $y] = $this->calculatePosition(
+            self::stringOption($config, 'position', self::POSITION_CENTER),
+            $width,
+            $height,
+            self::numberOption($config, 'margin', 36.0),
+            $fontSize,
+            $textWidth,
+        );
+
+        // Turn the text around its center, so that it stays at its position.
+        $angle = deg2rad($rotation);
+        $middle = $fontSize * 0.35;
+        $x += $textWidth / 2 - cos($angle) * $textWidth / 2 + sin($angle) * $middle;
+        $y += $middle - sin($angle) * $textWidth / 2 - cos($angle) * $middle;
+
+        // An explicit position is that of the start of the text.
+        $x = self::numberOption($config, 'x', $x);
+        $y = self::numberOption($config, 'y', $y);
+
+        [$pageX, $pageY] = match ($page->getRotation()) {
+            90 => [$box->getUrx() - $y, $box->getLly() + $x],
+            180 => [$box->getUrx() - $x, $box->getUry() - $y],
+            270 => [$box->getLlx() + $y, $box->getUry() - $x],
+            default => [$box->getLlx() + $x, $box->getLly() + $y],
+        };
+
+        $page->addText($text, $pageX, $pageY, [
+            'font' => $font,
+            'fontSize' => $fontSize,
+            'color' => $config['color'] ?? [0.0, 0.0, 0.0],
+            'rotation' => $rotation + $page->getRotation(),
+            'opacity' => self::numberOption($config, 'opacity', 1.0),
+        ]);
+    }
+
+    /**
+     * @param array<string, mixed> $config
+     */
+    private static function numberOption(array $config, string $name, float $default): float
+    {
+        $value = $config[$name] ?? $default;
+        if (!is_numeric($value) || !is_finite((float) $value)) {
+            throw new \InvalidArgumentException("Option \"$name\" must be a number");
+        }
+
+        return (float) $value;
+    }
+
+    /**
+     * @param array<string, mixed> $config
+     */
+    private static function stringOption(array $config, string $name, string $default): string
+    {
+        $value = $config[$name] ?? $default;
+
+        return is_string($value)
+            ? $value
+            : throw new \InvalidArgumentException("Option \"$name\" must be a string");
     }
 
     /**
      * Check if stamp applies to a specific page.
      *
-     * @param array<int>|string $pages
+     * @param mixed $pages Page numbers, 'all', 'first', 'last', 'odd', 'even' or a range such as '2-5'
      */
-    private function stampAppliesToPage(array|string $pages, int $pageNum, int $totalPages): bool
+    private function stampAppliesToPage(mixed $pages, int $pageNum, int $totalPages): bool
     {
         if ($pages === 'all') {
             return true;
@@ -442,7 +400,11 @@ final class Stamper
             return in_array($pageNum, $pages, true);
         }
 
-        return false;
+        if (!is_string($pages)) {
+            throw new \InvalidArgumentException('Option "pages" must be an array or a string');
+        }
+
+        return in_array($pageNum, PageSelection::resolve($pages, $totalPages), true);
     }
 
     /**
@@ -456,22 +418,22 @@ final class Stamper
         float $height,
         float $margin,
         float $fontSize,
-        string $text
+        float $textWidth,
     ): array {
-        // Estimate text width (rough approximation)
-        $textWidth = strlen($text) * $fontSize * 0.5;
+        // Capital letters are about 0.7 of the font size high.
+        $middle = $height / 2 - $fontSize * 0.35;
 
         return match ($position) {
             self::POSITION_TOP_LEFT => [$margin, $height - $margin],
             self::POSITION_TOP_CENTER => [($width - $textWidth) / 2, $height - $margin],
             self::POSITION_TOP_RIGHT => [$width - $margin - $textWidth, $height - $margin],
-            self::POSITION_CENTER_LEFT => [$margin, $height / 2],
-            self::POSITION_CENTER => [($width - $textWidth) / 2, $height / 2],
-            self::POSITION_CENTER_RIGHT => [$width - $margin - $textWidth, $height / 2],
+            self::POSITION_CENTER_LEFT => [$margin, $middle],
+            self::POSITION_CENTER => [($width - $textWidth) / 2, $middle],
+            self::POSITION_CENTER_RIGHT => [$width - $margin - $textWidth, $middle],
             self::POSITION_BOTTOM_LEFT => [$margin, $margin + $fontSize],
             self::POSITION_BOTTOM_CENTER => [($width - $textWidth) / 2, $margin + $fontSize],
             self::POSITION_BOTTOM_RIGHT => [$width - $margin - $textWidth, $margin + $fontSize],
-            default => [($width - $textWidth) / 2, $height / 2],
+            default => [($width - $textWidth) / 2, $middle],
         };
     }
 }

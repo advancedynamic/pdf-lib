@@ -21,10 +21,31 @@ use PdfLib\Parser\Object\PdfString;
  */
 final class ObjectParser
 {
+    /**
+     * Maximum nesting of arrays and dictionaries, the same as in the writer.
+     */
+    private const MAX_DEPTH = 500;
+
+    /**
+     * Maximum number of array items and dictionary entries in one object.
+     *
+     * A few bytes of compressed data can expand to millions of items, each of
+     * which takes much more memory than its source text.
+     */
+    private const MAX_ITEMS = 1000000;
+
+    private int $depth = 0;
+
+    private int $itemCount = 0;
+
+    /**
+     * @param (\Closure(PdfReference): ?int)|null $lengthResolver Finds the value of an
+     *        indirect stream /Length. It must leave the position of the lexer unchanged.
+     */
     public function __construct(
-        private readonly Lexer $lexer
-    ) {
-    }
+        private readonly Lexer $lexer,
+        private readonly ?\Closure $lengthResolver = null,
+    ) {}
 
     /**
      * Parse the next object from the stream.
@@ -78,11 +99,12 @@ final class ObjectParser
     {
         $this->lexer->skipWhitespace();
 
-        // Consume <<
-        if ($this->lexer->read() !== '<' || $this->lexer->read() !== '<') {
+        if ($this->lexer->peek() !== '<' || $this->lexer->peekAt(1) !== '<') {
             throw ParseException::unexpectedToken('<<', 'unknown', $this->lexer->getPosition());
         }
+        $this->lexer->setPosition($this->lexer->getPosition() + 2);
 
+        $this->enter();
         $entries = [];
 
         while (true) {
@@ -104,10 +126,13 @@ final class ObjectParser
             $this->lexer->skipWhitespace();
 
             // Parse value
+            $this->countItem();
             $value = $this->parse();
 
             $entries[$key->getValue()] = $value;
         }
+
+        $this->depth--;
 
         return new PdfDictionary($entries);
     }
@@ -123,6 +148,7 @@ final class ObjectParser
             throw ParseException::unexpectedToken('[', 'unknown', $this->lexer->getPosition());
         }
 
+        $this->enter();
         $items = [];
 
         while (true) {
@@ -133,10 +159,43 @@ final class ObjectParser
                 break;
             }
 
+            $this->countItem();
             $items[] = $this->parse();
         }
 
+        $this->depth--;
+
         return new PdfArray($items);
+    }
+
+    /**
+     * Enter an array or dictionary.
+     */
+    private function enter(): void
+    {
+        if ($this->depth === 0) {
+            $this->itemCount = 0;
+        }
+
+        if (++$this->depth > self::MAX_DEPTH) {
+            // The parser may be used again after the exception.
+            $this->depth = 0;
+            throw ParseException::invalidObject(
+                'Objects nested deeper than ' . self::MAX_DEPTH . ' levels',
+                $this->lexer->getPosition(),
+            );
+        }
+    }
+
+    private function countItem(): void
+    {
+        if (++$this->itemCount > self::MAX_ITEMS) {
+            $this->depth = 0;
+            throw ParseException::invalidObject(
+                'Object with more than ' . self::MAX_ITEMS . ' items',
+                $this->lexer->getPosition(),
+            );
+        }
     }
 
     /**
@@ -171,11 +230,10 @@ final class ObjectParser
      */
     public function parseNumberOrReference(): PdfNumber|PdfReference
     {
-        $startPos = $this->lexer->getPosition();
         $num1 = $this->lexer->readNumber();
 
         // Check if this might be a reference (integer followed by integer followed by R)
-        if (is_int($num1)) {
+        if (is_int($num1) && $num1 >= 0) {
             $this->lexer->skipWhitespace();
             $posAfterNum1 = $this->lexer->getPosition();
 
@@ -227,21 +285,20 @@ final class ObjectParser
     /**
      * Parse an indirect object definition (obj ... endobj).
      *
+     * A missing "endobj" is accepted, because the object itself is complete.
+     *
      * @return array{object: PdfObject, objectNumber: int, generationNumber: int}
      */
     public function parseIndirectObject(): array
     {
-        $this->lexer->skipWhitespace();
+        // An earlier object may have failed halfway.
+        $this->depth = 0;
 
-        // Read object number
         $objectNumber = $this->lexer->readNumber();
         if (!is_int($objectNumber)) {
             throw ParseException::invalidObject('Object number must be an integer', $this->lexer->getPosition());
         }
 
-        $this->lexer->skipWhitespace();
-
-        // Read generation number
         $generationNumber = $this->lexer->readNumber();
         if (!is_int($generationNumber)) {
             throw ParseException::invalidObject('Generation number must be an integer', $this->lexer->getPosition());
@@ -256,23 +313,23 @@ final class ObjectParser
 
         $this->lexer->skipWhitespace();
 
-        // Parse the object
-        $object = $this->parse();
+        // An empty object is the null object.
+        $object = $this->lexer->matchKeyword('endobj') ? PdfNull::instance() : $this->parse();
 
         $this->lexer->skipWhitespace();
 
         // Check for stream
         if ($object instanceof PdfDictionary && $this->lexer->matchKeyword('stream')) {
             $object = $this->parseStream($object);
+            $this->lexer->skipWhitespace();
         }
 
-        $this->lexer->skipWhitespace();
+        $this->lexer->skipKeyword('endobj');
 
-        // Expect 'endobj' keyword
-        if (!$this->lexer->skipKeyword('endobj')) {
-            throw ParseException::unexpectedToken('endobj', 'unknown', $this->lexer->getPosition());
+        if ($object instanceof PdfName || $object instanceof PdfNull || $object instanceof PdfBoolean) {
+            // These are shared instances, which must not get a number.
+            $object = clone $object;
         }
-
         $object->setIndirect($objectNumber, $generationNumber);
 
         return [
@@ -284,63 +341,65 @@ final class ObjectParser
 
     /**
      * Parse a stream following a dictionary.
+     *
+     * If /Length is missing or wrong, the data ends at the next "endstream".
      */
     public function parseStream(PdfDictionary $dictionary): PdfStream
     {
-        // Skip 'stream' keyword
         $this->lexer->skipKeyword('stream');
 
-        // Skip single newline after 'stream' keyword
-        $char = $this->lexer->peek();
-        if ($char === "\r") {
-            $this->lexer->read();
-            if ($this->lexer->peek() === "\n") {
-                $this->lexer->read();
+        // The keyword is followed by CR LF or LF. Some files have a lone CR or
+        // blanks in front of the line ending.
+        $start = $this->lexer->getPosition();
+        $blanks = strspn($this->lexer->getSubstring($start, 32), " \t");
+        $next = $this->lexer->getSubstring($start + $blanks, 2);
+        if ($next === "\r\n") {
+            $start += $blanks + 2;
+        } elseif ($next !== '' && ($next[0] === "\n" || $next[0] === "\r")) {
+            $start += $blanks + 1;
+        }
+
+        $length = $dictionary->get(PdfName::LENGTH);
+        if ($length instanceof PdfReference) {
+            $length = $this->lengthResolver === null ? null : ($this->lengthResolver)($length);
+        } else {
+            $length = $length instanceof PdfNumber ? $length->toInt() : null;
+        }
+
+        $end = $length === null ? null : $this->findStreamEnd($start, $length);
+        if ($end === null) {
+            $this->lexer->setPosition($start);
+            $end = $this->lexer->searchForward('endstream');
+            if ($end === -1) {
+                throw ParseException::invalidObject('Could not find endstream', $start);
             }
-        } elseif ($char === "\n") {
-            $this->lexer->read();
+
+            // The line ending before "endstream" is not part of the data.
+            $length = $end - $start;
+            $tail = $this->lexer->getSubstring(max($start, $end - 2), min(2, $length));
+            $length -= str_ends_with($tail, "\r\n") ? 2 : (strpbrk(substr($tail, -1), "\r\n") !== false ? 1 : 0);
         }
 
-        // Get stream length
-        $lengthObj = $dictionary->get(PdfName::LENGTH);
-        if ($lengthObj === null) {
-            throw ParseException::invalidObject('Stream dictionary must have /Length entry', $this->lexer->getPosition());
-        }
-
-        $length = 0;
-        if ($lengthObj instanceof PdfNumber) {
-            $length = $lengthObj->toInt();
-        } elseif ($lengthObj instanceof PdfReference) {
-            // Length is an indirect reference - we'll handle this later when resolving references
-            // For now, search for endstream
-            $startPos = $this->lexer->getPosition();
-            $endPos = $this->lexer->searchForward('endstream');
-            if ($endPos === -1) {
-                throw ParseException::invalidObject('Could not find endstream', $startPos);
-            }
-            $length = $endPos - $startPos;
-            // Trim trailing whitespace
-            while ($length > 0) {
-                $lastChar = $this->lexer->getSubstring($startPos + $length - 1, 1);
-                if ($lastChar === "\n" || $lastChar === "\r") {
-                    $length--;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // Read stream data
-        $data = $this->lexer->readBytes($length);
-
-        // Skip newline before endstream
-        $this->lexer->skipWhitespace();
-
-        // Skip 'endstream' keyword
-        if (!$this->lexer->skipKeyword('endstream')) {
-            throw ParseException::unexpectedToken('endstream', 'unknown', $this->lexer->getPosition());
-        }
+        $data = $this->lexer->getSubstring($start, (int) $length);
+        $this->lexer->setPosition($end + strlen('endstream'));
 
         return PdfStream::fromEncoded($dictionary, $data);
+    }
+
+    /**
+     * Check that a stream of the given length is followed by "endstream".
+     *
+     * @return int|null Offset of the keyword, or null if the length is wrong
+     */
+    private function findStreamEnd(int $start, int $length): ?int
+    {
+        if ($length < 0 || $length > $this->lexer->getLength() - $start) {
+            return null;
+        }
+
+        $tail = $this->lexer->getSubstring($start + $length, 32);
+        $blanks = strspn($tail, "\x00\t\n\x0C\r ");
+
+        return substr($tail, $blanks, 9) === 'endstream' ? $start + $length + $blanks : null;
     }
 }
