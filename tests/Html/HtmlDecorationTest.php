@@ -324,8 +324,26 @@ final class HtmlDecorationTest extends TestCase
         return [
             'box' => ['<div style="width:100pt;height:50pt;border:4pt solid rgba(0,0,0,0.5);border-left-width:8pt"></div>', 4],
             'table' => [$table . '<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>', 9],
+            'table with its own border' => [
+                '<style>table{border-collapse:collapse} table,td{border:3pt solid rgba(0,0,0,0.5)}</style>'
+                . '<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>',
+                9,
+            ],
             'cells over several rows' => [$table . '<tr><td rowspan="2">a</td><td>b</td></tr><tr><td>c</td></tr></table>', 7],
         ];
+    }
+
+    public function testBordersOfVeryWideCellsNeedLittleMemory(): void
+    {
+        if (!function_exists('memory_reset_peak_usage')) {
+            self::markTestSkipped('Needs PHP 8.2 or later');
+        }
+        $rows = str_repeat('<tr><td colspan="1000">x</td></tr>', 2000);
+        $before = memory_get_usage();
+        memory_reset_peak_usage();
+        (new HtmlConverter())->convert("<style>table{border-collapse:collapse} td{border:1px solid rgba(0,0,0,.5)}</style><table>$rows</table>");
+
+        self::assertLessThan(120_000_000, memory_get_peak_usage() - $before);
     }
 
     private static function draw(string $html): string

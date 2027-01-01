@@ -30,6 +30,7 @@ class LayoutEngine
     private const MAX_NESTED_TABLES = 20;
     private const MINIMUM_WIDTH = 24.0;
     private const MAX_REPEATED = 500_000;
+    private const MAX_SHARED_BORDERS = 200_000;
 
     private PageSize $pageSize;
     private float $marginTop;
@@ -1151,6 +1152,9 @@ class LayoutEngine
         // Borders are drawn on the edge of a box. Separate ones belong inside of it.
         $isSeparate = $spacing['separate'];
         $inset = static fn(array $borders, string $side): float => $isSeparate ? ($borders[$side][0] ?? 0.0) / 2 : 0.0;
+        if (!$isSeparate) {
+            $borders = self::removeCoveredBorders($borders, $cells, count($rows), count($columns));
+        }
         $start = $this->y;
         $tableWidth = (float) end($offsets) + $spacing['right'] * $scale;
         $box = null;
@@ -1556,8 +1560,14 @@ class LayoutEngine
     private static function getTransparentBorders(array $cells): array
     {
         $places = [];
+        $count = 0;
         foreach ($cells as $index => $row) {
             foreach ($row as $cell) {
+                // Cells can span any number of places. Without the list, both borders are drawn.
+                $count += $cell['rows'] + $cell['columns'];
+                if ($count > self::MAX_SHARED_BORDERS) {
+                    return [];
+                }
                 if (isset($cell['borders']['left'][1][3])) {
                     for ($i = $index; $i < $index + $cell['rows']; $i++) {
                         $places["$i-{$cell['column']}"]['left'] = true;
@@ -1572,6 +1582,40 @@ class LayoutEngine
         }
 
         return $places;
+    }
+
+    /**
+     * Remove transparent borders of a table where all cells along them have their own.
+     *
+     * @param array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}> $borders
+     * @param TableCells $cells
+     * @return array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}>
+     */
+    private static function removeCoveredBorders(array $borders, array $cells, int $rowCount, int $columnCount): array
+    {
+        $transparent = array_filter($borders, static fn(array $border): bool => isset($border[1][3]));
+        if ($transparent === [] || $cells === []) {
+            return $borders;
+        }
+
+        $open = [];
+        foreach ($cells as $index => $row) {
+            foreach ($row as $cell) {
+                $edges = [
+                    'top' => $index === 0,
+                    'right' => $cell['column'] + $cell['columns'] >= $columnCount,
+                    'bottom' => $index + $cell['rows'] >= $rowCount,
+                    'left' => $cell['column'] === 0,
+                ];
+                foreach ($edges as $side => $isEdge) {
+                    if ($isEdge && !isset($cell['borders'][$side])) {
+                        $open[$side] = true;
+                    }
+                }
+            }
+        }
+
+        return array_diff_key($borders, array_diff_key($transparent, $open));
     }
 
     /**
