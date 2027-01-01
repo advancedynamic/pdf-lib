@@ -309,7 +309,7 @@ final class TextField extends FormField
         // Text color (default black)
         if ($this->textColor !== null) {
             $da .= sprintf(
-                '%.3f %.3f %.3f rg ',
+                '%.3F %.3F %.3F rg ',
                 $this->textColor[0],
                 $this->textColor[1],
                 $this->textColor[2]
@@ -319,7 +319,7 @@ final class TextField extends FormField
         }
 
         // Font and size
-        $da .= sprintf('/%s %.1f Tf', $this->fontName, $this->fontSize);
+        $da .= sprintf('/%s %.1F Tf', $this->fontName, $this->fontSize);
 
         return $da;
     }
@@ -333,26 +333,26 @@ final class TextField extends FormField
         // Background
         if ($this->backgroundColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f rg ',
+                '%.3F %.3F %.3F rg ',
                 $this->backgroundColor[0],
                 $this->backgroundColor[1],
                 $this->backgroundColor[2]
             );
-            $content .= sprintf('0 0 %.4f %.4f re f ', $width, $height);
+            $content .= sprintf('0 0 %.4F %.4F re f ', $width, $height);
         }
 
         // Border
         if ($this->borderColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f RG ',
+                '%.3F %.3F %.3F RG ',
                 $this->borderColor[0],
                 $this->borderColor[1],
                 $this->borderColor[2]
             );
-            $content .= sprintf('%.4f w ', $this->borderWidth);
+            $content .= sprintf('%.4F w ', $this->borderWidth);
             $offset = $this->borderWidth / 2;
             $content .= sprintf(
-                '%.4f %.4f %.4f %.4f re S ',
+                '%.4F %.4F %.4F %.4F re S ',
                 $offset,
                 $offset,
                 $width - $this->borderWidth,
@@ -369,7 +369,7 @@ final class TextField extends FormField
             // Text color
             if ($this->textColor !== null) {
                 $content .= sprintf(
-                    '%.3f %.3f %.3f rg ',
+                    '%.3F %.3F %.3F rg ',
                     $this->textColor[0],
                     $this->textColor[1],
                     $this->textColor[2]
@@ -379,13 +379,24 @@ final class TextField extends FormField
             }
 
             $content .= 'BT ';
-            $content .= sprintf('/%s %.1f Tf ', $this->fontName, $this->fontSize);
+            $content .= sprintf('/%s %.1F Tf ', $this->fontName, $this->fontSize);
 
             // Position text with padding
             $padding = 2;
-            $textY = ($height - $this->fontSize) / 2 + 2;
-            $content .= sprintf('%.4f %.4f Td ', $padding, $textY);
-            $content .= sprintf('(%s) Tj ', $this->escapeText($displayValue));
+            $lines = preg_split('/\r\n|\r|\n/', $displayValue) ?: [$displayValue];
+            if (!$this->multiline) {
+                $lines = [implode(' ', $lines)];
+            }
+            $textY = $this->multiline
+                ? $height - $padding - $this->fontSize
+                : ($height - $this->fontSize) / 2 + 2;
+            $content .= sprintf('%.4F %.4F Td ', $padding, $textY);
+            foreach ($lines as $index => $line) {
+                if ($index > 0) {
+                    $content .= sprintf('0 %.4F Td ', -1.15 * $this->fontSize);
+                }
+                $content .= sprintf('(%s) Tj ', $this->escapeText($line));
+            }
             $content .= 'ET ';
         }
 

@@ -11,6 +11,7 @@ use PdfLib\Form\CheckboxField;
 use PdfLib\Document\PdfDocument;
 use PdfLib\Page\Page;
 use PdfLib\Page\PageSize;
+use PdfLib\Tests\Support\TestOutput;
 
 /**
  * Tests for form field coordinate extraction.
@@ -24,10 +25,7 @@ class FormParserTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->outputDir = __DIR__ . '/../output';
-        if (!is_dir($this->outputDir)) {
-            mkdir($this->outputDir, 0755, true);
-        }
+        $this->outputDir = TestOutput::directory('form-parser');
     }
 
     // =========================================================================

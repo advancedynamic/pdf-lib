@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PdfLib\Form\Action;
 
+use PdfLib\Form\TextString;
 use PdfLib\Parser\Object\PdfArray;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
@@ -297,7 +298,7 @@ final class DocumentActions
             // Create JavaScript action dictionary
             $jsAction = new PdfDictionary();
             $jsAction->set('S', PdfName::create('JavaScript'));
-            $jsAction->set('JS', PdfString::literal($script));
+            $jsAction->set('JS', TextString::encode($script));
 
             $namesArray->push($jsAction);
         }
@@ -359,7 +360,7 @@ final class DocumentActions
      */
     public function validateBeforeSave(array $requiredFields): self
     {
-        $fieldsJson = json_encode($requiredFields);
+        $fieldsJson = JavaScriptAction::quoteList($requiredFields);
         $script = <<<JS
 var required = $fieldsJson;
 var missing = [];
@@ -383,9 +384,9 @@ JS;
      */
     public function confirmBeforePrint(string $message = 'Are you sure you want to print this document?'): self
     {
-        $escapedMessage = addslashes($message);
+        $escapedMessage = JavaScriptAction::quote($message);
         $script = <<<JS
-var response = app.alert("$escapedMessage", 2, 2);
+var response = app.alert($escapedMessage, 2, 2);
 if (response !== 4) { // 4 = Yes
     event.rc = false;
 }
@@ -402,14 +403,17 @@ JS;
     {
         $lines = [];
         foreach ($variables as $name => $value) {
+            if (preg_match('/^[A-Za-z_$][\w$]*$/D', (string) $name) !== 1) {
+                throw new \InvalidArgumentException("Not a name for a JavaScript variable: $name");
+            }
             if (is_string($value)) {
-                $lines[] = "var $name = \"" . addslashes($value) . "\";";
+                $lines[] = "var $name = " . JavaScriptAction::quote($value) . ";";
             } elseif (is_bool($value)) {
                 $lines[] = "var $name = " . ($value ? 'true' : 'false') . ";";
             } elseif (is_numeric($value)) {
                 $lines[] = "var $name = $value;";
             } elseif (is_array($value)) {
-                $lines[] = "var $name = " . json_encode($value) . ";";
+                $lines[] = "var $name = " . json_encode($value, JSON_THROW_ON_ERROR) . ";";
             }
         }
 

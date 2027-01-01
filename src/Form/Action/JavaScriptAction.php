@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PdfLib\Form\Action;
 
+use PdfLib\Form\TextString;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfString;
 
@@ -105,7 +106,7 @@ final class JavaScriptAction extends Action
     {
         // JavaScript can be a text string or a stream
         // For simplicity, we use a text string
-        $dict->set('JS', PdfString::literal($this->script));
+        $dict->set('JS', TextString::encode($this->script));
     }
 
     /**
@@ -116,6 +117,40 @@ final class JavaScriptAction extends Action
         return array_merge(parent::toArray(), [
             'script' => $this->script,
         ]);
+    }
+
+    /**
+     * Write a text as a JavaScript string literal, including the quotes.
+     *
+     * @internal
+     */
+    public static function quote(string $text): string
+    {
+        return self::encode($text);
+    }
+
+    /**
+     * Write a list of texts as a JavaScript array literal.
+     *
+     * @param array<array-key, string> $texts
+     *
+     * @internal
+     */
+    public static function quoteList(array $texts): string
+    {
+        return self::encode(array_values($texts));
+    }
+
+    /**
+     * @param string|list<string> $value
+     */
+    private static function encode(string|array $value): string
+    {
+        try {
+            return json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        } catch (\JsonException $e) {
+            throw new \InvalidArgumentException('Text in a script must be valid UTF-8', 0, $e);
+        }
     }
 
     // =========================================================================
@@ -149,10 +184,10 @@ JS);
      */
     public static function validateNumber(int $decimals = 2, bool $allowNegative = true): self
     {
-        $negativePattern = $allowNegative ? '-?' : '';
+        $negative = $allowNegative ? 'true' : 'false';
         $script = <<<JS
 var decimalPlaces = $decimals;
-var allowNeg = $allowNegative;
+var allowNeg = $negative;
 
 if (event.willCommit) {
     if (event.value !== "") {
@@ -310,13 +345,13 @@ JS;
      */
     public static function validatePattern(string $pattern, string $message = 'Invalid format.'): self
     {
-        $escapedPattern = addslashes($pattern);
-        $escapedMessage = addslashes($message);
+        $escapedPattern = self::quote($pattern);
+        $escapedMessage = self::quote($message);
         $script = <<<JS
 if (event.value !== "") {
-    var pattern = new RegExp("$escapedPattern");
+    var pattern = new RegExp($escapedPattern);
     if (!pattern.test(event.value)) {
-        app.alert("$escapedMessage");
+        app.alert($escapedMessage);
         event.rc = false;
     }
 }
@@ -331,12 +366,12 @@ JS;
      */
     public static function validateDate(string $format = 'mm/dd/yyyy'): self
     {
-        $escapedFormat = addslashes($format);
+        $escapedFormat = self::quote($format);
         $script = <<<JS
 if (event.value !== "") {
-    var d = util.scand("$escapedFormat", event.value);
+    var d = util.scand($escapedFormat, event.value);
     if (d === null) {
-        app.alert("Please enter a valid date in format: $escapedFormat");
+        app.alert("Please enter a valid date in format: " + $escapedFormat);
         event.rc = false;
     }
 }
@@ -370,7 +405,7 @@ JS);
      */
     public static function calculateSum(array $fieldNames): self
     {
-        $fieldsJson = json_encode($fieldNames);
+        $fieldsJson = self::quoteList($fieldNames);
         $script = <<<JS
 var fields = $fieldsJson;
 var sum = 0;
@@ -395,7 +430,7 @@ JS;
      */
     public static function calculateProduct(array $fieldNames): self
     {
-        $fieldsJson = json_encode($fieldNames);
+        $fieldsJson = self::quoteList($fieldNames);
         $script = <<<JS
 var fields = $fieldsJson;
 var product = 1;
@@ -422,7 +457,7 @@ JS;
      */
     public static function calculateAverage(array $fieldNames): self
     {
-        $fieldsJson = json_encode($fieldNames);
+        $fieldsJson = self::quoteList($fieldNames);
         $script = <<<JS
 var fields = $fieldsJson;
 var sum = 0;
@@ -449,7 +484,7 @@ JS;
      */
     public static function calculateMin(array $fieldNames): self
     {
-        $fieldsJson = json_encode($fieldNames);
+        $fieldsJson = self::quoteList($fieldNames);
         $script = <<<JS
 var fields = $fieldsJson;
 var min = Infinity;
@@ -474,7 +509,7 @@ JS;
      */
     public static function calculateMax(array $fieldNames): self
     {
-        $fieldsJson = json_encode($fieldNames);
+        $fieldsJson = self::quoteList($fieldNames);
         $script = <<<JS
 var fields = $fieldsJson;
 var max = -Infinity;
@@ -500,11 +535,11 @@ JS;
      */
     public static function calculatePercentage(string $valueField, string $totalField): self
     {
-        $escapedValue = addslashes($valueField);
-        $escapedTotal = addslashes($totalField);
+        $escapedValue = self::quote($valueField);
+        $escapedTotal = self::quote($totalField);
         $script = <<<JS
-var valueField = this.getField("$escapedValue");
-var totalField = this.getField("$escapedTotal");
+var valueField = this.getField($escapedValue);
+var totalField = this.getField($escapedTotal);
 if (valueField && totalField) {
     var value = parseFloat(valueField.value) || 0;
     var total = parseFloat(totalField.value) || 0;
@@ -519,45 +554,57 @@ JS;
     /**
      * Custom calculation with a formula.
      *
-     * Use field names in the formula (e.g., "{price} * {qty}").
+     * Use field names in the formula (e.g., "{price} * {qty}"). Apart from them it may
+     * have numbers, parentheses, the operators + - * / %, comparisons, "? :", commas and
+     * the members of Math, such as "Math.max({a}, {b})". Anything else is refused, so a
+     * formula cannot run other code.
      *
      * @param string $formula Formula with {fieldName} placeholders
+     *
+     * @throws \InvalidArgumentException if the formula has something else in it
      */
     public static function calculateFormula(string $formula): self
     {
-        // Extract field names from {fieldName} placeholders
-        preg_match_all('/\{([^}]+)\}/', $formula, $matches);
-        $fieldNames = array_unique($matches[1]);
+        $fieldNames = [];
+        $expression = '';
+        $token = '~\G(?:\{([^{}]+)\}|\s+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?![\w.])'
+            . '|(?<![\w.])Math\.[A-Za-z][A-Za-z0-9]*(?!\w)|[+\-*%(),?:]|/(?![/*])|[<>!=]=?=?|&&|\|\|)~';
 
-        $fieldsJson = json_encode($fieldNames);
+        for ($offset = 0, $length = strlen($formula); $offset < $length; $offset += strlen($match[0])) {
+            if (preg_match($token, $formula, $match, 0, $offset) !== 1) {
+                throw new \InvalidArgumentException('Unsupported code in the formula: ' . substr($formula, $offset, 40));
+            }
+            if (isset($match[1])) {
+                $index = array_search($match[1], $fieldNames, true);
+                if ($index === false) {
+                    $index = count($fieldNames);
+                    $fieldNames[] = $match[1];
+                }
+                $expression .= "values[$index]";
+                continue;
+            }
+            $expression .= ctype_space($match[0]) ? ' ' : $match[0];
+        }
+        if (trim($expression) === '') {
+            throw new \InvalidArgumentException('The formula is empty');
+        }
+        if (preg_match('/(?<![<>!=])=(?!=)|\+\+|--/', $expression) === 1) {
+            throw new \InvalidArgumentException('The formula must not change values');
+        }
 
-        // Create JavaScript to build the formula
+        $fieldsJson = self::quoteList($fieldNames);
         $script = <<<JS
 var fields = $fieldsJson;
-var formula = "$formula";
-var values = {};
+var values = [];
 
 for (var i = 0; i < fields.length; i++) {
-    var name = fields[i];
-    var f = this.getField(name);
-    var val = 0;
-    if (f) {
-        val = parseFloat(f.value);
-        if (isNaN(val)) val = 0;
-    }
-    values[name] = val;
+    var f = this.getField(fields[i]);
+    var val = f ? parseFloat(f.value) : 0;
+    values.push(isNaN(val) ? 0 : val);
 }
 
-// Replace {fieldName} with actual values
-for (var name in values) {
-    formula = formula.replace(new RegExp("\\\\{" + name + "\\\\}", "g"), values[name]);
-}
-
-try {
-    event.value = eval(formula);
-} catch (e) {
-    event.value = 0;
-}
+var result = $expression;
+event.value = typeof result === "number" && !isFinite(result) ? 0 : result;
 JS;
         return new self($script);
     }
@@ -580,22 +627,22 @@ JS;
         ?string $currencySymbol = null,
         bool $symbolBefore = true,
         string $thousandsSep = ',',
-        string $decimalSep = '.'
+        string $decimalSep = '.',
     ): self {
-        $symbol = $currencySymbol !== null ? addslashes($currencySymbol) : '';
+        $symbol = self::quote($currencySymbol ?? '');
         $before = $symbolBefore ? 'true' : 'false';
-        $escapedThousands = addslashes($thousandsSep);
-        $escapedDecimal = addslashes($decimalSep);
+        $escapedThousands = self::quote($thousandsSep);
+        $escapedDecimal = self::quote($decimalSep);
 
         $script = <<<JS
 if (event.value !== "") {
     var num = parseFloat(event.value);
     if (!isNaN(num)) {
         var decimals = $decimals;
-        var symbol = "$symbol";
+        var symbol = $symbol;
         var symbolBefore = $before;
-        var thousandsSep = "$escapedThousands";
-        var decimalSep = "$escapedDecimal";
+        var thousandsSep = $escapedThousands;
+        var decimalSep = $escapedDecimal;
 
         var fixed = num.toFixed(decimals);
         var parts = fixed.split(".");
@@ -638,12 +685,12 @@ JS;
      */
     public static function formatDate(string $format = 'mm/dd/yyyy'): self
     {
-        $escapedFormat = addslashes($format);
+        $escapedFormat = self::quote($format);
         $script = <<<JS
 if (event.value !== "") {
-    var d = util.scand("$escapedFormat", event.value);
+    var d = util.scand($escapedFormat, event.value);
     if (d !== null) {
-        event.value = util.printd("$escapedFormat", d);
+        event.value = util.printd($escapedFormat, d);
     }
 }
 JS;
@@ -755,8 +802,8 @@ JS);
      */
     public static function alert(string $message, int $icon = 3): self
     {
-        $escapedMessage = addslashes($message);
-        return new self("app.alert(\"$escapedMessage\", $icon);");
+        $escapedMessage = self::quote($message);
+        return new self("app.alert($escapedMessage, $icon);");
     }
 
     /**
@@ -767,9 +814,9 @@ JS);
      */
     public static function setField(string $fieldName, string $value): self
     {
-        $escapedField = addslashes($fieldName);
-        $escapedValue = addslashes($value);
-        return new self("this.getField(\"$escapedField\").value = \"$escapedValue\";");
+        $escapedField = self::quote($fieldName);
+        $escapedValue = self::quote($value);
+        return new self("this.getField($escapedField).value = $escapedValue;");
     }
 
     /**
@@ -779,8 +826,8 @@ JS);
      */
     public static function clearField(string $fieldName): self
     {
-        $escapedField = addslashes($fieldName);
-        return new self("this.getField(\"$escapedField\").value = \"\";");
+        $escapedField = self::quote($fieldName);
+        return new self("this.getField($escapedField).value = \"\";");
     }
 
     /**
@@ -791,9 +838,9 @@ JS);
      */
     public static function setFieldVisibility(string $fieldName, bool $visible): self
     {
-        $escapedField = addslashes($fieldName);
+        $escapedField = self::quote($fieldName);
         $display = $visible ? 'display.visible' : 'display.hidden';
-        return new self("this.getField(\"$escapedField\").display = $display;");
+        return new self("this.getField($escapedField).display = $display;");
     }
 
     /**
@@ -804,9 +851,9 @@ JS);
      */
     public static function setFieldReadOnly(string $fieldName, bool $readOnly): self
     {
-        $escapedField = addslashes($fieldName);
+        $escapedField = self::quote($fieldName);
         $value = $readOnly ? 'true' : 'false';
-        return new self("this.getField(\"$escapedField\").readonly = $value;");
+        return new self("this.getField($escapedField).readonly = $value;");
     }
 
     /**
@@ -816,8 +863,8 @@ JS);
      */
     public static function focusField(string $fieldName): self
     {
-        $escapedField = addslashes($fieldName);
-        return new self("this.getField(\"$escapedField\").setFocus();");
+        $escapedField = self::quote($fieldName);
+        return new self("this.getField($escapedField).setFocus();");
     }
 
     /**
@@ -845,7 +892,7 @@ JS);
      */
     public static function resetFields(array $fieldNames): self
     {
-        $fieldsJson = json_encode($fieldNames);
+        $fieldsJson = self::quoteList($fieldNames);
         return new self("this.resetForm($fieldsJson);");
     }
 
@@ -859,16 +906,16 @@ JS);
     public static function conditionalVisibility(
         string $conditionField,
         string $expectedValue,
-        array $targetFields
+        array $targetFields,
     ): self {
-        $escapedCondition = addslashes($conditionField);
-        $escapedExpected = addslashes($expectedValue);
-        $fieldsJson = json_encode($targetFields);
+        $escapedCondition = self::quote($conditionField);
+        $escapedExpected = self::quote($expectedValue);
+        $fieldsJson = self::quoteList($targetFields);
 
         $script = <<<JS
-var conditionField = this.getField("$escapedCondition");
+var conditionField = this.getField($escapedCondition);
 var targetFields = $fieldsJson;
-var show = conditionField && conditionField.value === "$escapedExpected";
+var show = conditionField && conditionField.value === $escapedExpected;
 
 for (var i = 0; i < targetFields.length; i++) {
     var f = this.getField(targetFields[i]);
@@ -888,11 +935,11 @@ JS;
      */
     public static function copyFieldValue(string $sourceField, string $targetField): self
     {
-        $escapedSource = addslashes($sourceField);
-        $escapedTarget = addslashes($targetField);
+        $escapedSource = self::quote($sourceField);
+        $escapedTarget = self::quote($targetField);
         $script = <<<JS
-var source = this.getField("$escapedSource");
-var target = this.getField("$escapedTarget");
+var source = this.getField($escapedSource);
+var target = this.getField($escapedTarget);
 if (source && target) {
     target.value = source.value;
 }
@@ -917,8 +964,8 @@ JS;
      */
     public static function openURL(string $url): self
     {
-        $escapedUrl = addslashes($url);
-        return new self("app.launchURL(\"$escapedUrl\", true);");
+        $escapedUrl = self::quote($url);
+        return new self("app.launchURL($escapedUrl, true);");
     }
 
     /**

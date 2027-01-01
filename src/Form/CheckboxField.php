@@ -275,18 +275,18 @@ final class CheckboxField extends FormField
         // Background
         if ($this->backgroundColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f rg ',
+                '%.3F %.3F %.3F rg ',
                 $this->backgroundColor[0],
                 $this->backgroundColor[1],
                 $this->backgroundColor[2]
             );
-            $content .= sprintf('0 0 %.4f %.4f re f ', $width, $height);
+            $content .= sprintf('0 0 %.4F %.4F re f ', $width, $height);
         }
 
         // Border
         if ($this->borderColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f RG ',
+                '%.3F %.3F %.3F RG ',
                 $this->borderColor[0],
                 $this->borderColor[1],
                 $this->borderColor[2]
@@ -294,10 +294,10 @@ final class CheckboxField extends FormField
         } else {
             $content .= '0 G ';
         }
-        $content .= sprintf('%.4f w ', $this->borderWidth);
+        $content .= sprintf('%.4F w ', $this->borderWidth);
         $offset = $this->borderWidth / 2;
         $content .= sprintf(
-            '%.4f %.4f %.4f %.4f re S ',
+            '%.4F %.4F %.4F %.4F re S ',
             $offset,
             $offset,
             $width - $this->borderWidth,
@@ -310,12 +310,12 @@ final class CheckboxField extends FormField
             $content .= 'BT ';
             // Use ZapfDingbats font
             $fontSize = min($width, $height) * 0.8;
-            $content .= sprintf('/ZaDb %.1f Tf ', $fontSize);
+            $content .= sprintf('/ZaDb %.1F Tf ', $fontSize);
 
             // Center the symbol
             $x = ($width - $fontSize * 0.8) / 2;
             $y = ($height - $fontSize) / 2 + $fontSize * 0.1;
-            $content .= sprintf('%.4f %.4f Td ', $x, $y);
+            $content .= sprintf('%.4F %.4F Td ', $x, $y);
             $content .= sprintf('(%s) Tj ', $this->getCheckSymbol());
             $content .= 'ET ';
         }

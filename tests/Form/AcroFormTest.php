@@ -15,6 +15,17 @@ use PdfLib\Exception\FormException;
 
 class AcroFormTest extends TestCase
 {
+    public function testFieldNamesCanBeNumbers(): void
+    {
+        $form = new AcroForm();
+        $field = TextField::create('1');
+        $form->addField($field);
+
+        $form->setFieldValues([$field->getName() => 'x']);
+
+        $this->assertSame('x', $field->getValue());
+    }
+
     public function testCreate(): void
     {
         $form = AcroForm::create();

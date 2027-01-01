@@ -5,22 +5,29 @@ declare(strict_types=1);
 namespace PdfLib\Form;
 
 use PdfLib\Exception\FormException;
+use PdfLib\Font\EmbeddableFont;
 use PdfLib\Parser\Object\PdfArray;
 use PdfLib\Parser\Object\PdfBoolean;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
-use PdfLib\Parser\Object\PdfNumber;
-use PdfLib\Parser\Object\PdfObject;
 use PdfLib\Parser\Object\PdfReference;
-use PdfLib\Parser\Object\PdfStream;
 use PdfLib\Parser\Object\PdfString;
 use PdfLib\Parser\PdfParser;
+use PdfLib\Writer\IncrementalWriter;
 
 /**
  * Fills PDF form fields with values using incremental updates.
  *
  * This class modifies existing PDFs by appending incremental updates,
  * preserving the original document and any existing signatures.
+ *
+ * Values are UTF-8 and keyed by the fully qualified field name ("parent.child").
+ * The visible appearance of text and combo box fields is drawn anew. Where that is
+ * not possible (list boxes, text outside WinAnsi, rotated widgets) the outdated
+ * appearance is removed and the viewer is asked to draw the field. An XFA form is
+ * removed from the AcroForm, because viewers would show its old data instead.
+ *
+ * Encrypted documents are refused with a WriteException.
  *
  * @example
  * ```php
@@ -36,17 +43,24 @@ use PdfLib\Parser\PdfParser;
  */
 final class FormFiller
 {
+    private const FLAG_PUSHBUTTON = 65536; // Bit 17
+
     private string $content;
     private PdfParser $parser;
     private FormParser $formParser;
+    private FieldTree $tree;
 
     /** @var array<string, mixed> Field values to set */
     private array $values = [];
 
-    private int $nextObjectId;
+    /** @var array<int, PdfDictionary> Changed dictionaries by object number */
+    private array $edited = [];
 
-    /** @var array<int, int> Object ID => byte offset */
-    private array $objectOffsets = [];
+    private bool $needsAppearances = false;
+
+    private ?EmbeddableFont $font = null;
+
+    private ?FieldAppearance $appearance = null;
 
     public function __construct(string $content)
     {
@@ -57,7 +71,7 @@ final class FormFiller
         $this->content = $content;
         $this->parser = PdfParser::parseString($content);
         $this->formParser = FormParser::fromParser($this->parser);
-        $this->nextObjectId = $this->parser->getNextObjectId();
+        $this->tree = new FieldTree($this->parser);
     }
 
     /**
@@ -123,6 +137,14 @@ final class FormFiller
 
     /**
      * Set a field value.
+     *
+     * - Text: a string or number
+     * - Check box: true or false, or the name of an "on" state
+     * - Radio buttons: the option value, or false for none
+     * - Choice: the export value or display text of an option; an array for a
+     *   list box with multiple selection
+     *
+     * Null removes the value.
      */
     public function setFieldValue(string $name, mixed $value): self
     {
@@ -167,7 +189,22 @@ final class FormFiller
     }
 
     /**
+     * Set a font for text that the standard fonts cannot show, for example Cyrillic.
+     *
+     * It is embedded only if it is needed. Without it, or if it lacks a character
+     * as well, the viewer has to draw the field (/NeedAppearances).
+     */
+    public function setFont(EmbeddableFont $font): self
+    {
+        $this->font = $font;
+        return $this;
+    }
+
+    /**
      * Fill the form and return PDF content.
+     *
+     * @throws FormException if there is no form, a field does not exist or a
+     *                       value does not suit its field
      */
     public function fill(): string
     {
@@ -196,411 +233,193 @@ final class FormFiller
      */
     private function buildIncrementalUpdate(): string
     {
-        $output = $this->content;
+        $this->edited = [];
+        $this->needsAppearances = false;
+        $update = new IncrementalWriter($this->content, $this->parser);
+        $this->appearance = new FieldAppearance($this->tree, $update, $this->font);
 
-        // Ensure content ends with newline
-        if (!str_ends_with($output, "\n")) {
-            $output .= "\n";
+        $fields = [];
+        foreach ($this->tree->getFields() as $field) {
+            $fields[$field->name][] = $field;
         }
 
-        // Get original xref position for /Prev
-        $prevXref = $this->findXrefPosition($this->content);
-
-        // Find and update field objects
-        $modifiedObjects = $this->buildModifiedFieldObjects();
-
-        if (empty($modifiedObjects)) {
-            return $this->content;
+        foreach ($this->values as $name => $value) {
+            $name = (string) $name;
+            if (!isset($fields[$name])) {
+                throw FormException::fieldNotFound($name);
+            }
+            foreach ($fields[$name] as $field) {
+                $this->setValue($update, $field, $value);
+            }
         }
 
-        // Append modified objects
-        foreach ($modifiedObjects as $objNum => $objContent) {
-            $this->objectOffsets[$objNum] = strlen($output);
-            $output .= $objContent;
-        }
+        $this->appearance?->finish();
+        $this->updateAcroForm($update);
 
-        // Build xref table
-        $xrefOffset = strlen($output);
-        $output .= $this->buildIncrementalXref($prevXref);
-
-        // Write startxref
-        $output .= "startxref\n";
-        $output .= $xrefOffset . "\n";
-        $output .= "%%EOF\n";
-
-        return $output;
+        return $update->write();
     }
 
     /**
-     * Build modified field objects.
-     *
-     * @return array<int, string> Object number => object content
+     * Set the value of one field.
      */
-    private function buildModifiedFieldObjects(): array
+    private function setValue(IncrementalWriter $update, FieldNode $field, mixed $value): void
     {
-        $objects = [];
-        $catalog = $this->parser->getCatalog();
+        $type = $this->tree->getType($field);
+        $flags = $this->tree->getInteger($field, 'Ff');
 
-        if ($catalog === null || !$catalog->has('AcroForm')) {
-            return $objects;
-        }
-
-        $acroFormRef = $catalog->get('AcroForm');
-        $acroFormDict = $this->resolveValue($acroFormRef);
-
-        if (!$acroFormDict instanceof PdfDictionary || !$acroFormDict->has('Fields')) {
-            return $objects;
-        }
-
-        $fieldsArray = $this->resolveValue($acroFormDict->get('Fields'));
-        if (!$fieldsArray instanceof PdfArray) {
-            return $objects;
-        }
-
-        // Process each field
-        foreach ($fieldsArray->getItems() as $fieldRef) {
-            if (!$fieldRef instanceof PdfReference) {
-                continue;
-            }
-
-            $fieldDict = $this->resolveValue($fieldRef);
-            if (!$fieldDict instanceof PdfDictionary) {
-                continue;
-            }
-
-            $modified = $this->processFieldForUpdate($fieldDict, $fieldRef, null);
-            if ($modified !== null) {
-                $objects[$fieldRef->getObjectNumber()] = $modified;
-            }
-
-            // Process Kids
-            if ($fieldDict->has('Kids')) {
-                $this->processKidsForUpdate($fieldDict, $objects);
-            }
-        }
-
-        return $objects;
+        match (true) {
+            $type === 'Tx' => $this->setText($update, $field, $value),
+            $type === 'Ch' => $this->setChoice($update, $field, $value, $flags),
+            $type === 'Btn' && ($flags & self::FLAG_PUSHBUTTON) === 0
+                => $this->setButton($update, $field, $value, ($flags & RadioButtonGroup::FLAG_RADIO) !== 0),
+            default => throw FormException::invalidValue($field->name, 'fields of this type cannot be filled'),
+        };
     }
 
-    /**
-     * Process Kids array for updates.
-     *
-     * @param array<int, string> $objects
-     */
-    private function processKidsForUpdate(PdfDictionary $parentDict, array &$objects): void
+    private function setText(IncrementalWriter $update, FieldNode $field, mixed $value): void
     {
-        $kids = $this->resolveValue($parentDict->get('Kids'));
-        if (!$kids instanceof PdfArray) {
-            return;
+        $dictionary = $this->edit($update, $field, $field->reference, $field->dictionary);
+        $text = $value === null ? null : $this->toText($field, $value);
+
+        if ($text === null) {
+            $dictionary->remove('V');
+        } else {
+            $maxLength = $this->tree->getInteger($field, 'MaxLen');
+            if ($maxLength > 0 && mb_strlen($text, 'UTF-8') > $maxLength) {
+                throw FormException::invalidValue($field->name, "longer than $maxLength characters");
+            }
+            $dictionary->set('V', TextString::encode($text));
         }
 
-        // Get parent name
-        $parentName = null;
-        if ($parentDict->has('T')) {
-            $t = $this->resolveValue($parentDict->get('T'));
-            if ($t instanceof PdfString) {
-                $parentName = $t->getValue();
-            }
-        }
-
-        foreach ($kids->getItems() as $kidRef) {
-            if (!$kidRef instanceof PdfReference) {
-                continue;
-            }
-
-            $kidDict = $this->resolveValue($kidRef);
-            if (!$kidDict instanceof PdfDictionary) {
-                continue;
-            }
-
-            $modified = $this->processFieldForUpdate($kidDict, $kidRef, $parentName);
-            if ($modified !== null) {
-                $objects[$kidRef->getObjectNumber()] = $modified;
-            }
-
-            // Recurse
-            if ($kidDict->has('Kids')) {
-                $this->processKidsForUpdate($kidDict, $objects);
-            }
-        }
+        // The rich text version would show the old value.
+        $dictionary->remove('RV');
+        $this->redraw($update, $field, $text ?? '');
     }
 
-    /**
-     * Process a single field for update.
-     */
-    private function processFieldForUpdate(
-        PdfDictionary $fieldDict,
-        PdfReference $fieldRef,
-        ?string $parentName
-    ): ?string {
-        // Get field name
-        $name = $this->getFieldName($fieldDict, $parentName);
-
-        // Check if we have a value for this field
-        if (!isset($this->values[$name])) {
-            return null;
-        }
-
-        $value = $this->values[$name];
-
-        // Get field type
-        $fieldType = $this->getInheritedFieldType($fieldDict);
-
-        // Build updated object
-        return $this->buildUpdatedFieldObject(
-            $fieldRef->getObjectNumber(),
-            $fieldDict,
-            $fieldType,
-            $value
-        );
-    }
-
-    /**
-     * Build updated field object.
-     */
-    private function buildUpdatedFieldObject(
-        int $objNum,
-        PdfDictionary $original,
-        ?string $fieldType,
-        mixed $value
-    ): string {
-        $obj = $objNum . " 0 obj\n";
-        $obj .= "<<\n";
-
-        // Copy all original entries except V and AS
-        foreach ($original->getKeys() as $key) {
-            if ($key === 'V' || $key === 'AS') {
-                continue;
-            }
-
-            $val = $original->get($key);
-            $obj .= '/' . $key . ' ' . $this->serializeValue($val) . "\n";
-        }
-
-        // Add updated value based on field type
-        switch ($fieldType) {
-            case 'Tx':
-                // Text field
-                $obj .= '/V ' . $this->encodePdfString((string) $value) . "\n";
-                break;
-
-            case 'Btn':
-                // Check/radio button
-                $ff = $this->getFieldFlags($original);
-                if ($ff & RadioButtonGroup::FLAG_RADIO) {
-                    // Radio button
-                    $stateName = is_string($value) ? $value : 'Off';
-                    $obj .= '/V /' . $this->sanitizeName($stateName) . "\n";
-                    $obj .= '/AS /' . $this->sanitizeName($stateName) . "\n";
-                } else {
-                    // Checkbox
-                    $checked = $value === true || $value === 'Yes' || $value === 1;
-                    $stateName = $checked ? $this->getCheckboxOnState($original) : 'Off';
-                    $obj .= '/V /' . $stateName . "\n";
-                    $obj .= '/AS /' . $stateName . "\n";
-                }
-                break;
-
-            case 'Ch':
-                // Choice field
-                if (is_array($value)) {
-                    // Multiple selection
-                    $obj .= '/V [';
-                    foreach ($value as $v) {
-                        $obj .= $this->encodePdfString((string) $v) . ' ';
-                    }
-                    $obj .= "]\n";
-                } else {
-                    $obj .= '/V ' . $this->encodePdfString((string) $value) . "\n";
-                }
-                break;
-
-            default:
-                // Unknown type, use string
-                if ($value !== null) {
-                    $obj .= '/V ' . $this->encodePdfString((string) $value) . "\n";
-                }
-        }
-
-        $obj .= ">>\n";
-        $obj .= "endobj\n";
-
-        return $obj;
-    }
-
-    /**
-     * Get checkbox "on" state name from appearance dictionary.
-     */
-    private function getCheckboxOnState(PdfDictionary $dict): string
+    private function setChoice(IncrementalWriter $update, FieldNode $field, mixed $value, int $flags): void
     {
-        if ($dict->has('AP')) {
-            $ap = $this->resolveValue($dict->get('AP'));
-            if ($ap instanceof PdfDictionary && $ap->has('N')) {
-                $n = $this->resolveValue($ap->get('N'));
-                if ($n instanceof PdfDictionary) {
-                    foreach ($n->getKeys() as $key) {
-                        if ($key !== 'Off') {
-                            return $key;
-                        }
-                    }
-                }
+        $options = $this->tree->getOptions($field);
+        $isCombo = ($flags & DropdownField::FLAG_COMBO) !== 0;
+        $isEditable = $isCombo && ($flags & DropdownField::FLAG_EDIT) !== 0;
+        $selected = is_array($value) ? array_values($value) : ($value === null ? [] : [$value]);
+
+        if (count($selected) > 1 && ($isCombo || ($flags & ListBoxField::FLAG_MULTI_SELECT) === 0)) {
+            throw FormException::invalidValue($field->name, 'only one option can be selected');
+        }
+
+        $exports = $values = $displays = $indexes = [];
+        foreach ($selected as $item) {
+            $text = $this->toText($field, $item);
+            $index = $this->findOption($options, $text);
+            if ($index === null && $options !== [] && !$isEditable) {
+                throw FormException::invalidValue($field->name, "\"$text\" is not one of the options");
+            }
+            $values[] = $index === null ? $text : $options[$index][0];
+            $exports[] = TextString::encode($index === null ? $text : $options[$index][0]);
+            $displays[] = $index === null ? $text : $options[$index][1];
+            if ($index !== null) {
+                $indexes[] = $index;
             }
         }
-        return 'Yes';
+
+        $dictionary = $this->edit($update, $field, $field->reference, $field->dictionary);
+        match (count($exports)) {
+            0 => $dictionary->remove('V'),
+            1 => $dictionary->set('V', $exports[0]),
+            default => $dictionary->set('V', new PdfArray($exports)),
+        };
+
+        // Viewers prefer the indexes over the value, so they must agree.
+        sort($indexes);
+        if ($indexes !== [] && !$isCombo) {
+            $dictionary->set('I', PdfArray::fromValues($indexes));
+        } else {
+            $dictionary->remove('I');
+        }
+
+        $this->redraw($update, $field, $isCombo ? $displays[0] ?? '' : $values);
+    }
+
+    private function setButton(IncrementalWriter $update, FieldNode $field, mixed $value, bool $isRadio): void
+    {
+        $state = $this->findState($field, $value, $isRadio);
+        $dictionary = $this->edit($update, $field, $field->reference, $field->dictionary);
+        $dictionary->set('V', PdfName::create($state));
+
+        foreach ($field->widgets as $widget) {
+            $states = $this->tree->getOnStates($widget['dictionary']);
+            $hasState = $states === [] ? !$isRadio : in_array($state, $states, true);
+
+            $edited = $this->edit($update, $field, $widget['reference'], $widget['dictionary']);
+            $edited->set('AS', PdfName::create($hasState ? $state : 'Off'));
+
+            if ($states === []) {
+                // One picture for all states cannot show the new one.
+                $this->dropAppearance($edited);
+            }
+        }
     }
 
     /**
-     * Serialize a PDF value.
+     * Find the appearance state that stands for a button value.
      */
-    private function serializeValue(mixed $value): string
+    private function findState(FieldNode $field, mixed $value, bool $isRadio): string
     {
-        if ($value instanceof PdfReference) {
-            return $value->getObjectNumber() . ' ' . $value->getGenerationNumber() . ' R';
+        if (in_array($value, [null, false, 0, '', '0', 'Off', 'false'], true)) {
+            return 'Off';
         }
 
-        if ($value instanceof PdfName) {
-            return '/' . $value->getValue();
-        }
-
-        if ($value instanceof PdfString) {
-            return $this->encodePdfString($value->getValue());
-        }
-
-        if ($value instanceof PdfNumber) {
-            $num = $value->getValue();
-            if (is_int($num) || floor($num) === $num) {
-                return (string) (int) $num;
+        $states = [];
+        foreach ($field->widgets as $index => $widget) {
+            $onStates = $this->tree->getOnStates($widget['dictionary']);
+            if ($onStates !== []) {
+                $states[$index] = $onStates[0];
             }
-            return sprintf('%.6f', $num);
-        }
-
-        if ($value instanceof PdfBoolean) {
-            return $value->getValue() ? 'true' : 'false';
-        }
-
-        if ($value instanceof PdfArray) {
-            $parts = [];
-            foreach ($value->getItems() as $item) {
-                $parts[] = $this->serializeValue($item);
+            if (is_scalar($value) && !is_bool($value) && in_array((string) $value, $onStates, true)) {
+                return (string) $value;
             }
-            return '[' . implode(' ', $parts) . ']';
         }
 
-        if ($value instanceof PdfDictionary) {
-            $parts = [];
-            foreach ($value->getKeys() as $key) {
-                $parts[] = '/' . $key . ' ' . $this->serializeValue($value->get($key));
-            }
-            return '<<' . implode(' ', $parts) . '>>';
+        // States can be numbered, with the real values listed in /Opt.
+        $exports = $this->getExportValues($field);
+        $index = is_scalar($value) && !is_bool($value) ? array_search((string) $value, $exports, true) : false;
+        if ($index !== false && isset($states[$index])) {
+            return $states[$index];
         }
 
-        if ($value instanceof \PdfLib\Parser\Object\PdfNull) {
-            return 'null';
+        if (!$isRadio && in_array($value, [true, 1, '1', 'true', 'Yes', 'On'], true)) {
+            return $states === [] ? 'Yes' : reset($states);
         }
 
-        return (string) $value;
+        throw FormException::invalidValue($field->name, 'no button has this value');
     }
 
     /**
-     * Build incremental xref table.
+     * @return array<int, string>
      */
-    private function buildIncrementalXref(int $prevXref): string
+    private function getExportValues(FieldNode $field): array
     {
-        $xref = "xref\n";
-
-        // Add free object entry
-        $xref .= "0 1\n";
-        $xref .= "0000000000 65535 f \n";
-
-        // Add entries for each modified object
-        $objectIds = array_keys($this->objectOffsets);
-        sort($objectIds);
-
-        foreach ($objectIds as $id) {
-            $offset = $this->objectOffsets[$id];
-            $xref .= sprintf("%d 1\n", $id);
-            $xref .= sprintf("%010d 00000 n \n", $offset);
-        }
-
-        // Get catalog reference
-        $rootRef = $this->parser->getRootReference();
-        $catalogObjNum = $rootRef ? $rootRef['id'] : 1;
-
-        // Trailer
-        $xref .= "trailer\n";
-        $xref .= "<<\n";
-        $xref .= "/Size " . $this->nextObjectId . "\n";
-        $xref .= "/Root " . $catalogObjNum . " 0 R\n";
-
-        // Get info reference from original trailer
-        $trailer = $this->parser->getTrailer();
-        if ($trailer !== null && $trailer->has('Info')) {
-            $infoRef = $trailer->get('Info');
-            if ($infoRef instanceof PdfReference) {
-                $xref .= "/Info " . $infoRef->getObjectNumber() . " 0 R\n";
+        $options = $this->tree->resolve($field->attribute('Opt'));
+        $values = [];
+        foreach ($options instanceof PdfArray ? $options->getValue() : [] as $index => $option) {
+            $option = $this->tree->resolve($option);
+            if ($option instanceof PdfString) {
+                $values[$index] = TextString::decode($option->getValue());
             }
         }
 
-        $xref .= "/Prev " . $prevXref . "\n";
-        $xref .= ">>\n";
-
-        return $xref;
+        return $values;
     }
 
     /**
-     * Find xref position in PDF content.
+     * @param list<array{string, string}> $options
      */
-    private function findXrefPosition(string $content): int
+    private function findOption(array $options, string $text): ?int
     {
-        $pos = strrpos($content, 'startxref');
-        if ($pos === false) {
-            return 0;
-        }
-
-        if (preg_match('/startxref\s+(\d+)/', substr($content, $pos), $matches)) {
-            return (int) $matches[1];
-        }
-
-        return 0;
-    }
-
-    /**
-     * Get field name with parent prefix.
-     */
-    private function getFieldName(PdfDictionary $dict, ?string $parentName): string
-    {
-        $partialName = '';
-
-        if ($dict->has('T')) {
-            $t = $this->resolveValue($dict->get('T'));
-            if ($t instanceof PdfString) {
-                $partialName = $t->getValue();
-            }
-        }
-
-        if ($parentName !== null && $partialName !== '') {
-            return $parentName . '.' . $partialName;
-        }
-
-        return $partialName !== '' ? $partialName : 'unnamed';
-    }
-
-    /**
-     * Get inherited field type.
-     */
-    private function getInheritedFieldType(PdfDictionary $dict): ?string
-    {
-        if ($dict->has('FT')) {
-            $ft = $this->resolveValue($dict->get('FT'));
-            if ($ft instanceof PdfName) {
-                return $ft->getValue();
-            }
-        }
-
-        if ($dict->has('Parent')) {
-            $parent = $this->resolveValue($dict->get('Parent'));
-            if ($parent instanceof PdfDictionary) {
-                return $this->getInheritedFieldType($parent);
+        foreach ([0, 1] as $column) {
+            $index = array_search($text, array_column($options, $column), true);
+            if (is_int($index)) {
+                return $index;
             }
         }
 
@@ -608,70 +427,89 @@ final class FormFiller
     }
 
     /**
-     * Get field flags.
+     * Draw new appearances for all widgets of a field.
+     *
+     * @param string|list<string> $value Text, or the selected values of a list box
      */
-    private function getFieldFlags(PdfDictionary $dict): int
+    private function redraw(IncrementalWriter $update, FieldNode $field, string|array $value): void
     {
-        if ($dict->has('Ff')) {
-            $ff = $this->resolveValue($dict->get('Ff'));
-            if ($ff instanceof PdfNumber) {
-                return (int) $ff->getValue();
+        foreach ($field->widgets as $widget) {
+            $edited = $this->edit($update, $field, $widget['reference'], $widget['dictionary']);
+            $appearance = is_string($value)
+                ? $this->appearance?->build($field, $widget['dictionary'], $value)
+                : $this->appearance?->buildList($field, $widget['dictionary'], $value);
+
+            if ($appearance === null) {
+                $this->dropAppearance($edited);
+            } else {
+                $edited->set('AP', new PdfDictionary(['N' => $update->addObject($appearance)]));
             }
         }
+    }
 
-        if ($dict->has('Parent')) {
-            $parent = $this->resolveValue($dict->get('Parent'));
-            if ($parent instanceof PdfDictionary) {
-                return $this->getFieldFlags($parent);
-            }
-        }
-
-        return 0;
+    private function dropAppearance(PdfDictionary $widget): void
+    {
+        $widget->remove('AP');
+        $this->needsAppearances = true;
     }
 
     /**
-     * Resolve a value (follow references).
+     * Get the copy of a dictionary that goes into the update.
      */
-    private function resolveValue(mixed $value): mixed
-    {
-        if ($value instanceof PdfReference) {
-            return $this->parser->getObject(
-                $value->getObjectNumber(),
-                $value->getGenerationNumber()
-            );
+    private function edit(
+        IncrementalWriter $update,
+        FieldNode $field,
+        ?PdfReference $reference,
+        PdfDictionary $original,
+    ): PdfDictionary {
+        if ($reference === null) {
+            throw FormException::hierarchyError("$field->name is not an indirect object");
         }
-        return $value;
+
+        $objectNumber = $reference->getObjectNumber();
+        if (!isset($this->edited[$objectNumber])) {
+            $this->edited[$objectNumber] = clone $original;
+            $update->updateObject($reference, $this->edited[$objectNumber]);
+        }
+
+        return $this->edited[$objectNumber];
     }
 
     /**
-     * Encode string for PDF.
+     * Ask for appearances that are missing and remove XFA data.
      */
-    private function encodePdfString(string $str): string
+    private function updateAcroForm(IncrementalWriter $update): void
     {
-        // Check if we need Unicode encoding
-        $needsUnicode = preg_match('/[^\x20-\x7E]/', $str) === 1;
-
-        if ($needsUnicode) {
-            // UTF-16BE with BOM
-            $utf16 = "\xFE\xFF" . mb_convert_encoding($str, 'UTF-16BE', 'UTF-8');
-            return '<' . bin2hex($utf16) . '>';
+        $original = $this->tree->getAcroForm();
+        if ($original === null || (!$this->needsAppearances && !$original->has('XFA'))) {
+            return;
         }
 
-        // Escape special characters
-        $escaped = str_replace(
-            ['\\', '(', ')'],
-            ['\\\\', '\\(', '\\)'],
-            $str
-        );
+        $acroForm = (clone $original)->remove('XFA');
+        if ($this->needsAppearances) {
+            $acroForm->set('NeedAppearances', PdfBoolean::true());
+        }
 
-        return '(' . $escaped . ')';
+        $catalog = $update->getDictionary($update->getRootReference());
+        $reference = $catalog->get('AcroForm');
+        if ($reference instanceof PdfReference) {
+            $update->updateObject($reference, $acroForm);
+        } else {
+            $update->updateObject($update->getRootReference(), (clone $catalog)->set('AcroForm', $acroForm));
+        }
     }
 
-    /**
-     * Sanitize name for PDF.
-     */
-    private function sanitizeName(string $name): string
+    private function toText(FieldNode $field, mixed $value): string
     {
-        return preg_replace('/[^a-zA-Z0-9_.-]/', '_', $name) ?: 'name';
+        if (!is_string($value) && !is_int($value) && !is_float($value) && !$value instanceof \Stringable) {
+            throw FormException::invalidValue($field->name, 'expected text, got ' . get_debug_type($value));
+        }
+
+        $text = (string) $value;
+        if (!mb_check_encoding($text, 'UTF-8')) {
+            throw FormException::invalidValue($field->name, 'not valid UTF-8');
+        }
+
+        return $text;
     }
 }

@@ -6,8 +6,10 @@ namespace PdfLib\Form;
 
 use PdfLib\Exception\FormException;
 use PdfLib\Parser\Object\PdfArray;
+use PdfLib\Parser\Object\PdfBoolean;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
+use PdfLib\Parser\Object\PdfNumber;
 use PdfLib\Parser\Object\PdfObject;
 use PdfLib\Parser\Object\PdfReference;
 use PdfLib\Parser\Object\PdfString;
@@ -36,9 +38,13 @@ use PdfLib\Parser\PdfParser;
  */
 final class FormParser
 {
+    private FieldTree $tree;
     private PdfParser $parser;
     private ?PdfDictionary $acroFormDict = null;
     private bool $parsed = false;
+
+    /** @var array<int, PdfDictionary>|null */
+    private ?array $pages = null;
 
     /** @var array<string, FormField> */
     private array $fields = [];
@@ -49,6 +55,7 @@ final class FormParser
     public function __construct(PdfParser $parser)
     {
         $this->parser = $parser;
+        $this->tree = new FieldTree($parser);
     }
 
     /**
@@ -125,14 +132,14 @@ final class FormParser
         if ($this->acroFormDict !== null) {
             if ($this->acroFormDict->has('NeedAppearances')) {
                 $na = $this->acroFormDict->get('NeedAppearances');
-                if ($na instanceof \PdfLib\Parser\Object\PdfBoolean) {
+                if ($na instanceof PdfBoolean) {
                     $acroForm->setNeedsAppearances($na->getValue());
                 }
             }
 
             if ($this->acroFormDict->has('SigFlags')) {
                 $sf = $this->acroFormDict->get('SigFlags');
-                if ($sf instanceof \PdfLib\Parser\Object\PdfNumber) {
+                if ($sf instanceof PdfNumber) {
                     $acroForm->setSigFlags((int) $sf->getValue());
                 }
             }
@@ -222,15 +229,7 @@ final class FormParser
             return;
         }
 
-        $catalog = $this->parser->getCatalog();
-        if ($catalog === null || !$catalog->has('AcroForm')) {
-            return;
-        }
-
-        $acroFormObj = $this->resolveValue($catalog->get('AcroForm'));
-        if ($acroFormObj instanceof PdfDictionary) {
-            $this->acroFormDict = $acroFormObj;
-        }
+        $this->acroFormDict = $this->tree->getAcroForm();
     }
 
     /**
@@ -243,90 +242,39 @@ final class FormParser
         }
 
         $this->parsed = true;
-        $this->loadAcroForm();
 
-        if ($this->acroFormDict === null || !$this->acroFormDict->has('Fields')) {
-            return;
-        }
-
-        $fieldsArray = $this->resolveValue($this->acroFormDict->get('Fields'));
-        if (!$fieldsArray instanceof PdfArray) {
-            return;
-        }
-
-        foreach ($fieldsArray->getItems() as $fieldRef) {
-            $fieldDict = $this->resolveValue($fieldRef);
-            if ($fieldDict instanceof PdfDictionary) {
-                $this->parseFieldDict($fieldDict, null);
-            }
-        }
-    }
-
-    /**
-     * Parse a single field dictionary.
-     */
-    private function parseFieldDict(PdfDictionary $dict, ?string $parentName): void
-    {
-        // Get field name
-        $name = $this->getFieldName($dict, $parentName);
-
-        // Check if this is a parent with Kids
-        if ($dict->has('Kids')) {
-            $kids = $this->resolveValue($dict->get('Kids'));
-            if ($kids instanceof PdfArray) {
-                // Check if this is a radio button group
-                $fieldType = $this->getInheritedFieldType($dict);
-                if ($fieldType === 'Btn' && $this->isRadioButton($dict)) {
-                    $this->parseRadioGroup($dict, $name, $kids);
-                } else {
-                    // Process child fields
-                    foreach ($kids->getItems() as $kidRef) {
-                        $kidDict = $this->resolveValue($kidRef);
-                        if ($kidDict instanceof PdfDictionary) {
-                            $this->parseFieldDict($kidDict, $name);
-                        }
-                    }
+        foreach ($this->tree->getFields() as $field) {
+            if ($this->tree->getType($field) === 'Btn' && $this->isRadioButton($field)) {
+                $this->parseRadioGroup($field);
+            } elseif (!isset($this->fields[$field->name])) {
+                $parsed = $this->createField($field);
+                if ($parsed !== null) {
+                    $this->fields[$field->name] = $parsed;
                 }
-                return;
             }
-        }
-
-        // Parse as terminal field
-        $field = $this->createFieldFromDict($dict, $parentName);
-        if ($field !== null && !isset($this->fields[$name])) {
-            $this->fields[$name] = $field;
         }
     }
 
     /**
      * Parse a radio button group.
      */
-    private function parseRadioGroup(PdfDictionary $dict, string $name, PdfArray $kids): void
+    private function parseRadioGroup(FieldNode $field): void
     {
-        $group = RadioButtonGroup::create($name);
+        $group = RadioButtonGroup::create($field->name);
 
-        // Get selected value
         $selectedValue = null;
-        if ($dict->has('V')) {
-            $v = $this->resolveValue($dict->get('V'));
-            if ($v instanceof PdfName) {
-                $selectedValue = $v->getValue();
-                if ($selectedValue === 'Off') {
-                    $selectedValue = null;
-                }
-            }
+        $v = $this->resolveValue($field->attribute('V'));
+        if ($v instanceof PdfName && $v->getValue() !== 'Off') {
+            $selectedValue = $v->getValue();
         }
 
         // Parse options
         $optionIndex = 0;
-        foreach ($kids->getItems() as $kidRef) {
-            $kidDict = $this->resolveValue($kidRef);
-            if (!$kidDict instanceof PdfDictionary) {
-                continue;
-            }
+        foreach ($field->widgets as $widget) {
+            $kidDict = $widget['dictionary'];
 
             // Get option value from appearance state name
-            $optionValue = $this->getRadioOptionValue($kidDict, $optionIndex);
+            $optionValue = $this->getRadioOptionValue($kidDict);
             if ($optionValue === null) {
                 $optionValue = 'option' . $optionIndex;
             }
@@ -341,19 +289,7 @@ final class FormParser
                 abs($rect[2] - $rect[0])
             );
 
-            // Get page
-            if ($kidDict->has('P')) {
-                $pageRef = $kidDict->get('P');
-                if ($pageRef instanceof PdfReference) {
-                    $pageNum = $this->findPageNumber($pageRef);
-                    if ($pageNum > 0) {
-                        $option = $group->getOption($optionValue);
-                        if ($option !== null) {
-                            $option->setPage($pageNum);
-                        }
-                    }
-                }
-            }
+            $group->getOption($optionValue)?->setPage($this->findPageNumber($widget));
 
             $optionIndex++;
         }
@@ -363,21 +299,20 @@ final class FormParser
             $group->setSelectedValue($selectedValue);
         }
 
-        $this->radioGroups[$name] = $group;
+        $this->radioGroups[$field->name] = $group;
     }
 
     /**
-     * Create a FormField from dictionary.
+     * Create a FormField from a field of the document.
      */
-    private function createFieldFromDict(PdfDictionary $dict, ?string $parentName): ?FormField
+    private function createField(FieldNode $node): ?FormField
     {
-        $fieldType = $this->getInheritedFieldType($dict);
-        $name = $this->getFieldName($dict, $parentName);
+        $dict = $node->toMergedDictionary();
 
-        $field = match ($fieldType) {
-            'Tx' => $this->parseTextField($dict, $name),
-            'Btn' => $this->parseButtonField($dict, $name),
-            'Ch' => $this->parseChoiceField($dict, $name),
+        $field = match ($this->tree->getType($node)) {
+            'Tx' => $this->parseTextField($dict, $node->name),
+            'Btn' => $this->parseButtonField($dict, $node->name),
+            'Ch' => $this->parseChoiceField($dict, $node->name),
             default => null,
         };
 
@@ -387,6 +322,9 @@ final class FormParser
 
         // Set common properties
         $this->setCommonProperties($field, $dict);
+        if ($node->widgets !== []) {
+            $field->setPage($this->findPageNumber($node->widgets[0]));
+        }
 
         return $field;
     }
@@ -402,7 +340,7 @@ final class FormParser
         if ($dict->has('V')) {
             $v = $this->resolveValue($dict->get('V'));
             if ($v instanceof PdfString) {
-                $field->setValue($v->getValue());
+                $field->setValue(TextString::decode($v->getValue()));
             }
         }
 
@@ -410,7 +348,7 @@ final class FormParser
         if ($dict->has('DV')) {
             $dv = $this->resolveValue($dict->get('DV'));
             if ($dv instanceof PdfString) {
-                $field->setDefaultValue($dv->getValue());
+                $field->setDefaultValue(TextString::decode($dv->getValue()));
             }
         }
 
@@ -429,7 +367,7 @@ final class FormParser
         // Max length
         if ($dict->has('MaxLen')) {
             $ml = $this->resolveValue($dict->get('MaxLen'));
-            if ($ml instanceof \PdfLib\Parser\Object\PdfNumber) {
+            if ($ml instanceof PdfNumber) {
                 $field->setMaxLength((int) $ml->getValue());
             }
         }
@@ -478,7 +416,7 @@ final class FormParser
     /**
      * Parse a choice field (dropdown or listbox).
      */
-    private function parseChoiceField(PdfDictionary $dict, string $name): ?FormField
+    private function parseChoiceField(PdfDictionary $dict, string $name): FormField
     {
         $ff = $this->getFieldFlags($dict);
 
@@ -503,7 +441,7 @@ final class FormParser
         if ($dict->has('V')) {
             $v = $this->resolveValue($dict->get('V'));
             if ($v instanceof PdfString) {
-                $field->setSelectedValue($v->getValue());
+                $field->setSelectedValue(TextString::decode($v->getValue()));
             }
         }
 
@@ -534,13 +472,13 @@ final class FormParser
         if ($dict->has('V')) {
             $v = $this->resolveValue($dict->get('V'));
             if ($v instanceof PdfString) {
-                $field->setSelectedValue($v->getValue());
+                $field->setSelectedValue(TextString::decode($v->getValue()));
             } elseif ($v instanceof PdfArray) {
                 $values = [];
-                foreach ($v->getItems() as $item) {
+                foreach ($v->getValue() as $item) {
                     $resolved = $this->resolveValue($item);
                     if ($resolved instanceof PdfString) {
-                        $values[] = $resolved->getValue();
+                        $values[] = TextString::decode($resolved->getValue());
                     }
                 }
                 $field->setSelectedValues($values);
@@ -576,20 +514,20 @@ final class FormParser
             return;
         }
 
-        foreach ($opt->getItems() as $item) {
+        foreach ($opt->getValue() as $item) {
             $resolved = $this->resolveValue($item);
 
             if ($resolved instanceof PdfString) {
                 // Simple option: value = display
-                $field->addOption($resolved->getValue());
+                $field->addOption(TextString::decode($resolved->getValue()));
             } elseif ($resolved instanceof PdfArray && $resolved->count() >= 2) {
                 // Complex option: [exportValue, displayValue]
-                $items = $resolved->getItems();
+                $items = $resolved->getValue();
                 $export = $this->resolveValue($items[0]);
                 $display = $this->resolveValue($items[1]);
 
                 if ($export instanceof PdfString && $display instanceof PdfString) {
-                    $field->addOption($export->getValue(), $display->getValue());
+                    $field->addOption(TextString::decode($export->getValue()), TextString::decode($display->getValue()));
                 }
             }
         }
@@ -603,17 +541,6 @@ final class FormParser
         // Rectangle/position
         $rect = $this->parseRect($dict);
         $field->setRect($rect);
-
-        // Page
-        if ($dict->has('P')) {
-            $pageRef = $dict->get('P');
-            if ($pageRef instanceof PdfReference) {
-                $pageNum = $this->findPageNumber($pageRef);
-                if ($pageNum > 0) {
-                    $field->setPage($pageNum);
-                }
-            }
-        }
 
         // Flags
         $ff = $this->getFieldFlags($dict);
@@ -631,7 +558,7 @@ final class FormParser
         if ($dict->has('TU')) {
             $tu = $this->resolveValue($dict->get('TU'));
             if ($tu instanceof PdfString) {
-                $field->setTooltip($tu->getValue());
+                $field->setTooltip(TextString::decode($tu->getValue()));
             }
         }
 
@@ -639,105 +566,38 @@ final class FormParser
         if ($dict->has('TM')) {
             $tm = $this->resolveValue($dict->get('TM'));
             if ($tm instanceof PdfString) {
-                $field->setMappingName($tm->getValue());
+                $field->setMappingName(TextString::decode($tm->getValue()));
             }
         }
     }
 
     /**
-     * Get field name, handling inheritance.
-     */
-    private function getFieldName(PdfDictionary $dict, ?string $parentName): string
-    {
-        $partialName = '';
-
-        if ($dict->has('T')) {
-            $t = $this->resolveValue($dict->get('T'));
-            if ($t instanceof PdfString) {
-                $partialName = $t->getValue();
-            }
-        }
-
-        if ($parentName !== null && $partialName !== '') {
-            return $parentName . '.' . $partialName;
-        }
-
-        return $partialName !== '' ? $partialName : 'unnamed';
-    }
-
-    /**
-     * Get inherited field type.
-     */
-    private function getInheritedFieldType(PdfDictionary $dict): ?string
-    {
-        if ($dict->has('FT')) {
-            $ft = $this->resolveValue($dict->get('FT'));
-            if ($ft instanceof PdfName) {
-                return $ft->getValue();
-            }
-        }
-
-        // Check parent
-        if ($dict->has('Parent')) {
-            $parent = $this->resolveValue($dict->get('Parent'));
-            if ($parent instanceof PdfDictionary) {
-                return $this->getInheritedFieldType($parent);
-            }
-        }
-
-        return null;
-    }
-
-    /**
-     * Get field flags, handling inheritance.
+     * Get field flags from a merged dictionary.
      */
     private function getFieldFlags(PdfDictionary $dict): int
     {
-        if ($dict->has('Ff')) {
-            $ff = $this->resolveValue($dict->get('Ff'));
-            if ($ff instanceof \PdfLib\Parser\Object\PdfNumber) {
-                return (int) $ff->getValue();
-            }
-        }
+        $ff = $this->resolveValue($dict->get('Ff'));
 
-        // Check parent
-        if ($dict->has('Parent')) {
-            $parent = $this->resolveValue($dict->get('Parent'));
-            if ($parent instanceof PdfDictionary) {
-                return $this->getFieldFlags($parent);
-            }
-        }
-
-        return 0;
+        return $ff instanceof PdfNumber ? $ff->toInt() : 0;
     }
 
     /**
      * Check if button is a radio button.
      */
-    private function isRadioButton(PdfDictionary $dict): bool
+    private function isRadioButton(FieldNode $field): bool
     {
-        $ff = $this->getFieldFlags($dict);
-        return ($ff & RadioButtonGroup::FLAG_RADIO) !== 0;
+        return ($this->tree->getInteger($field, 'Ff') & RadioButtonGroup::FLAG_RADIO) !== 0;
     }
 
     /**
      * Get radio option value from appearance dictionary.
      */
-    private function getRadioOptionValue(PdfDictionary $dict, int $index): ?string
+    private function getRadioOptionValue(PdfDictionary $dict): ?string
     {
         // Try to get from AP/N dictionary keys (excluding 'Off')
-        if ($dict->has('AP')) {
-            $ap = $this->resolveValue($dict->get('AP'));
-            if ($ap instanceof PdfDictionary && $ap->has('N')) {
-                $n = $this->resolveValue($ap->get('N'));
-                if ($n instanceof PdfDictionary) {
-                    foreach ($n->getKeys() as $key) {
-                        if ($key !== 'Off') {
-                            return $key;
-                        }
-                    }
-                }
-            }
+        $states = $this->tree->getOnStates($dict);
+        if ($states !== []) {
+            return $states[0];
         }
 
         // Try AS (appearance state)
@@ -772,12 +632,12 @@ final class FormParser
             return $default;
         }
 
-        $items = $rect->getItems();
+        $items = $rect->getValue();
         $values = [];
 
         for ($i = 0; $i < 4; $i++) {
             $item = $this->resolveValue($items[$i]);
-            if ($item instanceof \PdfLib\Parser\Object\PdfNumber) {
+            if ($item instanceof PdfNumber) {
                 $values[] = (float) $item->getValue();
             } else {
                 $values[] = 0.0;
@@ -788,31 +648,31 @@ final class FormParser
     }
 
     /**
-     * Find page number for a page reference.
+     * Find the number of the page (1-based) that shows a widget.
+     *
+     * @param array{reference: PdfReference|null, dictionary: PdfDictionary} $widget
      */
-    private function findPageNumber(PdfReference $pageRef): int
+    private function findPageNumber(array $widget): int
     {
-        $pages = $this->parser->getPages();
-        foreach ($pages as $index => $pageDict) {
-            // This is a simplified check - actual implementation would compare references
-            if ($pageDict instanceof PdfDictionary) {
-                return $index + 1;
-            }
-        }
-        return 1;
+        $page = $this->tree->findPage($widget);
+        $index = $page === null ? false : array_search($page, $this->getPages(), true);
+
+        return $index === false ? 1 : $index + 1;
+    }
+
+    /**
+     * @return array<int, PdfDictionary>
+     */
+    private function getPages(): array
+    {
+        return $this->pages ??= $this->parser->getPages();
     }
 
     /**
      * Resolve a value (follow references).
      */
-    private function resolveValue(mixed $value): mixed
+    private function resolveValue(?PdfObject $value): ?PdfObject
     {
-        if ($value instanceof PdfReference) {
-            return $this->parser->getObject(
-                $value->getObjectNumber(),
-                $value->getGenerationNumber()
-            );
-        }
-        return $value;
+        return $this->tree->resolve($value);
     }
 }

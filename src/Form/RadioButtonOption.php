@@ -200,7 +200,7 @@ final class RadioButtonOption extends FormField
         // Draw circle border
         if ($this->borderColor !== null) {
             $content .= sprintf(
-                '%.3f %.3f %.3f RG ',
+                '%.3F %.3F %.3F RG ',
                 $this->borderColor[0],
                 $this->borderColor[1],
                 $this->borderColor[2]
@@ -208,34 +208,34 @@ final class RadioButtonOption extends FormField
         } else {
             $content .= '0 G ';  // Black border
         }
-        $content .= sprintf('%.4f w ', $this->borderWidth);
+        $content .= sprintf('%.4F w ', $this->borderWidth);
 
         // Draw circle using bezier curves (approximation)
         $kappa = 0.5522847498;
         $ox = $radius * $kappa;
         $oy = $radius * $kappa;
 
-        $content .= sprintf('%.4f %.4f m ', $cx + $radius, $cy);
+        $content .= sprintf('%.4F %.4F m ', $cx + $radius, $cy);
         $content .= sprintf(
-            '%.4f %.4f %.4f %.4f %.4f %.4f c ',
+            '%.4F %.4F %.4F %.4F %.4F %.4F c ',
             $cx + $radius, $cy + $oy,
             $cx + $ox, $cy + $radius,
             $cx, $cy + $radius
         );
         $content .= sprintf(
-            '%.4f %.4f %.4f %.4f %.4f %.4f c ',
+            '%.4F %.4F %.4F %.4F %.4F %.4F c ',
             $cx - $ox, $cy + $radius,
             $cx - $radius, $cy + $oy,
             $cx - $radius, $cy
         );
         $content .= sprintf(
-            '%.4f %.4f %.4f %.4f %.4f %.4f c ',
+            '%.4F %.4F %.4F %.4F %.4F %.4F c ',
             $cx - $radius, $cy - $oy,
             $cx - $ox, $cy - $radius,
             $cx, $cy - $radius
         );
         $content .= sprintf(
-            '%.4f %.4f %.4f %.4f %.4f %.4f c ',
+            '%.4F %.4F %.4F %.4F %.4F %.4F c ',
             $cx + $ox, $cy - $radius,
             $cx + $radius, $cy - $oy,
             $cx + $radius, $cy
@@ -249,27 +249,27 @@ final class RadioButtonOption extends FormField
             $ioy = $innerRadius * $kappa;
 
             $content .= '0 g ';  // Black fill
-            $content .= sprintf('%.4f %.4f m ', $cx + $innerRadius, $cy);
+            $content .= sprintf('%.4F %.4F m ', $cx + $innerRadius, $cy);
             $content .= sprintf(
-                '%.4f %.4f %.4f %.4f %.4f %.4f c ',
+                '%.4F %.4F %.4F %.4F %.4F %.4F c ',
                 $cx + $innerRadius, $cy + $ioy,
                 $cx + $iox, $cy + $innerRadius,
                 $cx, $cy + $innerRadius
             );
             $content .= sprintf(
-                '%.4f %.4f %.4f %.4f %.4f %.4f c ',
+                '%.4F %.4F %.4F %.4F %.4F %.4F c ',
                 $cx - $iox, $cy + $innerRadius,
                 $cx - $innerRadius, $cy + $ioy,
                 $cx - $innerRadius, $cy
             );
             $content .= sprintf(
-                '%.4f %.4f %.4f %.4f %.4f %.4f c ',
+                '%.4F %.4F %.4F %.4F %.4F %.4F c ',
                 $cx - $innerRadius, $cy - $ioy,
                 $cx - $iox, $cy - $innerRadius,
                 $cx, $cy - $innerRadius
             );
             $content .= sprintf(
-                '%.4f %.4f %.4f %.4f %.4f %.4f c ',
+                '%.4F %.4F %.4F %.4F %.4F %.4F c ',
                 $cx + $iox, $cy - $innerRadius,
                 $cx + $innerRadius, $cy - $ioy,
                 $cx + $innerRadius, $cy

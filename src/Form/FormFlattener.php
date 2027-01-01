@@ -5,20 +5,31 @@ declare(strict_types=1);
 namespace PdfLib\Form;
 
 use PdfLib\Exception\FormException;
+use PdfLib\Font\EmbeddableFont;
 use PdfLib\Parser\Object\PdfArray;
+use PdfLib\Parser\Object\PdfBoolean;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
+use PdfLib\Parser\Object\PdfNull;
 use PdfLib\Parser\Object\PdfNumber;
+use PdfLib\Parser\Object\PdfObject;
 use PdfLib\Parser\Object\PdfReference;
 use PdfLib\Parser\Object\PdfStream;
 use PdfLib\Parser\Object\PdfString;
 use PdfLib\Parser\PdfParser;
+use PdfLib\Writer\IncrementalWriter;
+use PdfLib\Writer\StreamWriter;
 
 /**
  * Flattens PDF form fields into static content.
  *
  * Flattening converts interactive form fields into static page content,
  * removing the interactive nature while preserving the visual appearance.
+ *
+ * The result is an incremental update: the original bytes, including field values,
+ * are still in the file. Fields are named by their fully qualified name; the name of
+ * a parent stands for all fields below it. Hidden widgets are removed without being
+ * drawn. Encrypted documents are refused with a WriteException.
  *
  * @example
  * ```php
@@ -36,8 +47,11 @@ use PdfLib\Parser\PdfParser;
  */
 final class FormFlattener
 {
+    private const MAX_FIELD_DEPTH = 200;
+
     private string $content;
     private PdfParser $parser;
+    private FieldTree $tree;
 
     /** @var array<int, string>|null Fields to flatten (null = all) */
     private ?array $includeFields = null;
@@ -45,19 +59,9 @@ final class FormFlattener
     /** @var array<int, string> Fields to exclude from flattening */
     private array $excludeFields = [];
 
-    private int $nextObjectId;
+    private ?EmbeddableFont $font = null;
 
-    /** @var array<int, int> Object ID => byte offset */
-    private array $objectOffsets = [];
-
-    /** @var array<int, array<int, string>> Page object ID => list of content to append */
-    private array $pageContents = [];
-
-    /** @var array<int, array<string, PdfReference>> Page object ID => XObjects to add */
-    private array $pageXObjects = [];
-
-    /** @var array<int, int> Field object IDs that were flattened */
-    private array $flattenedFieldIds = [];
+    private ?FieldAppearance $appearance = null;
 
     public function __construct(string $path)
     {
@@ -95,7 +99,7 @@ final class FormFlattener
 
         $this->content = $content;
         $this->parser = PdfParser::parseString($content);
-        $this->nextObjectId = $this->parser->getNextObjectId();
+        $this->tree = new FieldTree($this->parser);
     }
 
     /**
@@ -130,6 +134,18 @@ final class FormFlattener
     }
 
     /**
+     * Set a font for text that the standard fonts cannot show, for example Cyrillic.
+     *
+     * It is embedded only if it is needed. Fields that have an appearance keep it. A
+     * field without one, whose text neither font can show, causes a FormException.
+     */
+    public function setFont(EmbeddableFont $font): self
+    {
+        $this->font = $font;
+        return $this;
+    }
+
+    /**
      * Save flattened PDF to file.
      */
     public function save(string $outputPath): bool
@@ -151,716 +167,465 @@ final class FormFlattener
      */
     private function process(): string
     {
-        $catalog = $this->parser->getCatalog();
-        if ($catalog === null || !$catalog->has('AcroForm')) {
-            // No form to flatten
+        $fields = $this->selectFields();
+        if ($fields === []) {
             return $this->content;
         }
 
-        // Reset state
-        $this->objectOffsets = [];
-        $this->pageContents = [];
-        $this->pageXObjects = [];
-        $this->flattenedFieldIds = [];
+        $update = new IncrementalWriter($this->content, $this->parser);
+        $this->appearance = new FieldAppearance($this->tree, $update, $this->font);
+        $acroForm = $this->tree->getAcroForm() ?? new PdfDictionary();
 
-        // Process fields
-        $this->processFields();
-
-        if (empty($this->flattenedFieldIds)) {
-            // Nothing was flattened
-            return $this->content;
-        }
-
-        // Build incremental update
-        return $this->buildIncrementalUpdate();
-    }
-
-    /**
-     * Process form fields for flattening.
-     */
-    private function processFields(): void
-    {
-        $catalog = $this->parser->getCatalog();
-        $acroFormRef = $catalog->get('AcroForm');
-        $acroFormDict = $this->resolveValue($acroFormRef);
-
-        if (!$acroFormDict instanceof PdfDictionary || !$acroFormDict->has('Fields')) {
-            return;
-        }
-
-        $fieldsArray = $this->resolveValue($acroFormDict->get('Fields'));
-        if (!$fieldsArray instanceof PdfArray) {
-            return;
-        }
-
-        foreach ($fieldsArray->getItems() as $fieldRef) {
-            if (!$fieldRef instanceof PdfReference) {
-                continue;
+        $pages = [];
+        $flattened = [];
+        foreach ($fields as $field) {
+            if ($field->reference === null) {
+                throw FormException::hierarchyError("$field->name is not an indirect object");
             }
+            $flattened[$field->reference->getObjectNumber()] = true;
 
-            $fieldDict = $this->resolveValue($fieldRef);
-            if (!$fieldDict instanceof PdfDictionary) {
-                continue;
-            }
-
-            $this->processFieldForFlattening($fieldDict, $fieldRef, null);
-        }
-    }
-
-    /**
-     * Process a field for flattening.
-     */
-    private function processFieldForFlattening(
-        PdfDictionary $fieldDict,
-        PdfReference $fieldRef,
-        ?string $parentName
-    ): void {
-        $fieldName = $this->getFieldName($fieldDict, $parentName);
-
-        // Check if this field has Kids (is a parent)
-        if ($fieldDict->has('Kids')) {
-            $kids = $this->resolveValue($fieldDict->get('Kids'));
-            if ($kids instanceof PdfArray) {
-                foreach ($kids->getItems() as $kidRef) {
-                    if (!$kidRef instanceof PdfReference) {
-                        continue;
-                    }
-
-                    $kidDict = $this->resolveValue($kidRef);
-                    if ($kidDict instanceof PdfDictionary) {
-                        $this->processFieldForFlattening($kidDict, $kidRef, $fieldName);
-                    }
+            foreach ($field->widgets as $widget) {
+                if ($widget['reference'] === null) {
+                    throw FormException::hierarchyError("a widget of $field->name is not an indirect object");
                 }
-            }
-            return;
-        }
 
-        // Check if this field should be flattened
-        if (!$this->shouldFlatten($fieldName)) {
-            return;
-        }
-
-        // Get page reference
-        $pageObjNum = $this->getPageObjectNumber($fieldDict);
-        if ($pageObjNum === null) {
-            return;
-        }
-
-        // Get appearance stream
-        $appearanceContent = $this->getAppearanceStream($fieldDict);
-        if ($appearanceContent === null) {
-            return;
-        }
-
-        // Get field rectangle
-        $rect = $this->getFieldRect($fieldDict);
-        if ($rect === null) {
-            return;
-        }
-
-        // Create XObject reference name
-        $xObjectName = 'FlatField' . $fieldRef->getObjectNumber();
-
-        // Create appearance XObject
-        $xObjectRef = $this->createAppearanceXObject($appearanceContent, $rect);
-
-        // Add to page content
-        $contentOperator = $this->buildPlacementOperator($xObjectName, $rect);
-
-        if (!isset($this->pageContents[$pageObjNum])) {
-            $this->pageContents[$pageObjNum] = [];
-        }
-        $this->pageContents[$pageObjNum][] = $contentOperator;
-
-        if (!isset($this->pageXObjects[$pageObjNum])) {
-            $this->pageXObjects[$pageObjNum] = [];
-        }
-        $this->pageXObjects[$pageObjNum][$xObjectName] = $xObjectRef;
-
-        // Mark as flattened
-        $this->flattenedFieldIds[] = $fieldRef->getObjectNumber();
-    }
-
-    /**
-     * Check if a field should be flattened.
-     */
-    private function shouldFlatten(string $fieldName): bool
-    {
-        // Check exclusions first
-        if (in_array($fieldName, $this->excludeFields, true)) {
-            return false;
-        }
-
-        // If include list is set, check if field is in it
-        if ($this->includeFields !== null) {
-            return in_array($fieldName, $this->includeFields, true);
-        }
-
-        // Default: flatten all
-        return true;
-    }
-
-    /**
-     * Get page object number for a field.
-     */
-    private function getPageObjectNumber(PdfDictionary $fieldDict): ?int
-    {
-        if (!$fieldDict->has('P')) {
-            return null;
-        }
-
-        $pageRef = $fieldDict->get('P');
-        if ($pageRef instanceof PdfReference) {
-            return $pageRef->getObjectNumber();
-        }
-
-        return null;
-    }
-
-    /**
-     * Get appearance stream content.
-     */
-    private function getAppearanceStream(PdfDictionary $fieldDict): ?string
-    {
-        if (!$fieldDict->has('AP')) {
-            return null;
-        }
-
-        $ap = $this->resolveValue($fieldDict->get('AP'));
-        if (!$ap instanceof PdfDictionary) {
-            return null;
-        }
-
-        // Get normal appearance
-        if (!$ap->has('N')) {
-            return null;
-        }
-
-        $n = $this->resolveValue($ap->get('N'));
-
-        // N can be a stream or a dictionary of streams (for button fields)
-        if ($n instanceof PdfStream) {
-            return $n->getDecodedContent();
-        }
-
-        if ($n instanceof PdfDictionary) {
-            // For button fields, get the current appearance state
-            $state = 'Off';
-            if ($fieldDict->has('AS')) {
-                $as = $this->resolveValue($fieldDict->get('AS'));
-                if ($as instanceof PdfName) {
-                    $state = $as->getValue();
+                $page = $this->tree->findPage($widget);
+                $pageNumber = $page?->getObjectNumber();
+                if ($page === null || $pageNumber === null) {
+                    continue; // Not shown anywhere
                 }
-            }
 
-            if ($n->has($state)) {
-                $stateStream = $this->resolveValue($n->get($state));
-                if ($stateStream instanceof PdfStream) {
-                    return $stateStream->getDecodedContent();
+                $number = $widget['reference']->getObjectNumber();
+                $pages[$pageNumber] ??= ['page' => $page, 'widgets' => [], 'appearances' => []];
+                $pages[$pageNumber]['widgets'][$number] = true;
+
+                $appearance = $this->getAppearance($field, $widget['dictionary'], $acroForm);
+                if ($appearance !== null) {
+                    $pages[$pageNumber]['appearances'][$number] = $appearance;
                 }
             }
         }
 
-        return null;
+        foreach ($pages as $page) {
+            $this->updatePage($update, $page['page'], $page['widgets'], $page['appearances']);
+        }
+        $this->appearance?->finish();
+        $this->updateAcroForm($update, $acroForm, $flattened);
+
+        return $update->write();
     }
 
     /**
-     * Get field rectangle.
+     * Get the fields that have to be flattened.
      *
-     * @return array{0: float, 1: float, 2: float, 3: float}|null
+     * @return list<FieldNode>
      */
-    private function getFieldRect(PdfDictionary $fieldDict): ?array
+    private function selectFields(): array
     {
-        if (!$fieldDict->has('Rect')) {
+        $fields = $this->tree->getFields();
+
+        foreach ($this->includeFields ?? [] as $name) {
+            $matches = array_filter($fields, fn(FieldNode $field): bool => $this->matches($field->name, [$name]));
+            if ($matches === []) {
+                throw FormException::fieldNotFound($name);
+            }
+        }
+
+        return array_values(array_filter(
+            $fields,
+            fn(FieldNode $field): bool => !$this->matches($field->name, $this->excludeFields)
+                && ($this->includeFields === null || $this->matches($field->name, $this->includeFields)),
+        ));
+    }
+
+    /**
+     * Check whether a field or one of its parents is in a list of names.
+     *
+     * @param array<int, string> $names
+     */
+    private function matches(string $fieldName, array $names): bool
+    {
+        foreach ($names as $name) {
+            if ($fieldName === $name || str_starts_with($fieldName, "$name.")) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Get the appearance to draw and the operators that place it.
+     *
+     * @return array{object: PdfObject, matrix: string}|null Null if the widget shows nothing
+     */
+    private function getAppearance(FieldNode $field, PdfDictionary $widget, PdfDictionary $acroForm): ?array
+    {
+        $flags = $this->tree->resolve($widget->get('F'));
+        $flags = $flags instanceof PdfNumber ? $flags->toInt() : 0;
+        $rect = $this->getNumbers($widget->get('Rect'), 4);
+        if (($flags & (FormField::ANNOT_HIDDEN | FormField::ANNOT_NO_VIEW)) !== 0 || $rect === null) {
             return null;
         }
 
-        $rect = $this->resolveValue($fieldDict->get('Rect'));
-        if (!$rect instanceof PdfArray || $rect->count() < 4) {
+        [$object, $stream] = $this->findAppearanceStream($field, $widget, $acroForm);
+        if ($object === null || $stream === null) {
             return null;
         }
 
-        $items = $rect->getItems();
+        $width = abs($rect[2] - $rect[0]);
+        $height = abs($rect[3] - $rect[1]);
+        $box = $this->getNumbers($stream->get('BBox'), 4);
+
+        // A form XObject needs entries that appearance streams often lack.
+        if ($box === null || !$stream->getDictionary()->has('Resources') || $stream->getDictionary()->getSubtype() !== 'Form') {
+            $box ??= [0.0, 0.0, $width, $height];
+            $dictionary = clone $stream->getDictionary();
+            $dictionary->set('Type', PdfName::create('XObject'));
+            $dictionary->set('Subtype', PdfName::create('Form'));
+            $dictionary->set('BBox', PdfArray::fromValues($box));
+            if (!$dictionary->has('Resources')) {
+                $dictionary->set('Resources', $acroForm->get('DR') ?? new PdfDictionary());
+            }
+            $object = PdfStream::fromEncoded($dictionary, $stream->getData());
+        }
+
+        $matrix = $this->getNumbers($stream->get('Matrix'), 6) ?? [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        $placement = $this->calculatePlacement($rect, $box, $matrix);
+
+        return $placement === null ? null : ['object' => $object, 'matrix' => $placement];
+    }
+
+    /**
+     * Find the stream for the current state of a widget.
+     *
+     * @return array{PdfObject, PdfStream}|array{null, null} The entry as it is
+     *         referenced, and the stream itself
+     */
+    private function findAppearanceStream(FieldNode $field, PdfDictionary $widget, PdfDictionary $acroForm): array
+    {
+        $type = $this->tree->getType($field);
+        $normal = $this->tree->getNormalAppearance($widget);
+
+        $needsAppearances = $this->tree->resolve($acroForm->get('NeedAppearances'));
+        $isOutdated = $needsAppearances instanceof PdfBoolean && $needsAppearances->getValue();
+
+        // Redraw text where the file has no appearance or says it is not valid.
+        if (($type === 'Tx' || $type === 'Ch') && ($isOutdated || !$normal instanceof PdfStream)) {
+            $isList = $type === 'Ch' && ($this->tree->getInteger($field, 'Ff') & DropdownField::FLAG_COMBO) === 0;
+            $text = $isList ? $this->getSelectedValues($field) : $this->getDisplayText($field, $type);
+            if ($text !== '' && ($text !== [] || $this->tree->getOptions($field) !== [])) {
+                $stream = match (true) {
+                    $text === null => null,
+                    is_array($text) => $this->appearance?->buildList($field, $widget, $text),
+                    default => $this->appearance?->build($field, $widget, $text),
+                };
+                if ($stream !== null) {
+                    return [$stream, $stream];
+                }
+                if (!$normal instanceof PdfStream) {
+                    throw FormException::noAppearance($field->name);
+                }
+            }
+        }
+
+        $appearances = $this->tree->resolve($widget->get('AP'));
+        $entry = $appearances instanceof PdfDictionary ? $appearances->get('N') : null;
+
+        if ($normal instanceof PdfDictionary) {
+            $state = $this->tree->resolve($widget->get('AS'));
+            $entry = $normal->get($state instanceof PdfName ? $state->getValue() : 'Off');
+        }
+
+        $stream = $this->tree->resolve($entry);
+
+        return $entry !== null && $stream instanceof PdfStream ? [$entry, $stream] : [null, null];
+    }
+
+    /**
+     * Get the text a field shows.
+     *
+     * @return string|null Null if the field has a value that cannot be drawn
+     */
+    private function getDisplayText(FieldNode $field, string $type): ?string
+    {
+        $value = $this->tree->resolve($field->attribute('V'));
+        if ($value === null || $value instanceof PdfNull) {
+            return '';
+        }
+        if (!$value instanceof PdfString) {
+            return null;
+        }
+
+        $text = TextString::decode($value->getValue());
+        if ($type === 'Ch') {
+            foreach ($this->tree->getOptions($field) as [$export, $display]) {
+                if ($export === $text) {
+                    return $display;
+                }
+            }
+        }
+
+        return $text;
+    }
+
+    /**
+     * Get the selected values of a list box.
+     *
+     * @return list<string>|null Null if the field has a value that cannot be drawn
+     */
+    private function getSelectedValues(FieldNode $field): ?array
+    {
+        $value = $this->tree->resolve($field->attribute('V'));
+        if ($value === null || $value instanceof PdfNull) {
+            return [];
+        }
+
         $values = [];
-
-        for ($i = 0; $i < 4; $i++) {
-            $item = $this->resolveValue($items[$i]);
-            if ($item instanceof PdfNumber) {
-                $values[] = (float) $item->getValue();
-            } else {
+        foreach ($value instanceof PdfArray ? $value->getValue() : [$value] as $item) {
+            $item = $this->tree->resolve($item);
+            if (!$item instanceof PdfString) {
                 return null;
             }
+            $values[] = TextString::decode($item->getValue());
         }
 
-        return [$values[0], $values[1], $values[2], $values[3]];
+        return $values;
     }
 
     /**
-     * Create appearance XObject.
+     * Calculate the matrix that maps an appearance onto its rectangle
+     * (ISO 32000, 12.5.5, algorithm "appearance streams").
      *
-     * @param array{0: float, 1: float, 2: float, 3: float} $rect
+     * @param array<int, float> $rect
+     * @param array<int, float> $box
+     * @param array<int, float> $matrix
      */
-    private function createAppearanceXObject(string $content, array $rect): PdfReference
+    private function calculatePlacement(array $rect, array $box, array $matrix): ?string
     {
-        $width = abs($rect[2] - $rect[0]);
-        $height = abs($rect[3] - $rect[1]);
-
-        $objNum = $this->nextObjectId++;
-
-        $object = $objNum . " 0 obj\n";
-        $object .= "<<\n";
-        $object .= "/Type /XObject\n";
-        $object .= "/Subtype /Form\n";
-        $object .= "/FormType 1\n";
-        $object .= sprintf("/BBox [0 0 %.4f %.4f]\n", $width, $height);
-        $object .= "/Resources <<>>\n";
-
-        // Compress content
-        $compressed = gzcompress($content, 6);
-        if ($compressed !== false) {
-            $object .= "/Filter /FlateDecode\n";
-            $object .= "/Length " . strlen($compressed) . "\n";
-            $object .= ">>\n";
-            $object .= "stream\n";
-            $object .= $compressed;
-            $object .= "\nendstream\n";
-        } else {
-            $object .= "/Length " . strlen($content) . "\n";
-            $object .= ">>\n";
-            $object .= "stream\n";
-            $object .= $content;
-            $object .= "\nendstream\n";
+        [$a, $b, $c, $d, $e, $f] = $matrix;
+        $x = $y = [];
+        foreach ([[0, 1], [0, 3], [2, 1], [2, 3]] as [$i, $j]) {
+            $x[] = $a * $box[$i] + $c * $box[$j] + $e;
+            $y[] = $b * $box[$i] + $d * $box[$j] + $f;
         }
 
-        $object .= "endobj\n";
+        $width = max($x) - min($x);
+        $height = max($y) - min($y);
+        if ($width <= 0.0 || $height <= 0.0) {
+            return null;
+        }
 
-        $this->objectOffsets[$objNum] = -1; // Will be set during output
+        $scaleX = abs($rect[2] - $rect[0]) / $width;
+        $scaleY = abs($rect[3] - $rect[1]) / $height;
 
-        return PdfReference::create($objNum, 0);
-    }
-
-    /**
-     * Build operator to place XObject at field position.
-     *
-     * @param array{0: float, 1: float, 2: float, 3: float} $rect
-     */
-    private function buildPlacementOperator(string $xObjectName, array $rect): string
-    {
-        $x = min($rect[0], $rect[2]);
-        $y = min($rect[1], $rect[3]);
-        $width = abs($rect[2] - $rect[0]);
-        $height = abs($rect[3] - $rect[1]);
-
-        // Build transformation matrix to position the XObject
-        // Matrix: [width 0 0 height x y]
-        $content = sprintf(
-            "q %.4f 0 0 %.4f %.4f %.4f cm /%s Do Q\n",
-            $width,
-            $height,
-            $x,
-            $y,
-            $xObjectName
+        return sprintf(
+            '%.6F 0 0 %.6F %.4F %.4F cm',
+            $scaleX,
+            $scaleY,
+            min($rect[0], $rect[2]) - min($x) * $scaleX,
+            min($rect[1], $rect[3]) - min($y) * $scaleY,
         );
-
-        return $content;
     }
 
     /**
-     * Build incremental update with flattened content.
+     * Draw appearances into a page and remove the widgets.
+     *
+     * @param array<int, true> $widgets Object numbers of the flattened widgets
+     * @param array<int, array{object: PdfObject, matrix: string}> $appearances By widget number
      */
-    private function buildIncrementalUpdate(): string
+    private function updatePage(IncrementalWriter $update, PdfDictionary $original, array $widgets, array $appearances): void
     {
-        $output = $this->content;
+        $page = clone $original;
 
-        // Ensure content ends with newline
-        if (!str_ends_with($output, "\n")) {
-            $output .= "\n";
+        if ($appearances !== []) {
+            $resources = $this->tree->resolve($this->findPageAttribute($page, 'Resources'));
+            $resources = $resources instanceof PdfDictionary ? clone $resources : new PdfDictionary();
+            $xObjects = $this->tree->resolve($resources->get('XObject'));
+            $xObjects = $xObjects instanceof PdfDictionary ? clone $xObjects : new PdfDictionary();
+
+            // The page content may leave a changed coordinate system behind.
+            $content = "\nQ\n";
+            foreach ($appearances as $number => $appearance) {
+                $name = "FlatField$number";
+                while ($xObjects->has($name)) {
+                    $name .= 'x';
+                }
+                $object = $appearance['object'];
+                $xObjects->set($name, $object instanceof PdfReference ? $object : $update->addObject($object));
+                $content .= "q {$appearance['matrix']} /$name Do Q\n";
+            }
+
+            $resources->set('XObject', $xObjects);
+            $page->set('Resources', $resources);
+
+            $streamWriter = new StreamWriter();
+            $page->set('Contents', new PdfArray([
+                $update->addObject($streamWriter->createContentStream("q\n", false)),
+                ...$this->getContentReferences($page),
+                $update->addObject($streamWriter->createContentStream($content)),
+            ]));
         }
 
-        $prevXref = $this->findXrefPosition($this->content);
-        $newObjects = [];
-
-        // First, collect XObject references
-        $xObjectRefs = [];
-
-        // Build XObject streams
-        // Note: We need to rebuild XObjects since createAppearanceXObject
-        // was called during processing
-        foreach ($this->pageXObjects as $pageObjNum => $xObjects) {
-            foreach ($xObjects as $name => $ref) {
-                // Build the XObject content
-                // This is a placeholder - actual implementation would
-                // get the appearance content again
-            }
-        }
-
-        // Build updated page objects with new content streams
-        foreach ($this->pageContents as $pageObjNum => $contentParts) {
-            if (empty($contentParts)) {
-                continue;
-            }
-
-            // Get original page dictionary
-            $pageDict = $this->parser->getObject($pageObjNum, 0);
-            if (!$pageDict instanceof PdfDictionary) {
-                continue;
-            }
-
-            // Create new content stream with flattened field content
-            $newContent = implode('', $contentParts);
-            $contentObjNum = $this->nextObjectId++;
-
-            // Build content stream object
-            $compressed = gzcompress($newContent, 6);
-            $streamData = $compressed !== false ? $compressed : $newContent;
-
-            $contentObj = $contentObjNum . " 0 obj\n";
-            $contentObj .= "<<\n";
-            if ($compressed !== false) {
-                $contentObj .= "/Filter /FlateDecode\n";
-            }
-            $contentObj .= "/Length " . strlen($streamData) . "\n";
-            $contentObj .= ">>\n";
-            $contentObj .= "stream\n";
-            $contentObj .= $streamData;
-            $contentObj .= "\nendstream\n";
-            $contentObj .= "endobj\n";
-
-            $newObjects[$contentObjNum] = $contentObj;
-
-            // Build updated page object
-            $pageObj = $this->buildUpdatedPageObject(
-                $pageObjNum,
-                $pageDict,
-                $contentObjNum,
-                $this->pageXObjects[$pageObjNum] ?? []
+        $annotations = $this->tree->resolve($page->get('Annots'));
+        if ($annotations instanceof PdfArray) {
+            $remaining = array_filter(
+                $annotations->getValue(),
+                static fn(PdfObject $annotation): bool => !$annotation instanceof PdfReference
+                    || !isset($widgets[$annotation->getObjectNumber()]),
             );
-            $newObjects[$pageObjNum] = $pageObj;
-        }
-
-        // Build updated AcroForm (remove flattened fields)
-        $updatedAcroForm = $this->buildUpdatedAcroForm();
-        if ($updatedAcroForm !== null) {
-            foreach ($updatedAcroForm as $objNum => $objContent) {
-                $newObjects[$objNum] = $objContent;
+            if ($remaining === []) {
+                $page->remove('Annots');
+            } else {
+                $page->set('Annots', new PdfArray($remaining));
             }
         }
 
-        // Write new objects
-        foreach ($newObjects as $objNum => $objContent) {
-            $this->objectOffsets[$objNum] = strlen($output);
-            $output .= $objContent;
-        }
-
-        // Build xref table
-        $xrefOffset = strlen($output);
-        $output .= $this->buildIncrementalXref($prevXref);
-
-        // Write startxref
-        $output .= "startxref\n";
-        $output .= $xrefOffset . "\n";
-        $output .= "%%EOF\n";
-
-        return $output;
+        $update->updateObject(
+            PdfReference::create((int) $original->getObjectNumber(), (int) $original->getGenerationNumber()),
+            $page,
+        );
     }
 
     /**
-     * Build updated page object.
-     *
-     * @param array<string, PdfReference> $xObjects
+     * @return list<PdfReference>
      */
-    private function buildUpdatedPageObject(
-        int $pageObjNum,
-        PdfDictionary $original,
-        int $newContentObjNum,
-        array $xObjects
-    ): string {
-        $obj = $pageObjNum . " 0 obj\n";
-        $obj .= "<<\n";
-
-        // Copy original entries
-        foreach ($original->getKeys() as $key) {
-            if ($key === 'Contents' || $key === 'Annots') {
-                continue;
-            }
-            if ($key === 'Resources' && !empty($xObjects)) {
-                continue;
-            }
-
-            $val = $original->get($key);
-            $obj .= '/' . $key . ' ' . $this->serializeValue($val) . "\n";
-        }
-
-        // Add modified Contents (original + new)
-        $originalContents = [];
-        if ($original->has('Contents')) {
-            $contents = $original->get('Contents');
-            if ($contents instanceof PdfReference) {
-                $originalContents[] = $contents->getObjectNumber() . ' 0 R';
-            } elseif ($contents instanceof PdfArray) {
-                foreach ($contents->getItems() as $item) {
-                    if ($item instanceof PdfReference) {
-                        $originalContents[] = $item->getObjectNumber() . ' 0 R';
-                    }
-                }
-            }
-        }
-        $originalContents[] = $newContentObjNum . ' 0 R';
-        $obj .= '/Contents [' . implode(' ', $originalContents) . "]\n";
-
-        // Add modified Resources with new XObjects
-        if (!empty($xObjects)) {
-            $resources = $original->has('Resources')
-                ? $this->resolveValue($original->get('Resources'))
-                : new PdfDictionary();
-
-            if ($resources instanceof PdfDictionary) {
-                $obj .= '/Resources <<';
-
-                // Copy existing resource entries
-                foreach ($resources->getKeys() as $key) {
-                    if ($key === 'XObject') {
-                        continue;
-                    }
-                    $obj .= '/' . $key . ' ' . $this->serializeValue($resources->get($key));
-                }
-
-                // Add XObject dictionary
-                $obj .= '/XObject <<';
-
-                // Existing XObjects
-                if ($resources->has('XObject')) {
-                    $existingXO = $this->resolveValue($resources->get('XObject'));
-                    if ($existingXO instanceof PdfDictionary) {
-                        foreach ($existingXO->getKeys() as $key) {
-                            $obj .= '/' . $key . ' ' . $this->serializeValue($existingXO->get($key));
-                        }
-                    }
-                }
-
-                // New XObjects
-                foreach ($xObjects as $name => $ref) {
-                    $obj .= '/' . $name . ' ' . $ref->getObjectNumber() . ' 0 R';
-                }
-
-                $obj .= '>>';
-                $obj .= ">>\n";
-            }
-        }
-
-        // Modified Annots (remove flattened field annotations)
-        if ($original->has('Annots')) {
-            $annots = $this->resolveValue($original->get('Annots'));
-            if ($annots instanceof PdfArray) {
-                $remainingAnnots = [];
-                foreach ($annots->getItems() as $annotRef) {
-                    if ($annotRef instanceof PdfReference) {
-                        if (!in_array($annotRef->getObjectNumber(), $this->flattenedFieldIds, true)) {
-                            $remainingAnnots[] = $annotRef->getObjectNumber() . ' 0 R';
-                        }
-                    }
-                }
-
-                if (!empty($remainingAnnots)) {
-                    $obj .= '/Annots [' . implode(' ', $remainingAnnots) . "]\n";
-                }
-            }
-        }
-
-        $obj .= ">>\n";
-        $obj .= "endobj\n";
-
-        return $obj;
-    }
-
-    /**
-     * Build updated AcroForm with flattened fields removed.
-     *
-     * @return array<int, string>|null
-     */
-    private function buildUpdatedAcroForm(): ?array
+    private function getContentReferences(PdfDictionary $page): array
     {
-        $catalog = $this->parser->getCatalog();
-        $acroFormRef = $catalog->get('AcroForm');
+        $contents = $page->get('Contents');
+        $resolved = $this->tree->resolve($contents);
+        $items = $resolved instanceof PdfArray ? $resolved->getValue() : [$contents];
 
-        if (!$acroFormRef instanceof PdfReference) {
+        return array_values(array_filter(
+            $items,
+            static fn(?PdfObject $item): bool => $item instanceof PdfReference,
+        ));
+    }
+
+    /**
+     * Get a page attribute that can be inherited from the page tree.
+     */
+    private function findPageAttribute(PdfDictionary $page, string $key): ?PdfObject
+    {
+        $visited = [];
+        $node = $page;
+        while ($node instanceof PdfDictionary && !isset($visited[spl_object_id($node)])) {
+            $visited[spl_object_id($node)] = true;
+            if ($node->has($key)) {
+                return $node->get($key);
+            }
+            $node = $this->tree->resolve($node->get('Parent'));
+        }
+
+        return null;
+    }
+
+    /**
+     * Remove flattened fields from the AcroForm, and the form if none is left.
+     *
+     * @param array<int, true> $flattened Object numbers of the flattened fields
+     */
+    private function updateAcroForm(IncrementalWriter $update, PdfDictionary $original, array $flattened): void
+    {
+        $visited = [];
+        $remaining = $this->pruneFields($update, $original->get('Fields'), $flattened, $visited);
+
+        $rootReference = $update->getRootReference();
+        $catalog = $update->getDictionary($rootReference);
+        $reference = $catalog->get('AcroForm');
+
+        if ($remaining === []) {
+            $update->updateObject($rootReference, (clone $catalog)->remove('AcroForm'));
+            return;
+        }
+
+        $acroForm = clone $original;
+        $acroForm->set('Fields', new PdfArray($remaining));
+        $acroForm->remove('XFA'); // It describes the fields that are gone
+
+        $order = $this->tree->resolve($acroForm->get('CO'));
+        if ($order instanceof PdfArray) {
+            $acroForm->set('CO', new PdfArray(array_filter(
+                $order->getValue(),
+                static fn(PdfObject $field): bool => !$field instanceof PdfReference
+                    || !isset($flattened[$field->getObjectNumber()]),
+            )));
+        }
+
+        if ($reference instanceof PdfReference) {
+            $update->updateObject($reference, $acroForm);
+        } else {
+            $update->updateObject($rootReference, (clone $catalog)->set('AcroForm', $acroForm));
+        }
+    }
+
+    /**
+     * Remove flattened fields, and parents that become empty, from a field array.
+     *
+     * @param array<int, true> $flattened
+     * @param array<int, true> $visited
+     * @return list<PdfObject>
+     */
+    private function pruneFields(IncrementalWriter $update, ?PdfObject $fields, array $flattened, array &$visited, int $depth = 0): array
+    {
+        $fields = $this->tree->resolve($fields);
+        $remaining = [];
+
+        foreach ($fields instanceof PdfArray ? $fields->getValue() : [] as $field) {
+            if (!$field instanceof PdfReference) {
+                $remaining[] = $field;
+                continue;
+            }
+
+            $number = $field->getObjectNumber();
+            if (isset($flattened[$number]) || isset($visited[$number])) {
+                continue;
+            }
+            $visited[$number] = true;
+
+            $dictionary = $this->tree->resolve($field);
+            $kids = $dictionary instanceof PdfDictionary ? $this->tree->resolve($dictionary->get('Kids')) : null;
+            if ($dictionary instanceof PdfDictionary && $kids instanceof PdfArray && !$kids->isEmpty()) {
+                if ($depth >= self::MAX_FIELD_DEPTH) {
+                    throw FormException::hierarchyError('fields are nested too deeply');
+                }
+
+                $remainingKids = $this->pruneFields($update, $kids, $flattened, $visited, $depth + 1);
+                if ($remainingKids === []) {
+                    continue;
+                }
+                if (count($remainingKids) !== $kids->count()) {
+                    $update->updateObject($field, (clone $dictionary)->set('Kids', new PdfArray($remainingKids)));
+                }
+            }
+
+            $remaining[] = $field;
+        }
+
+        return $remaining;
+    }
+
+    /**
+     * Read an array of numbers.
+     *
+     * @return array<int, float>|null Null if it does not have exactly $count numbers
+     */
+    private function getNumbers(?PdfObject $array, int $count): ?array
+    {
+        $array = $this->tree->resolve($array);
+        if (!$array instanceof PdfArray || $array->count() !== $count) {
             return null;
         }
 
-        $acroFormDict = $this->resolveValue($acroFormRef);
-        if (!$acroFormDict instanceof PdfDictionary) {
-            return null;
-        }
-
-        // Get remaining fields
-        $remainingFields = [];
-        if ($acroFormDict->has('Fields')) {
-            $fields = $this->resolveValue($acroFormDict->get('Fields'));
-            if ($fields instanceof PdfArray) {
-                foreach ($fields->getItems() as $fieldRef) {
-                    if ($fieldRef instanceof PdfReference) {
-                        if (!in_array($fieldRef->getObjectNumber(), $this->flattenedFieldIds, true)) {
-                            $remainingFields[] = $fieldRef->getObjectNumber() . ' 0 R';
-                        }
-                    }
-                }
+        $numbers = [];
+        foreach ($array->getValue() as $item) {
+            $item = $this->tree->resolve($item);
+            if (!$item instanceof PdfNumber) {
+                return null;
             }
+            $numbers[] = $item->toFloat();
         }
 
-        // Build updated AcroForm
-        $objNum = $acroFormRef->getObjectNumber();
-        $obj = $objNum . " 0 obj\n";
-        $obj .= "<<\n";
-
-        // Copy entries except Fields
-        foreach ($acroFormDict->getKeys() as $key) {
-            if ($key === 'Fields') {
-                continue;
-            }
-            $val = $acroFormDict->get($key);
-            $obj .= '/' . $key . ' ' . $this->serializeValue($val) . "\n";
-        }
-
-        // Add remaining fields
-        $obj .= '/Fields [' . implode(' ', $remainingFields) . "]\n";
-
-        $obj .= ">>\n";
-        $obj .= "endobj\n";
-
-        return [$objNum => $obj];
-    }
-
-    /**
-     * Build incremental xref table.
-     */
-    private function buildIncrementalXref(int $prevXref): string
-    {
-        $xref = "xref\n";
-        $xref .= "0 1\n";
-        $xref .= "0000000000 65535 f \n";
-
-        $objectIds = array_keys($this->objectOffsets);
-        sort($objectIds);
-
-        foreach ($objectIds as $id) {
-            $offset = $this->objectOffsets[$id];
-            $xref .= sprintf("%d 1\n", $id);
-            $xref .= sprintf("%010d 00000 n \n", $offset);
-        }
-
-        $rootRef = $this->parser->getRootReference();
-        $catalogObjNum = $rootRef ? $rootRef['id'] : 1;
-
-        $xref .= "trailer\n";
-        $xref .= "<<\n";
-        $xref .= "/Size " . $this->nextObjectId . "\n";
-        $xref .= "/Root " . $catalogObjNum . " 0 R\n";
-
-        $trailer = $this->parser->getTrailer();
-        if ($trailer !== null && $trailer->has('Info')) {
-            $infoRef = $trailer->get('Info');
-            if ($infoRef instanceof PdfReference) {
-                $xref .= "/Info " . $infoRef->getObjectNumber() . " 0 R\n";
-            }
-        }
-
-        $xref .= "/Prev " . $prevXref . "\n";
-        $xref .= ">>\n";
-
-        return $xref;
-    }
-
-    /**
-     * Find xref position.
-     */
-    private function findXrefPosition(string $content): int
-    {
-        $pos = strrpos($content, 'startxref');
-        if ($pos !== false && preg_match('/startxref\s+(\d+)/', substr($content, $pos), $m)) {
-            return (int) $m[1];
-        }
-        return 0;
-    }
-
-    /**
-     * Get field name.
-     */
-    private function getFieldName(PdfDictionary $dict, ?string $parentName): string
-    {
-        $partialName = '';
-        if ($dict->has('T')) {
-            $t = $this->resolveValue($dict->get('T'));
-            if ($t instanceof PdfString) {
-                $partialName = $t->getValue();
-            }
-        }
-
-        if ($parentName !== null && $partialName !== '') {
-            return $parentName . '.' . $partialName;
-        }
-
-        return $partialName !== '' ? $partialName : 'unnamed';
-    }
-
-    /**
-     * Resolve value.
-     */
-    private function resolveValue(mixed $value): mixed
-    {
-        if ($value instanceof PdfReference) {
-            return $this->parser->getObject($value->getObjectNumber(), $value->getGenerationNumber());
-        }
-        return $value;
-    }
-
-    /**
-     * Serialize value.
-     */
-    private function serializeValue(mixed $value): string
-    {
-        if ($value instanceof PdfReference) {
-            return $value->getObjectNumber() . ' ' . $value->getGenerationNumber() . ' R';
-        }
-
-        if ($value instanceof PdfName) {
-            return '/' . $value->getValue();
-        }
-
-        if ($value instanceof PdfString) {
-            return '(' . addcslashes($value->getValue(), '()\\') . ')';
-        }
-
-        if ($value instanceof PdfNumber) {
-            $num = $value->getValue();
-            return is_int($num) || floor($num) === $num
-                ? (string) (int) $num
-                : sprintf('%.6f', $num);
-        }
-
-        if ($value instanceof \PdfLib\Parser\Object\PdfBoolean) {
-            return $value->getValue() ? 'true' : 'false';
-        }
-
-        if ($value instanceof PdfArray) {
-            $parts = [];
-            foreach ($value->getItems() as $item) {
-                $parts[] = $this->serializeValue($item);
-            }
-            return '[' . implode(' ', $parts) . ']';
-        }
-
-        if ($value instanceof PdfDictionary) {
-            $parts = [];
-            foreach ($value->getKeys() as $key) {
-                $parts[] = '/' . $key . ' ' . $this->serializeValue($value->get($key));
-            }
-            return '<<' . implode(' ', $parts) . '>>';
-        }
-
-        if ($value instanceof \PdfLib\Parser\Object\PdfNull) {
-            return 'null';
-        }
-
-        return (string) $value;
+        return $numbers;
     }
 }
