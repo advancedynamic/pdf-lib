@@ -10,6 +10,7 @@ use PdfLib\Page\Page;
 use PdfLib\Page\PageSize;
 use PdfLib\Security\Signature\Signer;
 use PdfLib\Security\Signature\SignatureField;
+use PdfLib\Tests\Support\TestOutput;
 
 /**
  * Sequential Digital Signature Workflow Test
@@ -36,10 +37,7 @@ class SequentialSigningTest extends TestCase
 
     public static function setUpBeforeClass(): void
     {
-        self::$outputDir = __DIR__ . '/../target';
-        if (!is_dir(self::$outputDir)) {
-            mkdir(self::$outputDir, 0755, true);
-        }
+        self::$outputDir = TestOutput::directory('sequential-signing');
 
         // Create test certificates for 3 users
         self::$user1Cert = self::createTestCertificate('User 1 - Department Head', 'user1@company.com');
@@ -244,7 +242,7 @@ class SequentialSigningTest extends TestCase
         // Verify signature dictionary entries
         $this->assertStringContainsString('/Type /Sig', $fullySignedPdf);
         $this->assertStringContainsString('/Filter /Adobe.PPKLite', $fullySignedPdf);
-        $this->assertStringContainsString('/SubFilter /adbe.pkcs7.detached', $fullySignedPdf);
+        $this->assertStringContainsString('/SubFilter /ETSI.CAdES.detached', $fullySignedPdf);
 
         // Verify reasons are present
         $this->assertStringContainsString('Department Head Approval', $fullySignedPdf);
