@@ -13,6 +13,7 @@ use PdfLib\Html\LayoutElement;
 use PdfLib\Html\LayoutPage;
 use PdfLib\Document\PdfDocument;
 use PdfLib\Page\PageSize;
+use PdfLib\Tests\Support\TestOutput;
 
 /**
  * Tests for HTML to PDF conversion.
@@ -23,10 +24,7 @@ class HtmlConverterTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->outputDir = __DIR__ . '/output';
-        if (!is_dir($this->outputDir)) {
-            mkdir($this->outputDir, 0755, true);
-        }
+        $this->outputDir = TestOutput::directory('html');
     }
 
     // =========================================================================

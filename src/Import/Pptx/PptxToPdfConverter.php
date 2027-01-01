@@ -5,13 +5,21 @@ declare(strict_types=1);
 namespace PdfLib\Import\Pptx;
 
 use PdfLib\Document\PdfDocument;
+use PdfLib\Color\RgbColor;
+use PdfLib\Content\Graphics\Shape;
+use PdfLib\Content\Text\TextStyle;
+use PdfLib\Font\Font;
+use PdfLib\Html\ConversionException;
+use PdfLib\Html\FontResolver;
+use PdfLib\Html\LayoutElement;
+use PdfLib\Html\LayoutEngine;
+use PdfLib\Html\LayoutRenderer;
+use PdfLib\Html\LineBreaker;
+use PdfLib\Html\TextLine;
+use PdfLib\Import\OfficeLimits;
+use PdfLib\Import\OfficePackage;
 use PdfLib\Page\Page;
 use PdfLib\Page\PageSize;
-use ZipArchive;
-use DOMDocument;
-use DOMXPath;
-use DOMNode;
-use DOMElement;
 
 /**
  * PPTX to PDF Converter.
@@ -19,6 +27,11 @@ use DOMElement;
  * Converts Microsoft PowerPoint PPTX files to PDF format using pure PHP.
  * PPTX files are ZIP archives containing XML files following the
  * PresentationML specification.
+ *
+ * Each slide is fitted into the page. Text, tables, JPEG and PNG pictures and
+ * the colors of simple shapes are converted. Rotation, effects, charts, SmartArt
+ * and the outline of other than rectangular and elliptic shapes are not. Files
+ * that exceed OfficeLimits or contain a DOCTYPE are refused.
  */
 class PptxToPdfConverter
 {
@@ -39,10 +52,18 @@ class PptxToPdfConverter
     /** @var bool Include slide numbers */
     private bool $includeSlideNumbers = true;
 
+    private FontResolver $fonts;
+    private OfficeLimits $limits;
+
+    /** @var list<string> */
+    private array $warnings = [];
+
     public function __construct()
     {
         // Default to widescreen landscape (16:9 aspect ratio similar to slides)
         $this->pageSize = PageSize::letter()->landscape();
+        $this->fonts = new FontResolver();
+        $this->limits = new OfficeLimits();
     }
 
     /**
@@ -67,69 +88,83 @@ class PptxToPdfConverter
      */
     public function convertToString(string $pptxPath): string
     {
-        $pdf = $this->toPdfDocument($pptxPath);
-        $tempFile = tempnam(sys_get_temp_dir(), 'pdf_');
-        if ($tempFile === false) {
-            throw new \RuntimeException('Could not create temp file');
-        }
-        $pdf->save($tempFile);
-        $content = file_get_contents($tempFile);
-        unlink($tempFile);
-
-        if ($content === false) {
-            throw new \RuntimeException('Could not read temp file');
-        }
-
-        return $content;
+        return $this->toPdfDocument($pptxPath)->render();
     }
 
     /**
      * Convert PPTX file to PdfDocument object.
+     *
+     * @throws ConversionException If the file is not valid or exceeds a limit
      */
     public function toPdfDocument(string $pptxPath): PdfDocument
     {
-        if (!file_exists($pptxPath)) {
-            throw new \InvalidArgumentException("PPTX file not found: $pptxPath");
+        $package = OfficePackage::open($pptxPath, 'PPTX', $this->limits);
+        $reader = new PptxReader($package, $this->limits, $this->fonts, $this->defaultFontFamily, $this->defaultFontSize);
+        [$slideWidth, $slideHeight] = $reader->getSlideSize();
+
+        $contentWidth = $this->pageSize->getWidth() - $this->marginLeft - $this->marginRight;
+        $contentHeight = $this->pageSize->getHeight() - $this->marginTop - $this->marginBottom;
+        if ($contentWidth < 10 || $contentHeight < 10) {
+            throw new \InvalidArgumentException('The margins leave no space for content');
         }
 
-        $zip = new ZipArchive();
-        if ($zip->open($pptxPath) !== true) {
-            throw new \RuntimeException("Could not open PPTX file: $pptxPath");
-        }
+        [$columns, $rows] = $this->getHandoutGrid();
+        $gap = $this->handoutMode > 0 ? 18.0 : 0.0;
+        $cellWidth = ($contentWidth - ($columns - 1) * $gap) / $columns;
+        $cellHeight = ($contentHeight - ($rows - 1) * $gap) / $rows;
+        $scale = min($cellWidth / $slideWidth, $cellHeight / $slideHeight);
 
-        // Read presentation.xml to get slide info
-        $presentationXml = $zip->getFromName('ppt/presentation.xml');
-        if ($presentationXml === false) {
-            $zip->close();
-            throw new \RuntimeException("Invalid PPTX file: missing presentation.xml");
-        }
+        $pdf = PdfDocument::create();
+        $breaker = new LineBreaker();
+        $page = null;
+        $index = 0;
 
-        $slideInfo = $this->parsePresentation($presentationXml);
-
-        // Parse each slide
-        $allSlides = [];
-        $slideNum = 1;
-        foreach ($slideInfo as $info) {
-            // Skip if specific slides are requested and this isn't one
-            if (!empty($this->slides) && !in_array($slideNum, $this->slides, true)) {
-                $slideNum++;
-                continue;
+        foreach ($reader->read($this->slides) as $number => $slide) {
+            $position = $index % ($columns * $rows);
+            if ($page === null || $position === 0) {
+                if ($pdf->getPageCount() >= $this->limits->maxPages) {
+                    throw new ConversionException("The document has more than {$this->limits->maxPages} pages");
+                }
+                $page = new Page($this->pageSize);
+                $pdf->addPageObject($page);
             }
+            $index++;
 
-            $slideXml = $zip->getFromName("ppt/slides/slide{$slideNum}.xml");
-            if ($slideXml !== false) {
-                $allSlides[] = [
-                    'number' => $slideNum,
-                    'content' => $this->parseSlide($slideXml),
-                ];
+            // Center the slide in its part of the page
+            $x = $this->marginLeft + ($position % $columns) * ($cellWidth + $gap) + ($cellWidth - $slideWidth * $scale) / 2;
+            $top = $this->pageSize->getHeight() - $this->marginTop - intdiv($position, $columns) * ($cellHeight + $gap);
+            $y = $top - $cellHeight + ($cellHeight - $slideHeight * $scale) / 2;
+
+            $stream = $page->getContentStream();
+            $stream->saveState();
+            $stream->transform($scale, 0, 0, $scale, $x, $y);
+            $stream->rectangle(0, 0, $slideWidth, $slideHeight)->clip()->endPath();
+            $page->addRectangle(0, 0, $slideWidth, $slideHeight, ['fill' => true, 'stroke' => false, 'fillColor' => $slide['background'] ?? [1, 1, 1]]);
+            foreach ($slide['shapes'] as $shape) {
+                $this->renderShape($page, $shape, $breaker, $slideWidth, $slideHeight);
             }
+            $stream->restoreState();
+            $page->addRectangle($x, $y, $slideWidth * $scale, $slideHeight * $scale, ['strokeColor' => [0.78, 0.78, 0.78], 'lineWidth' => 1]);
 
-            $slideNum++;
+            if ($this->includeSlideNumbers) {
+                $page->addText(
+                    (string) $number,
+                    $this->handoutMode > 0 ? $x : $this->pageSize->getWidth() - $this->marginRight - 20,
+                    $this->handoutMode > 0 ? $y - 11 : $this->marginBottom - 15,
+                    new TextStyle($this->fonts->resolve($this->defaultFontFamily), 10, new RgbColor(0.5, 0.5, 0.5)),
+                );
+            }
         }
 
-        $zip->close();
+        if ($index === 0) {
+            if ($this->slides !== []) {
+                throw new \InvalidArgumentException('The presentation has none of the selected slides');
+            }
+            $pdf->addPageObject(new Page($this->pageSize));
+        }
+        $this->warnings = [...$package->getWarnings(), ...FontResolver::describeMissing($breaker->getMissingCharacters())];
 
-        return $this->renderToPdf($allSlides);
+        return $pdf;
     }
 
     /**
@@ -224,341 +259,171 @@ class PptxToPdfConverter
     }
 
     /**
-     * Parse presentation.xml to get slide info.
+     * Register a font for a family name used in the file.
      *
-     * @return array<array{id: string}>
+     * Other families are mapped to Helvetica, Times or Courier. These only have
+     * the characters of Western European languages.
      */
-    private function parsePresentation(string $xml): array
-    {
-        $slides = [];
+    public function registerFont(
+        string $family,
+        Font $regular,
+        ?Font $bold = null,
+        ?Font $italic = null,
+        ?Font $boldItalic = null,
+    ): self {
+        $this->fonts->register($family, $regular, $bold, $italic, $boldItalic);
 
-        $dom = new DOMDocument();
-        $dom->loadXML($xml);
-
-        $xpath = new DOMXPath($dom);
-        $xpath->registerNamespace('p', 'http://schemas.openxmlformats.org/presentationml/2006/main');
-        $xpath->registerNamespace('r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships');
-
-        $slideNodes = $xpath->query('//p:sldIdLst/p:sldId');
-        if ($slideNodes !== false) {
-            foreach ($slideNodes as $slide) {
-                if ($slide instanceof DOMElement) {
-                    $slides[] = [
-                        'id' => $slide->getAttribute('r:id'),
-                    ];
-                }
-            }
-        }
-
-        return $slides;
+        return $this;
     }
 
     /**
-     * Parse a slide XML.
-     *
-     * @return array<array{type: string, text: string, x: float, y: float, width: float, height: float, style: array<string, mixed>}>
+     * Set limits for the size of the file and the result.
      */
-    private function parseSlide(string $xml): array
+    public function setLimits(OfficeLimits $limits): self
     {
-        $content = [];
+        $this->limits = $limits;
 
-        $dom = new DOMDocument();
-        $dom->loadXML($xml);
-
-        $xpath = new DOMXPath($dom);
-        $xpath->registerNamespace('a', 'http://schemas.openxmlformats.org/drawingml/2006/main');
-        $xpath->registerNamespace('p', 'http://schemas.openxmlformats.org/presentationml/2006/main');
-        $xpath->registerNamespace('r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships');
-
-        // Find all shapes with text
-        $shapes = $xpath->query('//p:sp');
-        if ($shapes !== false) {
-            foreach ($shapes as $shape) {
-                $shapeContent = $this->parseShape($shape, $xpath);
-                if ($shapeContent !== null) {
-                    $content[] = $shapeContent;
-                }
-            }
-        }
-
-        return $content;
+        return $this;
     }
 
     /**
-     * Parse a shape element.
+     * Get messages about pictures and characters that are missing in the last document.
      *
-     * @return array{type: string, text: string, x: float, y: float, width: float, height: float, style: array<string, mixed>}|null
+     * @return list<string>
      */
-    private function parseShape(DOMNode $shape, DOMXPath $xpath): ?array
+    public function getWarnings(): array
     {
-        // Get position and size from shape properties
-        $xfrm = $xpath->query('.//p:spPr/a:xfrm', $shape);
-        $x = 0.0;
-        $y = 0.0;
-        $width = 0.0;
-        $height = 0.0;
-
-        if ($xfrm !== false && $xfrm->length > 0) {
-            $xfrmNode = $xfrm->item(0);
-            if ($xfrmNode !== null) {
-                $off = $xpath->query('./a:off', $xfrmNode);
-                $ext = $xpath->query('./a:ext', $xfrmNode);
-
-                if ($off !== false && $off->length > 0) {
-                    $offNode = $off->item(0);
-                    if ($offNode instanceof DOMElement) {
-                        // EMUs to points (914400 EMUs per inch, 72 points per inch)
-                        $x = ((int) $offNode->getAttribute('x')) / 914400 * 72;
-                        $y = ((int) $offNode->getAttribute('y')) / 914400 * 72;
-                    }
-                }
-
-                if ($ext !== false && $ext->length > 0) {
-                    $extNode = $ext->item(0);
-                    if ($extNode instanceof DOMElement) {
-                        $width = ((int) $extNode->getAttribute('cx')) / 914400 * 72;
-                        $height = ((int) $extNode->getAttribute('cy')) / 914400 * 72;
-                    }
-                }
-            }
-        }
-
-        // Get text content
-        $textBody = $xpath->query('.//p:txBody', $shape);
-        if ($textBody === false || $textBody->length === 0) {
-            return null;
-        }
-
-        $textBodyNode = $textBody->item(0);
-        if ($textBodyNode === null) {
-            return null;
-        }
-
-        $text = '';
-        $style = [
-            'fontSize' => $this->defaultFontSize,
-            'fontFamily' => $this->defaultFontFamily,
-            'bold' => false,
-            'italic' => false,
-            'color' => null,
-        ];
-
-        // Parse paragraphs
-        $paragraphs = $xpath->query('.//a:p', $textBodyNode);
-        $paraTexts = [];
-
-        if ($paragraphs !== false) {
-            foreach ($paragraphs as $para) {
-                $paraText = '';
-
-                // Check paragraph properties
-                $pPr = $xpath->query('./a:pPr', $para);
-                if ($pPr !== false && $pPr->length > 0) {
-                    $pPrNode = $pPr->item(0);
-                    // Check alignment
-                    if ($pPrNode instanceof DOMElement) {
-                        $algn = $pPrNode->getAttribute('algn');
-                        if ($algn) {
-                            $style['align'] = $algn;
-                        }
-                    }
-                }
-
-                // Get runs
-                $runs = $xpath->query('./a:r', $para);
-                if ($runs !== false) {
-                    foreach ($runs as $run) {
-                        // Check run properties
-                        $rPr = $xpath->query('./a:rPr', $run);
-                        if ($rPr !== false && $rPr->length > 0) {
-                            $rPrNode = $rPr->item(0);
-                            if ($rPrNode instanceof DOMElement) {
-                                // Font size (in hundredths of a point)
-                                $sz = $rPrNode->getAttribute('sz');
-                                if ($sz) {
-                                    $style['fontSize'] = (int) $sz / 100;
-                                }
-
-                                // Bold
-                                $b = $rPrNode->getAttribute('b');
-                                if ($b === '1') {
-                                    $style['bold'] = true;
-                                }
-
-                                // Italic
-                                $i = $rPrNode->getAttribute('i');
-                                if ($i === '1') {
-                                    $style['italic'] = true;
-                                }
-
-                                // Color
-                                $srgbClr = $xpath->query('./a:solidFill/a:srgbClr/@val', $rPrNode);
-                                if ($srgbClr !== false && $srgbClr->length > 0) {
-                                    $item = $srgbClr->item(0);
-                                    if ($item !== null) {
-                                        $style['color'] = $item->nodeValue;
-                                    }
-                                }
-                            }
-                        }
-
-                        // Get text
-                        $tNodes = $xpath->query('./a:t', $run);
-                        if ($tNodes !== false) {
-                            foreach ($tNodes as $t) {
-                                $paraText .= $t->nodeValue ?? '';
-                            }
-                        }
-                    }
-                }
-
-                if ($paraText !== '') {
-                    $paraTexts[] = $paraText;
-                }
-            }
-        }
-
-        $text = implode("\n", $paraTexts);
-
-        if (empty($text)) {
-            return null;
-        }
-
-        return [
-            'type' => 'text',
-            'text' => $text,
-            'x' => $x,
-            'y' => $y,
-            'width' => $width,
-            'height' => $height,
-            'style' => $style,
-        ];
+        return $this->warnings;
     }
 
     /**
-     * Render parsed slides to PDF.
+     * Get the number of columns and rows of slides on a page.
      *
-     * @param array<array{number: int, content: array<array{type: string, text: string, x: float, y: float, width: float, height: float, style: array<string, mixed>}>}> $slides
+     * @return array{int, int}
      */
-    private function renderToPdf(array $slides): PdfDocument
+    private function getHandoutGrid(): array
     {
-        $pdf = PdfDocument::create();
+        $isLandscape = $this->pageSize->getWidth() > $this->pageSize->getHeight();
 
-        $pageWidth = $this->pageSize->getWidth();
-        $pageHeight = $this->pageSize->getHeight();
-        $contentWidth = $pageWidth - $this->marginLeft - $this->marginRight;
-        $contentHeight = $pageHeight - $this->marginTop - $this->marginBottom;
-
-        // PPTX coordinates are typically based on slide dimensions
-        // Standard slide is approximately 10" x 7.5" (720 x 540 points)
-        $slideWidth = 720.0;
-        $slideHeight = 540.0;
-
-        // Calculate scale to fit slide in content area
-        $scaleX = $contentWidth / $slideWidth;
-        $scaleY = $contentHeight / $slideHeight;
-        $scale = min($scaleX, $scaleY);
-
-        // Center the slide
-        $offsetX = $this->marginLeft + ($contentWidth - $slideWidth * $scale) / 2;
-        $offsetY = $this->marginBottom + ($contentHeight - $slideHeight * $scale) / 2;
-
-        foreach ($slides as $slide) {
-            $page = new Page($this->pageSize);
-
-            // Draw slide background (white rectangle)
-            $page->addRectangle(
-                $offsetX,
-                $offsetY,
-                $slideWidth * $scale,
-                $slideHeight * $scale,
-                [
-                    'fill' => [255, 255, 255],
-                    'stroke' => [200, 200, 200],
-                    'lineWidth' => 1,
-                ]
-            );
-
-            // Render content
-            foreach ($slide['content'] as $item) {
-                if ($item['type'] === 'text') {
-                    $this->renderTextItem($page, $item, $scale, $offsetX, $offsetY, $slideHeight);
-                }
-            }
-
-            // Add slide number
-            if ($this->includeSlideNumbers) {
-                $page->addText(
-                    (string) $slide['number'],
-                    $pageWidth - $this->marginRight - 20,
-                    $this->marginBottom - 15,
-                    [
-                        'fontSize' => 10,
-                        'color' => [128, 128, 128],
-                    ]
-                );
-            }
-
-            $pdf->addPageObject($page);
-        }
-
-        return $pdf;
+        return match ($this->handoutMode) {
+            2 => $isLandscape ? [2, 1] : [1, 2],
+            4 => [2, 2],
+            6 => $isLandscape ? [3, 2] : [2, 3],
+            9 => [3, 3],
+            default => [1, 1],
+        };
     }
 
-    /**
-     * Render a text item to the page.
-     *
-     * @param array{type: string, text: string, x: float, y: float, width: float, height: float, style: array<string, mixed>} $item
-     */
-    private function renderTextItem(
+    private function renderShape(Page $page, PptxShape $shape, LineBreaker $breaker, float $slideWidth, float $slideHeight): void
+    {
+        $bottom = $slideHeight - $shape->y - $shape->height;
+        $fill = $shape->fill === null ? null : new RgbColor(...$shape->fill);
+        $stroke = $shape->stroke === null ? null : new RgbColor(...$shape->stroke);
+
+        if ($shape->geometry === PptxShape::LINE) {
+            if ($stroke !== null) {
+                $left = $shape->isRising ? $bottom : $bottom + $shape->height;
+                $page->addLine($shape->x, $left, $shape->x + $shape->width, 2 * $bottom + $shape->height - $left, [
+                    'color' => $stroke,
+                    'lineWidth' => $shape->strokeWidth,
+                ]);
+            }
+        } elseif (($fill !== null || $stroke !== null) && $shape->width > 0 && $shape->height > 0) {
+            $outline = $shape->geometry === PptxShape::ELLIPSE
+                ? Shape::ellipse($shape->x + $shape->width / 2, $bottom + $shape->height / 2, $shape->width / 2, $shape->height / 2)
+                : Shape::rectangle($shape->x, $bottom, $shape->width, $shape->height);
+            if ($fill !== null) {
+                $outline->fill($fill);
+            }
+            if ($stroke !== null) {
+                $outline->stroke($stroke, $shape->strokeWidth);
+            }
+            $page->drawShape($outline);
+        }
+
+        $renderer = new LayoutRenderer($this->fonts);
+        if ($shape->image !== null) {
+            $image = LayoutElement::image('', $shape->x, $bottom, $shape->width, $shape->height);
+            $renderer->renderElement($page, $image->setExtra('image', $shape->image));
+        }
+        if ($shape->paragraphs !== []) {
+            $this->renderText($page, $shape, $breaker, $renderer, $slideWidth, $slideHeight);
+        }
+    }
+
+    private function renderText(
         Page $page,
-        array $item,
-        float $scale,
-        float $offsetX,
-        float $offsetY,
-        float $slideHeight
+        PptxShape $shape,
+        LineBreaker $breaker,
+        LayoutRenderer $renderer,
+        float $slideWidth,
+        float $slideHeight,
     ): void {
-        $style = $item['style'];
-        $fontSize = is_numeric($style['fontSize']) ? (float) $style['fontSize'] : $this->defaultFontSize;
-
-        // Convert coordinates (PPTX uses top-left origin, PDF uses bottom-left)
-        $x = $offsetX + $item['x'] * $scale;
-        $y = $offsetY + ($slideHeight - $item['y']) * $scale - ($fontSize * $scale);
-
-        $options = [
-            'fontSize' => $fontSize * $scale,
-            'fontFamily' => is_string($style['fontFamily']) ? $style['fontFamily'] : $this->defaultFontFamily,
-        ];
-
-        if ($style['bold'] ?? false) {
-            $options['fontWeight'] = 'bold';
+        [$left, $top, $right, $bottom] = $shape->insets;
+        if ($shape->geometry === PptxShape::ELLIPSE) {
+            // Text is placed in the largest rectangle inside the ellipse
+            $side = (1 - M_SQRT1_2) / 2;
+            $left += $shape->width * $side;
+            $right += $shape->width * $side;
+            $top += $shape->height * $side;
+            $bottom += $shape->height * $side;
+        }
+        $width = $shape->width - $left - $right;
+        if ($width < 10) {
+            // No usable size: take the space up to the edge of the slide
+            $width = max(10.0, $slideWidth - $shape->x - $left - $right);
         }
 
-        if ($style['italic'] ?? false) {
-            $options['fontStyle'] = 'italic';
-        }
-
-        if (isset($style['color']) && is_string($style['color'])) {
-            // Convert hex color to RGB
-            $hex = $style['color'];
-            if (strlen($hex) >= 6) {
-                $options['color'] = [
-                    hexdec(substr($hex, 0, 2)),
-                    hexdec(substr($hex, 2, 2)),
-                    hexdec(substr($hex, 4, 2)),
-                ];
+        /** @var list<array{TextLine, float, float}> $lines With horizontal offset and distance from the top of the text */
+        $lines = [];
+        $markers = [];
+        $y = 0.0;
+        foreach ($shape->paragraphs as $index => $paragraph) {
+            $margin = min($paragraph->marginLeft, $width - 10);
+            $available = $width - $margin;
+            $y += $index > 0 ? $paragraph->spaceBefore : 0.0;
+            $indent = $paragraph->marker === null ? max(0.0, $paragraph->indent) : 0.0;
+            foreach ($breaker->break($paragraph->runs, $shape->wraps ? $available : 1e6, $indent) as $number => $line) {
+                $offset = match ($paragraph->align) {
+                    'center' => ($available - $line->width) / 2,
+                    'right' => $available - $line->width,
+                    default => 0.0,
+                };
+                $offset = $margin + ($shape->wraps ? max(0.0, $offset) : $offset);
+                if ($number === 0 && $paragraph->marker !== null) {
+                    $marker = $breaker->break([$paragraph->marker], 1e6)[0];
+                    $distance = $paragraph->indent < 0 ? -$paragraph->indent : $marker->width + 4;
+                    $markers[] = [$marker, $offset - $distance, $y + $line->ascent - $marker->ascent];
+                }
+                $lines[] = [$line, $offset, $y];
+                $y += $line->getHeight();
             }
+            $y += $paragraph->spaceAfter;
         }
 
-        // Handle multi-line text
-        $lines = explode("\n", $item['text']);
-        $lineHeight = ($fontSize * $scale) * 1.2;
+        if ($shape->isCentered && $lines !== []) {
+            $start = min(array_column($lines, 1));
+            $end = max(array_map(static fn(array $line): float => $line[1] + $line[0]->width, $lines));
+            $left += ($width - $end + $start) / 2 - $start;
+        }
 
-        foreach ($lines as $line) {
-            if (trim($line) !== '') {
-                $page->addText($line, $x, $y, $options);
+        $free = $shape->height - $top - $bottom - $y;
+        $start = $shape->y + $top + match ($shape->anchor) {
+            'ctr' => $free / 2,
+            'b' => $free,
+            default => 0.0,
+        };
+        if ($shape->height <= 0) {
+            $start = $shape->y + $top;
+        }
+
+        foreach ([...$markers, ...$lines] as [$line, $offset, $distance]) {
+            $baseline = $slideHeight - $start - $distance - $line->ascent;
+            foreach ($line->segments as $segment) {
+                foreach (LayoutEngine::createSegment($segment, $shape->x + $left + $offset, 0.0) as $element) {
+                    $renderer->renderElement($page, $element->setY($baseline - $element->getY()));
+                }
             }
-            $y -= $lineHeight;
         }
     }
 }

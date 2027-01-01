@@ -22,6 +22,7 @@ class LayoutElement
     private bool $bold = false;
     private bool $italic = false;
     private bool $underline = false;
+    private bool $strikethrough = false;
 
     /** @var array{float, float, float}|null RGB color */
     private ?array $color = null;
@@ -43,7 +44,7 @@ class LayoutElement
         float $x = 0,
         float $y = 0,
         float $width = 0,
-        float $height = 0
+        float $height = 0,
     ) {
         $this->type = $type;
         $this->content = $content;
@@ -274,6 +275,24 @@ class LayoutElement
     }
 
     /**
+     * Check if struck through.
+     */
+    public function isStrikethrough(): bool
+    {
+        return $this->strikethrough;
+    }
+
+    /**
+     * Set strikethrough.
+     */
+    public function setStrikethrough(bool $strikethrough): self
+    {
+        $this->strikethrough = $strikethrough;
+
+        return $this;
+    }
+
+    /**
      * Get color.
      *
      * @return array{float, float, float}|null
@@ -398,65 +417,12 @@ class LayoutElement
     }
 
     /**
-     * Parse a color string to RGB array.
+     * Parse a color string to RGB array. Unknown colors are black.
      *
      * @return array{float, float, float}
      */
     private function parseColor(string $color): array
     {
-        $color = trim($color);
-
-        // Named colors
-        $namedColors = [
-            'black' => [0, 0, 0],
-            'white' => [1, 1, 1],
-            'red' => [1, 0, 0],
-            'green' => [0, 0.5, 0],
-            'blue' => [0, 0, 1],
-            'yellow' => [1, 1, 0],
-            'cyan' => [0, 1, 1],
-            'magenta' => [1, 0, 1],
-            'gray' => [0.5, 0.5, 0.5],
-            'grey' => [0.5, 0.5, 0.5],
-            'orange' => [1, 0.647, 0],
-            'purple' => [0.5, 0, 0.5],
-            'pink' => [1, 0.753, 0.796],
-            'brown' => [0.647, 0.165, 0.165],
-        ];
-
-        $colorLower = strtolower($color);
-        if (isset($namedColors[$colorLower])) {
-            return $namedColors[$colorLower];
-        }
-
-        // Hex color
-        if (str_starts_with($color, '#')) {
-            $hex = ltrim($color, '#');
-
-            // Short hex (#RGB)
-            if (strlen($hex) === 3) {
-                $hex = $hex[0] . $hex[0] . $hex[1] . $hex[1] . $hex[2] . $hex[2];
-            }
-
-            if (strlen($hex) === 6) {
-                $r = hexdec(substr($hex, 0, 2)) / 255;
-                $g = hexdec(substr($hex, 2, 2)) / 255;
-                $b = hexdec(substr($hex, 4, 2)) / 255;
-
-                return [$r, $g, $b];
-            }
-        }
-
-        // RGB function
-        if (preg_match('/rgb\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/i', $color, $matches)) {
-            return [
-                (int) $matches[1] / 255,
-                (int) $matches[2] / 255,
-                (int) $matches[3] / 255,
-            ];
-        }
-
-        // Default to black
-        return [0, 0, 0];
+        return CssColor::parse($color) ?? [0.0, 0.0, 0.0];
     }
 }
