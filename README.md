@@ -17,14 +17,12 @@ Please consider supporting this project by making a donation via PayPal: https:/
 - **Forms** - Create, fill and flatten AcroForms
 - **HTML and Office to PDF** - Convert HTML/CSS, DOCX, XLSX and PPTX
 - **PDF to Office** - Export PDFs to DOCX and XLSX
-- **Laravel integration** - Via a separate package
 
 Changes between versions, including breaking ones, are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
-- PHP 8.1 or higher with the `mbstring` and `zlib` extensions
-- `openssl` for encryption and signatures
+- PHP 8.1 or higher with the `ctype`, `mbstring`, `openssl` and `zlib` extensions
 - `curl` for timestamps, OCSP and CRLs
 - `gd` or `imagick` only if you pass `GdImage` or Imagick objects to `ImageFactory`
 - `dom`, `xmlreader` and `zip` for the converters, and `dom` for PDF/A
@@ -33,13 +31,7 @@ Changes between versions, including breaking ones, are listed in [CHANGELOG.md](
 ## Installation
 
 ```bash
-composer require pdf-lib/pdf-lib
-```
-
-For Laravel integration:
-
-```bash
-composer require pdf-lib/laravel
+composer require advancedynamic/pdf-lib
 ```
 
 ## Quick Start
@@ -128,7 +120,6 @@ use PdfLib\Security\Encryption\Encryptor;
 - [Encryption](#encryption)
 - [Forms](#forms)
 - [Converters](#converters)
-- [Laravel Integration](#laravel-integration)
 - [Testing](#testing)
 
 ---
@@ -1129,18 +1120,6 @@ $writer->save('report.xlsx');
 ```
 
 `setCell()`, `setRow()` and `addRow()` store a string that starts with `=` as a formula, so use `setText()` for text from an untrusted source. A numeric string is stored as a number only if Excel shows it in the same way: `"00123"`, `"1e5"`, `"1.50"` and numbers with more than 15 digits stay text.
-
----
-
-## Laravel Integration
-
-Install the Laravel package, which is developed separately:
-
-```bash
-composer require pdf-lib/laravel
-```
-
-See its own documentation for the facade and the configuration.
 
 ---
 

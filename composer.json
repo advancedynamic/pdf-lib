@@ -1,8 +1,25 @@
 {
-    "name": "pdf-lib/pdf-lib",
-    "description": "A PHP PDF library",
+    "name": "advancedynamic/pdf-lib",
+    "description": "Create, read, edit, sign and convert PDF documents in pure PHP",
     "type": "library",
+    "keywords": [
+        "pdf",
+        "pdf-generator",
+        "pdf-parser",
+        "pdf-a",
+        "pades",
+        "digital-signature",
+        "acroform",
+        "html-to-pdf",
+        "docx",
+        "xlsx"
+    ],
+    "homepage": "https://github.com/advancedynamic/pdf-lib",
     "license": "MIT",
+    "support": {
+        "issues": "https://github.com/advancedynamic/pdf-lib/issues",
+        "source": "https://github.com/advancedynamic/pdf-lib"
+    },
     "autoload": {
         "psr-4": {
             "PdfLib\\": "src/"
@@ -21,12 +38,25 @@
     ],
     "require": {
         "php": "^8.1",
+        "ext-ctype": "*",
+        "ext-mbstring": "*",
+        "ext-openssl": "*",
+        "ext-zlib": "*",
         "phpseclib/phpseclib": "~3.0"
     },
     "require-dev": {
         "phpunit/phpunit": "^10.0",
         "phpstan/phpstan": "^1.0",
         "friendsofphp/php-cs-fixer": "^3.0"
+    },
+    "suggest": {
+        "ext-curl": "For timestamps, OCSP and CRLs in signatures",
+        "ext-dom": "For PDF/A and for the HTML and Office converters",
+        "ext-gd": "To pass GdImage objects to ImageFactory",
+        "ext-imagick": "To pass Imagick objects to ImageFactory",
+        "ext-intl": "To normalize non-ASCII passwords of AES-256 files",
+        "ext-xmlreader": "For the Office converters",
+        "ext-zip": "For the Office converters"
     },
     "scripts": {
         "test": "phpunit",
