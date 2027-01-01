@@ -419,6 +419,10 @@ class HtmlParser
             if ($border > 0) {
                 $styles['border'] = $border . 'px solid #000000';
             }
+            $spacing = trim($node->getAttribute('cellspacing'));
+            if (preg_match('/^\d+/', $spacing, $match) === 1) {
+                $styles['border-spacing'] = $match[0] . 'px';
+            }
             $align = strtolower(trim($node->getAttribute('align')));
             if ($align === 'center' || $align === 'right') {
                 $styles['margin-left'] = 'auto';

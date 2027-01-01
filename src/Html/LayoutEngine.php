@@ -18,7 +18,8 @@ use PdfLib\Page\PageSize;
  *     children: list<HtmlElement>, background: array{float, float, float}|null,
  *     borders: array<string, array{float, array{float, float, float}}>,
  *     padding: array<string, float>, align: string, width: string}>>
- * @phpstan-type TableGrid array{TableCells, list<float>, int}
+ * @phpstan-type TableSpacing array{separate: bool, horizontal: float, vertical: float, top: float, right: float, bottom: float, left: float}
+ * @phpstan-type TableGrid array{TableCells, list<float>, int, TableSpacing}
  */
 class LayoutEngine
 {
@@ -278,7 +279,7 @@ class LayoutEngine
         $room = $available;
         $grid = $tag === 'table' ? $this->buildGrid($element, $style) : null;
         if ($grid !== null && ($wanted === null || $wanted <= 0)) {
-            $wanted = $this->getNaturalWidth($grid[0], $grid[2], max(1.0, $available));
+            $wanted = $this->getNaturalWidth($grid, max(1.0, $available));
         }
         if ($wanted !== null && $wanted > 0 && $wanted < $available && $tag !== 'hr') {
             $free = $available - $wanted;
@@ -646,21 +647,38 @@ class LayoutEngine
             }
         }
 
-        [$cells, $rows, $columnCount] = $grid;
+        [$cells, $rows, , $spacing] = $grid;
         if ($cells === []) {
             $this->tableDepth--;
             return;
         }
 
         $this->applyMargin();
-        $columns = $this->getColumnWidths($cells, $columnCount, $width);
-        $offsets = [0.0];
+        [$columns, $scale] = $this->getColumnWidths($grid, $width);
+        $gap = $spacing['horizontal'] * $scale;
+        $offsets = [$spacing['left'] * $scale + $gap];
         foreach ($columns as $column) {
-            $offsets[] = end($offsets) + $column;
+            $offsets[] = end($offsets) + $column + $gap;
         }
 
-        $box = new BoxDecoration($x, $this->y, (float) end($offsets), $background, $borders);
-        $this->canvas->addDecoration($box);
+        // Borders are drawn on the edge of a box. Separate ones belong inside of it.
+        $isSeparate = $spacing['separate'];
+        $inset = static fn(array $borders, string $side): float => $isSeparate ? ($borders[$side][0] ?? 0.0) / 2 : 0.0;
+        $start = $this->y;
+        $tableWidth = (float) end($offsets) + $spacing['right'] * $scale;
+        $box = null;
+        if ($background !== null || $borders !== []) {
+            $left = $inset($borders, 'left');
+            $box = new BoxDecoration(
+                $x + $left,
+                $start + $inset($borders, 'top'),
+                max(0.0, $tableWidth - $left - $inset($borders, 'right')),
+                $background,
+                $borders,
+            );
+            $this->canvas->addDecoration($box);
+        }
+        $this->y += $spacing['top'] + $spacing['vertical'];
 
         /** @var array<int, list<array{float, float, string, BoxDecoration, array{int, int, int}, array{int, int, int}}>> $open Cells by the row they end in */
         $open = [];
@@ -674,8 +692,15 @@ class LayoutEngine
 
             foreach ($cells[$index] ?? [] as $cell) {
                 $cellX = $x + $offsets[$cell['column']];
-                $cellWidth = $offsets[$cell['column'] + $cell['columns']] - $offsets[$cell['column']];
-                $decoration = new BoxDecoration($cellX, $top, $cellWidth, $cell['background'], $cell['borders']);
+                $cellWidth = $offsets[$cell['column'] + $cell['columns']] - $offsets[$cell['column']] - $gap;
+                $left = $inset($cell['borders'], 'left');
+                $decoration = new BoxDecoration(
+                    $cellX + $left,
+                    $top + $inset($cell['borders'], 'top'),
+                    max(0.0, $cellWidth - $left - $inset($cell['borders'], 'right')),
+                    $cell['background'],
+                    $cell['borders'],
+                );
                 $this->canvas->addDecoration($decoration);
 
                 $this->y = $top + $cell['padding']['top'];
@@ -695,7 +720,7 @@ class LayoutEngine
                 $bottom = max($bottom, $cell[1]);
             }
             foreach ($open[$index] ?? [] as [, $contentBottom, $align, $decoration, $from, $to]) {
-                $decoration->bottom = $bottom;
+                $decoration->bottom = max($decoration->top, $bottom - $inset($decoration->borders, 'bottom'));
                 $free = $bottom - $contentBottom;
                 if ($free > 0 && $align !== 'top') {
                     $this->canvas->shift($from, $to, $align === 'middle' ? $free / 2 : $free);
@@ -703,11 +728,20 @@ class LayoutEngine
             }
             unset($open[$index]);
 
-            $this->canvas->keepTogether($index === 0 ? $keepFrom ?? $top : $top, $bottom);
-            $this->y = $bottom;
+            $this->y = $bottom + $spacing['vertical'];
+            if ($index === array_key_last($rows)) {
+                $this->y += $spacing['bottom'];
+            }
+            // The frame of the table stays with its first and last row.
+            $this->canvas->keepTogether(
+                $index === 0 ? $keepFrom ?? $start : $top,
+                $box !== null && $index === array_key_last($rows) ? $this->y : $bottom,
+            );
         }
 
-        $box->bottom = $this->y;
+        if ($box !== null) {
+            $box->bottom = max($box->top, $this->y - $inset($borders, 'bottom'));
+        }
         $this->markers = $markers;
         $this->pendingMargin = 0.0;
         $this->keepFrom = null;
@@ -717,7 +751,7 @@ class LayoutEngine
     /**
      * Assign table cells to rows and columns.
      *
-     * @return TableGrid Cells by row, minimum row heights and the number of columns
+     * @return TableGrid Cells by row, minimum row heights, the number of columns, and the space around the cells
      */
     private function buildGrid(HtmlElement $table, ComputedStyle $tableStyle): array
     {
@@ -746,12 +780,16 @@ class LayoutEngine
         /** @var array<int, true> $starts Columns in which a cell starts */
         $starts = [];
         $tablePadding = $table->getAttribute('cellpadding');
+        $spacing = $this->getTableSpacing($this->getCss($table), $tableStyle);
+
+        // A row that fills the page has to fit together with the space around it.
+        $largestHeight = $this->contentHeight - $spacing['top'] - $spacing['bottom'] - 2 * $spacing['vertical'];
 
         foreach ($rows as $index => [$row, $sectionStyle, $sectionBackground, $sectionAlign]) {
             $css = $this->getCss($row);
             $rowStyle = $sectionStyle->derive('tr', $css, null, $this->getMaxFontSize());
             $rowBackground = CssColor::parse($css['background-color'] ?? '') ?? $sectionBackground;
-            $heights[] = max(0.0, min($this->contentHeight, Css::length($css['height'] ?? '', $rowStyle->fontSize, $rowStyle->rootSize) ?? 0.0));
+            $heights[] = max(0.0, min($largestHeight, Css::length($css['height'] ?? '', $rowStyle->fontSize, $rowStyle->rootSize) ?? 0.0));
             $rowAlign = $css['vertical-align'] ?? $sectionAlign;
             $column = 0;
 
@@ -784,6 +822,10 @@ class LayoutEngine
                     }
                     $padding[$side] = max(0.0, min(200.0, Css::length($value, $style->fontSize, $style->rootSize, 0.0) ?? 0.0));
                 }
+                $borders = $this->getBorders($css, $style);
+                foreach ($spacing['separate'] ? $borders : [] as $side => [$borderWidth]) {
+                    $padding[$side] += $borderWidth;
+                }
                 $align = strtolower($css['vertical-align'] ?? $rowAlign);
 
                 $cells[$index][] = [
@@ -793,7 +835,7 @@ class LayoutEngine
                     'style' => $style,
                     'children' => $this->getChildren($cell, $style),
                     'background' => CssColor::parse($css['background-color'] ?? '') ?? $rowBackground,
-                    'borders' => $this->getBorders($css, $style),
+                    'borders' => $borders,
                     'padding' => $padding,
                     'align' => in_array($align, ['middle', 'bottom'], true) ? $align : 'top',
                     'width' => $css['width'] ?? self::pixels($cell->getAttribute('width')),
@@ -821,17 +863,62 @@ class LayoutEngine
             }
         }
 
-        return [$cells, $heights, count($starts)];
+        return [$cells, $heights, count($starts), $spacing];
+    }
+
+    /**
+     * Get the space between the cells of a table, and between them and its edges.
+     *
+     * @param array<string, string> $css
+     * @return TableSpacing
+     */
+    private function getTableSpacing(array $css, ComputedStyle $style): array
+    {
+        $length = static fn(string $value): float => max(
+            0.0,
+            min(200.0, Css::length($value, $style->fontSize, $style->rootSize, 0.0) ?? 0.0),
+        );
+        $spacing = [
+            'separate' => strtolower(trim($css['border-collapse'] ?? '')) !== 'collapse',
+            'horizontal' => 0.0, 'vertical' => 0.0, 'top' => 0.0, 'right' => 0.0, 'bottom' => 0.0, 'left' => 0.0,
+        ];
+        if (!$spacing['separate']) {
+            return $spacing;
+        }
+
+        $values = preg_split('/\s+/', trim($css['border-spacing'] ?? '0')) ?: ['0'];
+        $spacing['horizontal'] = $length($values[0]);
+        $spacing['vertical'] = $length($values[1] ?? $values[0]);
+        $borders = $this->getBorders($css, $style);
+        foreach (['top', 'right', 'bottom', 'left'] as $side) {
+            $spacing[$side] = $length($css["padding-$side"] ?? '0') + ($borders[$side][0] ?? 0.0);
+        }
+
+        return $spacing;
+    }
+
+    /**
+     * Get the width of a table that is not available to its columns.
+     *
+     * @param TableGrid $grid
+     */
+    private static function getUnusedWidth(array $grid): float
+    {
+        [, , $columnCount, $spacing] = $grid;
+
+        return $spacing['left'] + $spacing['right'] + $spacing['horizontal'] * (max(1, $columnCount) + 1);
     }
 
     /**
      * Get the width of a table that does not have one: as wide as its content, if there is room.
      *
-     * @param TableCells $cells
+     * @param TableGrid $grid
      */
-    private function getNaturalWidth(array $cells, int $columnCount, float $available): float
+    private function getNaturalWidth(array $grid, float $width): float
     {
-        [, $maximum, , $shares] = $this->getColumnLimits($cells, $columnCount, $available, false);
+        $unused = self::getUnusedWidth($grid);
+        $available = max(1.0, $width - $unused);
+        [, $maximum, , $shares] = $this->getColumnLimits($grid, $available, false);
         // Without some room to spare, rounding could break a line.
         $wanted = array_sum($maximum) + 0.01;
         $rest = 0.0;
@@ -847,20 +934,22 @@ class LayoutEngine
             $wanted = $free > 0.001 ? max($wanted, $rest / $free) : $available;
         }
 
-        return min($available, $wanted);
+        return min($width, $wanted + $unused);
     }
 
     /**
      * Get the narrowest and the preferred width of each column.
      *
-     * @param TableCells $cells
+     * @param TableGrid $grid
+     * @param float $width Width that is available to the columns
      * @param bool $usePercentages Whether $width is the width of the table, so that percentages have a meaning
      *
      * @return array{non-empty-list<float>, non-empty-list<float>, array<int, float>, array<int, float>}
      *     Minimum, maximum, widths given by the document, and percentages from 0 to 1 that were not used
      */
-    private function getColumnLimits(array $cells, int $columnCount, float $width, bool $usePercentages): array
+    private function getColumnLimits(array $grid, float $width, bool $usePercentages): array
     {
+        [$cells, , $columnCount, $spacing] = $grid;
         $count = max(1, $columnCount);
         $minimum = $maximum = array_fill(0, $count, 1.0);
         $fixed = $shares = [];
@@ -873,7 +962,8 @@ class LayoutEngine
                 $min += $padding;
                 $max += $padding;
                 if ($cell['columns'] > 1) {
-                    $spanning[] = [$cell['column'], $cell['columns'], $min, $max];
+                    $gaps = $spacing['horizontal'] * ($cell['columns'] - 1);
+                    $spanning[] = [$cell['column'], $cell['columns'], $min - $gaps, $max - $gaps];
                     continue;
                 }
 
@@ -912,14 +1002,19 @@ class LayoutEngine
     /**
      * Distribute the width of a table over its columns.
      *
-     * @param TableCells $cells
-     * @return non-empty-list<float>
+     * @param TableGrid $grid
+     * @return array{non-empty-list<float>, float} Widths, and the part of the spacing that there is room for
      */
-    private function getColumnWidths(array $cells, int $columnCount, float $width): array
+    private function getColumnWidths(array $grid, float $tableWidth): array
     {
-        [$minimum, $maximum, $fixed] = $this->getColumnLimits($cells, $columnCount, $width, true);
+        $unused = self::getUnusedWidth($grid);
+        $width = max(1.0, $tableWidth - $unused);
+        [$minimum, $maximum, $fixed] = $this->getColumnLimits($grid, $width, true);
         $count = count($minimum);
         $minimumSum = array_sum($minimum);
+        // Rather give up the space between the cells than break words.
+        $width = max($width, min($tableWidth, $minimumSum));
+        $scale = $unused > 0 ? max(0.0, min(1.0, ($tableWidth - $width) / $unused)) : 1.0;
         $maximumSum = array_sum($maximum);
         $result = [];
 
@@ -938,7 +1033,7 @@ class LayoutEngine
             }
         }
 
-        return $result;
+        return [$result, $scale];
     }
 
     /**
@@ -1000,9 +1095,11 @@ class LayoutEngine
             $this->collectRuns([$element], $parent, $width, $runs, $space);
             $result = $this->breaker->measure($runs);
         } elseif ($element->getTagName() === 'table') {
-            [$cells, , $columnCount] = $this->buildGrid($element, $style);
-            [$minimum] = $this->getColumnLimits($cells, $columnCount, $width, false);
-            $result = [array_sum($minimum), $this->getNaturalWidth($cells, $columnCount, $width)];
+            $grid = $this->buildGrid($element, $style);
+            $unused = self::getUnusedWidth($grid);
+            [$minimum] = $this->getColumnLimits($grid, max(1.0, $width - $unused), false);
+            $narrowest = array_sum($minimum) + $unused;
+            $result = [$narrowest, max($narrowest, $this->getNaturalWidth($grid, $width))];
         } else {
             $result = $this->measure($this->getChildren($element, $style), $style, $width);
             foreach (['margin-left', 'margin-right', 'padding-left', 'padding-right'] as $property) {
