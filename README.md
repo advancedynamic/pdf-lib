@@ -1013,7 +1013,14 @@ $converter->convertFile('document.html')->save('from-file.pdf');
 
 `convertUrl('https://example.com/page.html')` loads a page from the web.
 
-Supported are headings, paragraphs, lists, tables, blockquotes, code blocks, images, links and rules, with inline styles and `<style>` elements for colors, fonts, sizes, margins, padding, backgrounds and borders. Floats, positioning, flexbox, grid and JavaScript are not supported.
+Supported are headings, paragraphs, lists, tables, blockquotes, code blocks, images, links and rules, with inline styles and `<style>` elements for colors, fonts, sizes, margins, padding, backgrounds and borders. `display: table` and its parts and `display: inline-block` work as well. Floats, other positioning, flexbox, grid and JavaScript are not supported; `getWarnings()` names CSS that has no effect.
+
+For documents with several pages:
+
+- `@page { size: A4 landscape; margin: 20mm }` sets the paper and its margins, and replaces those of the converter. Sizes like `80mm 200mm` work too.
+- Elements with `position: fixed` appear on every page, for example as header and footer. Negative offsets place them in the margins.
+- `content: "Page " counter(page) " of " counter(pages)` in `::before` or `::after` shows page numbers inside of such elements.
+- The `<thead>` of a table is repeated on each page on which the table continues.
 
 The converter does not read local files or contact the network unless you allow it:
 

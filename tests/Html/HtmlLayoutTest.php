@@ -260,6 +260,144 @@ final class HtmlLayoutTest extends TestCase
         }
     }
 
+    public function testDisplayTablePlacesCellsNextToEachOther(): void
+    {
+        $cell = static fn(string $text): string => "<div style=\"display: table-cell; width: 25%\">$text</div>";
+        $pdf = self::convert('<div style="display: table; width: 100%"> ' . $cell('A') . "\n" . $cell('B') . $cell('C') . $cell('D') . '</div><p>after</p>');
+        $a = DrawnText::find($pdf, 'A');
+
+        foreach (['B', 'C', 'D'] as $index => $text) {
+            self::assertEqualsWithDelta($a->x + ($index + 1) * 495 / 4, DrawnText::find($pdf, $text)->x, 0.01);
+            self::assertSame($a->y, DrawnText::find($pdf, $text)->y);
+        }
+        self::assertLessThan($a->y - 10, DrawnText::find($pdf, 'after')->y);
+    }
+
+    /**
+     * @param string $expected Texts by line, for "a b|c d"
+     */
+    #[DataProvider('provideStyledTables')]
+    public function testMissingPartsOfAStyledTableAreAdded(string $html, string $expected): void
+    {
+        $lines = [];
+        foreach (DrawnText::read(self::convert("<style>.t { display: table } .r { display: table-row } .c { display: table-cell }</style>$html"))[0] as $text) {
+            $lines[(string) round($text->y, 1)][] = $text->text;
+        }
+
+        self::assertSame($expected, implode('|', array_map(static fn(array $texts): string => implode(' ', $texts), $lines)));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function provideStyledTables(): array
+    {
+        $row = '<div class="r"><div class="c">a</div><div class="c">b</div></div>';
+
+        return [
+            'rows' => ["<div class=\"t\">$row$row</div>", 'a b|a b'],
+            'cells without row' => ['<div class="t"><div class="c">a</div><div class="c">b</div></div>', 'a b'],
+            'cells without table' => ['<div><div class="c">a</div> <div class="c">b</div></div><p>c</p>', 'a b|c'],
+            'rows without table' => ["$row$row", 'a b|a b'],
+            'content without cell' => ['<div class="t"><div class="c">a</div><p>x</p></div>', 'a x'],
+            'text without cell' => ['<div class="t">a</div>', 'a'],
+            'header comes first' => ["<div class=\"t\">$row<div style=\"display: table-header-group\"><div class=\"r\"><div class=\"c\">h</div></div></div></div>", 'h|a b'],
+            'hidden parts' => ['<table><tr style="display: none"><td>x</td></tr><tr><td style="display: none">x</td><td>a</td></tr></table>', 'a'],
+        ];
+    }
+
+    public function testInlineBlocksHaveTheirWidth(): void
+    {
+        $label = static fn(string $text): string => "<span style=\"display: inline-block; width: 100pt\">$text</span>";
+        $pdf = self::convert('<div>' . $label('Date') . 'today</div><div>' . $label('Received from') . 'nobody</div>');
+        $date = DrawnText::find($pdf, 'Date');
+
+        foreach (['today', 'nobody'] as $text) {
+            self::assertEqualsWithDelta($date->x + 100, DrawnText::find($pdf, $text)->x, 0.01);
+        }
+        self::assertSame($date->y, DrawnText::find($pdf, 'today')->y);
+    }
+
+    public function testPaddingOfAnInlineBlockIsOutsideOfItsWidth(): void
+    {
+        $x = static fn(string $style): float => DrawnText::find(
+            self::convert("<p><span style=\"display: inline-block; width: 100pt; $style\">a</span>B</p>"),
+            'B',
+        )->x - 50;
+
+        self::assertEqualsWithDelta(124, $x('padding: 10pt; border: 2pt solid #000'), 0.01);
+        self::assertEqualsWithDelta(100, $x('padding: 10pt; border: 2pt solid #000; box-sizing: border-box'), 0.01);
+        self::assertEqualsWithDelta(108, $x('margin: 0 4pt'), 0.01);
+    }
+
+    public function testInlineBlocksGoToTheNextLineIfTheyDoNotFit(): void
+    {
+        $block = static fn(string $text, int $width): string => "<div style=\"display: inline-block; width: $width%\">$text</div>";
+        $wide = self::convert($block('A', 60) . $block('B', 60));
+        $narrow = self::convert($block('A', 50) . $block('B', 50));
+
+        self::assertSame(DrawnText::find($wide, 'A')->x, DrawnText::find($wide, 'B')->x);
+        self::assertLessThan(DrawnText::find($wide, 'A')->y, DrawnText::find($wide, 'B')->y);
+        self::assertSame(DrawnText::find($narrow, 'A')->y, DrawnText::find($narrow, 'B')->y);
+    }
+
+    public function testVerticalAlignmentOfInlineBlocks(): void
+    {
+        $y = static function (string $align): array {
+            $pdf = self::convert("<div><span style=\"display: inline-block; vertical-align: $align\">1<br>2<br>3</span>text</div>");
+
+            return [DrawnText::find($pdf, 'text')->y, DrawnText::find($pdf, '1')->y, DrawnText::find($pdf, '2')->y, DrawnText::find($pdf, '3')->y];
+        };
+
+        [$text, , , $third] = $y('baseline');
+        self::assertEqualsWithDelta($third, $text, 0.01);
+        [$text, $first] = $y('top');
+        self::assertEqualsWithDelta($first, $text, 0.01);
+        [$text, , $second] = $y('middle');
+        self::assertEqualsWithDelta($second, $text, 2);
+        [$text, , , $third] = $y('bottom');
+        self::assertGreaterThanOrEqual($third - 0.01, $text);
+    }
+
+    public function testInlineBlockHigherThanAPageContinuesOnTheNext(): void
+    {
+        $pdf = self::convert('<p>before</p><div style="display: inline-block; border: 1px solid #000">' . str_repeat('<p>line</p>', 120) . '</div><p>after</p>');
+        $texts = array_merge(...DrawnText::read($pdf));
+
+        self::assertGreaterThan(2, count($pdf->getPages()));
+        self::assertCount(120, array_filter($texts, static fn(DrawnText $text): bool => $text->text === 'line'));
+        self::assertSame('after', end($texts)->text ?? null);
+        self::assertAllOnPage($pdf);
+    }
+
+    public function testInlineBlockStaysOnOnePageIfItFits(): void
+    {
+        $box = '<div style="display: inline-block">' . str_repeat('<p>x</p>', 5) . '</div>';
+        $pages = DrawnText::read(self::convert(str_repeat("<div>$box</div>", 30)));
+
+        foreach ($pages as $page) {
+            self::assertSame(0, count($page) % 5);
+        }
+    }
+
+    public function testNestedInlineBlocksAreFast(): void
+    {
+        $html = 'text';
+        for ($i = 0; $i < 60; $i++) {
+            $html = "<div style=\"display: inline-block; padding: 1px\">$html</div>";
+        }
+
+        self::assertSame(['text'], DrawnText::readStrings(self::convert($html)));
+    }
+
+    public function testHeightOfATableCell(): void
+    {
+        $y = static fn(string $attribute): float => DrawnText::find(self::convert("<table><tr><td $attribute>x</td></tr></table><p>after</p>"), 'after')->y;
+
+        self::assertEqualsWithDelta($y('style="height: 50pt"') - 50, $y('style="height: 100pt"'), 0.01);
+        self::assertEqualsWithDelta($y('style="height: 75pt"'), $y('height="100"'), 0.01);
+    }
+
     public function testLinesOfANarrowTableAreNotBroken(): void
     {
         foreach (['Jumlah yang harus dibayar', 'Rp 1.000.000,00', 'W. A. V. To'] as $text) {
@@ -499,7 +637,7 @@ final class HtmlLayoutTest extends TestCase
             . '<style>p:before{content:"<p>"} p{color:red}</style><p>3 < 4 & 5 > 1</p><!-- open <p>no</p>',
         );
 
-        self::assertSame('one|two|3 < 4 & 5 > 1', DrawnText::readStrings($pdf)[0]);
+        self::assertSame('<p>|one|<p>|two|<p>|3 < 4 & 5 > 1', DrawnText::readStrings($pdf)[0]);
         self::assertStringStartsWith('1.0000 0.0000 0.0', DrawnText::find($pdf, 'one')->color);
     }
 

@@ -24,7 +24,7 @@ final class Css
         $normal = $important = [];
         $css = preg_replace('~/\*.*?\*/~s', '', $css) ?? '';
 
-        foreach (preg_split('/;(?![^(]*\))/', $css) ?: [] as $declaration) {
+        foreach (self::split($css, ';') as $declaration) {
             $parts = explode(':', $declaration, 2);
             if (count($parts) !== 2) {
                 continue;
@@ -43,6 +43,51 @@ final class Css
         }
 
         return [$normal, $important];
+    }
+
+    /**
+     * Split at a character that is not inside of a string or brackets.
+     *
+     * @return list<string>
+     */
+    public static function split(string $css, string $separator): array
+    {
+        $result = [];
+        $start = $position = 0;
+        $length = strlen($css);
+        // Characters that are never closed again. Looking for the end each time would take quadratic time.
+        $open = [];
+
+        while (($position += strcspn($css, $separator . '"\'(', $position)) < $length) {
+            $char = $css[$position];
+            if ($char === $separator) {
+                $result[] = substr($css, $start, $position - $start);
+                $start = ++$position;
+                continue;
+            }
+
+            $end = $position + 1;
+            if ($char === '(') {
+                $end = isset($open[$char]) ? false : strpos($css, ')', $end);
+            } else {
+                while (!isset($open[$char]) && ($css[$end += strcspn($css, $char . '\\', $end)] ?? '') === '\\') {
+                    $end += 2;
+                    if ($end >= $length) {
+                        break;
+                    }
+                }
+                $end = ($css[$end] ?? '') === $char && !isset($open[$char]) ? $end : false;
+            }
+            if ($end === false) {
+                $open[$char] = true;
+                $position++;
+            } else {
+                $position = $end + 1;
+            }
+        }
+        $result[] = substr($css, $start);
+
+        return $result;
     }
 
     /**

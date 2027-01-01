@@ -23,6 +23,11 @@ final class TextLine
     /** Distance from the baseline to the bottom */
     public float $descent = 0.0;
 
+    /** Height of the highest box that is aligned with the top or the bottom of the line */
+    private float $minimumHeight = 0.0;
+
+    private bool $growsUp = false;
+
     public function getHeight(): float
     {
         return $this->ascent + $this->descent;
@@ -33,11 +38,59 @@ final class TextLine
      */
     public function include(TextRun $run): void
     {
+        $box = $run->box;
+        if ($box !== null) {
+            if ($box->align === 'top' || $box->align === 'bottom') {
+                if ($box->height > $this->minimumHeight) {
+                    $this->minimumHeight = $box->height;
+                    $this->growsUp = $box->align === 'bottom';
+                }
+                return;
+            }
+            $ascent = self::getBoxAscent($run, $box);
+            $this->ascent = max($this->ascent, $ascent);
+            $this->descent = max($this->descent, $box->height - $ascent);
+            return;
+        }
+
         $height = $run->fontSize * $run->lineHeight;
         $ascent = ($height - $run->fontSize) / 2 + $run->fontSize * 0.8;
 
         $this->ascent = max($this->ascent, $ascent + $run->rise, $run->height);
         $this->descent = max($this->descent, $height - $ascent - $run->rise);
+    }
+
+    /**
+     * Make room for boxes whose place depends on the height of everything else.
+     */
+    public function finish(): void
+    {
+        $missing = $this->minimumHeight - $this->getHeight();
+        if ($missing > 0) {
+            if ($this->growsUp) {
+                $this->ascent += $missing;
+            } else {
+                $this->descent += $missing;
+            }
+        }
+    }
+
+    /**
+     * Get the distance from the top of the line to the top of a box in it.
+     */
+    public function getBoxTop(TextRun $run, InlineBox $box): float
+    {
+        return match ($box->align) {
+            'top' => 0.0,
+            'bottom' => $this->getHeight() - $box->height,
+            default => $this->ascent - self::getBoxAscent($run, $box),
+        };
+    }
+
+    private static function getBoxAscent(TextRun $run, InlineBox $box): float
+    {
+        // The middle of text is half the height of an "x" above the baseline.
+        return $box->align === 'middle' ? $box->height / 2 + $run->fontSize * 0.25 : $box->ascent + $run->rise;
     }
 
     /**

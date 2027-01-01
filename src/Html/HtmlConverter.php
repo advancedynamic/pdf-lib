@@ -137,7 +137,7 @@ class HtmlConverter
     }
 
     /**
-     * Get messages about images and characters that are missing in the last document.
+     * Get messages about missing images and characters, and about CSS without effect, in the last document.
      *
      * @return list<string>
      */
@@ -152,13 +152,9 @@ class HtmlConverter
         $elements = $parser->parse();
         $images = new ImageLoader($imageDirectory, $baseUrl, $this->allowRemoteImages ? $this->fetcher : null);
 
-        $layoutEngine = new LayoutEngine(
-            $this->pageSize,
-            $this->marginTop,
-            $this->marginRight,
-            $this->marginBottom,
-            $this->marginLeft,
-        );
+        $this->warnings = $parser->getWarnings();
+        [$pageSize, $margins] = $this->getPageLayout($parser->getPageStyles());
+        $layoutEngine = new LayoutEngine($pageSize, ...$margins);
         $layoutEngine->setDefaultFont($this->defaultFontFamily, $this->defaultFontSize)
             ->setDefaultStyles($this->enableLinks ? $this->defaultStyles : array_diff_key($this->defaultStyles, ['a' => true]))
             ->setRootStyles($parser->getRootStyles())
@@ -168,11 +164,100 @@ class HtmlConverter
 
         $pages = $layoutEngine->layout($elements);
         $this->warnings = [
+            ...$this->warnings,
+            ...$layoutEngine->getWarnings(),
             ...$images->getWarnings(),
             ...FontResolver::describeMissing($layoutEngine->getMissingCharacters()),
         ];
 
-        return (new LayoutRenderer($this->fonts, $this->enableLinks, $baseUrl))->render($pages, $this->pageSize);
+        return (new LayoutRenderer($this->fonts, $this->enableLinks, $baseUrl))->render($pages, $pageSize);
+    }
+
+    /**
+     * Get the page size and margins. Those of "@page" replace the ones of the converter.
+     *
+     * @param array<string, string> $css
+     * @return array{PageSize, array{float, float, float, float}}
+     */
+    private function getPageLayout(array $css): array
+    {
+        $pageSize = $this->pageSize;
+        if (isset($css['size'])) {
+            $pageSize = self::parsePageSize($css['size'], $pageSize);
+            if ($pageSize === null) {
+                $pageSize = $this->pageSize;
+                $this->warnings[] = 'CSS without effect: @page size: ' . mb_strimwidth(mb_scrub($css['size'], 'UTF-8'), 0, 40);
+            }
+        }
+
+        $width = $pageSize->getWidth();
+        $height = $pageSize->getHeight();
+        $get = fn(string $side, float $default, float $percentOf): float => isset($css["margin-$side"])
+            ? max(0.0, Css::length($css["margin-$side"], $this->defaultFontSize, $this->defaultFontSize, $percentOf) ?? $default)
+            : $default;
+        $margins = [
+            $get('top', $this->marginTop, $height),
+            $get('right', $this->marginRight, $width),
+            $get('bottom', $this->marginBottom, $height),
+            $get('left', $this->marginLeft, $width),
+        ];
+
+        // The document must not be able to leave no space, for example with a tiny page.
+        if ($css !== [] && ($width - $margins[1] - $margins[3] < 36 || $height - $margins[0] - $margins[2] < 36)) {
+            $this->warnings[] = 'The margins of the page are too large, smaller ones are used';
+            $margins = [
+                min($margins[0], $height / 10),
+                min($margins[1], $width / 10),
+                min($margins[2], $height / 10),
+                min($margins[3], $width / 10),
+            ];
+        }
+
+        return [$pageSize, $margins];
+    }
+
+    private static function parsePageSize(string $value, PageSize $default): ?PageSize
+    {
+        $size = null;
+        $lengths = [];
+        $orientation = '';
+        foreach (preg_split('/\s+/', strtolower(trim($value))) ?: [] as $word) {
+            $length = Css::length($word, 12.0, 12.0);
+            if ($word === 'landscape' || $word === 'portrait') {
+                $orientation = $word;
+            } elseif ($length !== null) {
+                $lengths[] = $length;
+            } elseif ($word !== 'auto') {
+                $size = match ($word) {
+                    'a3' => PageSize::a3(),
+                    'a4' => PageSize::a4(),
+                    'a5' => PageSize::a5(),
+                    'a6' => PageSize::fromMm(105, 148, 'A6'),
+                    'b4' => PageSize::fromMm(250, 353, 'B4'),
+                    'b5' => PageSize::fromMm(176, 250, 'B5'),
+                    'letter' => PageSize::letter(),
+                    'legal' => PageSize::legal(),
+                    'ledger', 'tabloid' => PageSize::tabloid(),
+                    default => null,
+                };
+                if ($size === null) {
+                    return null;
+                }
+            }
+        }
+        if ($lengths !== []) {
+            if (count($lengths) > 2 || min($lengths) < 48) {
+                return null;
+            }
+            $size = PageSize::create($lengths[0], $lengths[1] ?? $lengths[0]);
+        }
+        $size ??= $default;
+
+        return match ($orientation) {
+            'landscape' => $size->landscape(),
+            'portrait' => $size->portrait(),
+            default => $size,
+        };
     }
 
     /**

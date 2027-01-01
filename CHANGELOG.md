@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-01
+
+### Added
+- HTML: `display: table`, `table-row`, `table-cell` and the other table values, also if parts of the table are missing.
+- HTML: `display: inline-block` with width, padding, borders and `vertical-align`.
+- HTML: the height of table cells, from styles and the `height` attribute.
+- HTML: `@page` with `size` and `margin`, including landscape and custom sizes.
+- HTML: `position: fixed` shows an element on every page, for headers, footers and watermarks.
+- HTML: `::before` and `::after` with text, `attr()`, and in fixed elements `counter(page)` and `counter(pages)`.
+- HTML: `:first-child`, `:last-child`, `:only-child`, `:nth-child()`, `:nth-last-child()` and the same for `of-type`.
+- HTML: the `<thead>` of a table is repeated on each page on which the table continues.
+
+### Changed
+- `HtmlConverter::getWarnings()` also names CSS that has no effect.
+- HTML: `@page` replaces the page size and margins of the converter, and the margin and padding of `body` are used.
+
+### Fixed
+- HTML table rows and cells with `display: none` are not shown.
+- HTML: a height in percent was taken from the width.
+
 ## [0.9.2] - 2027-01-01
 
 ### Changed
