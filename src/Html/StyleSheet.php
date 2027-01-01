@@ -10,16 +10,20 @@ use DOMElement;
  * Rules from style elements.
  *
  * Supported are type, class, ID and universal selectors, ":nth-child()" and the
- * like, "::before" and "::after", combined with the descendant and child
- * combinators. Rules with other selectors are ignored, so are all at-rules
- * except "@page" and "@media" for print or all media.
+ * like, ":not()", "::before" and "::after", combined with the descendant and
+ * child combinators. Rules with other selectors are ignored, so are all at-rules
+ * except "@page" and "@media" for the media type of the document.
  *
  * @internal
  *
  * A position is: counted from the end, only the same type, and a and b of "an+b".
  *
  * @phpstan-type Position array{bool, bool, int, int}
- * @phpstan-type Compound array{string, ?string, list<string>, list<string>, list<Position>}
+ * @phpstan-type Simple array{?string, list<string>, list<string>, list<Position>}
+ *
+ * A compound also has the combinator on its right and what ":not()" excludes.
+ *
+ * @phpstan-type Compound array{string, ?string, list<string>, list<string>, list<Position>, list<Simple>}
  */
 final class StyleSheet
 {
@@ -47,7 +51,10 @@ final class StyleSheet
     /** @var \SplObjectStorage<DOMElement, array{int, int, int, int}> Place among the siblings and those of the same type, from both ends */
     private \SplObjectStorage $positions;
 
-    public function __construct()
+    /**
+     * @param string $media Media type, for example "print" or "screen"
+     */
+    public function __construct(private readonly string $media = 'print')
     {
         $this->positions = new \SplObjectStorage();
     }
@@ -77,9 +84,14 @@ final class StyleSheet
 
     /**
      * Add the rules of a style sheet.
+     *
+     * @param string $media Media queries of the whole style sheet
      */
-    public function add(string $css): void
+    public function add(string $css, string $media = ''): void
     {
+        if (trim($media) !== '' && !$this->appliesTo($media)) {
+            return;
+        }
         $css = preg_replace('~/\*.*?(?:\*/|$)|<!--|-->~s', '', $css) ?? '';
         $this->parse($css);
     }
@@ -146,7 +158,7 @@ final class StyleSheet
 
             if (!str_starts_with($prelude, '@')) {
                 $this->addRule($prelude, $body);
-            } elseif ($depth < 3 && preg_match('/^@media\b(?!.*\bnot\b).*\b(?:print|all)\b/is', $prelude) === 1) {
+            } elseif ($depth < 3 && preg_match('/^@media\b(.*)$/isD', $prelude, $match) === 1 && $this->appliesTo($match[1])) {
                 $this->parse($body, $depth + 1);
             } elseif (preg_match('/^@page$/i', $prelude) === 1) {
                 // Boxes in the margins are at-rules inside of the rule.
@@ -161,6 +173,27 @@ final class StyleSheet
         }
     }
 
+    /**
+     * Check media queries. Conditions such as "(max-width: 600px)" are not evaluated: they are
+     * taken as met for print, where they have little use, and as not met for other media.
+     */
+    private function appliesTo(string $queries): bool
+    {
+        if (preg_match('/\bnot\b/i', $queries) === 1) {
+            return false;
+        }
+        if ($this->media === 'print') {
+            return preg_match('/\b(?:print|all)\b/i', $queries) === 1;
+        }
+        foreach (explode(',', $queries) as $query) {
+            if (preg_match('/^\s*(?:only\s+)?([a-z]+)\s*$/iD', $query, $match) === 1 && in_array(strtolower($match[1]), ['all', $this->media], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private function ignore(string $name): void
     {
         if (count($this->ignored) < 10) {
@@ -172,7 +205,7 @@ final class StyleSheet
     {
         [$normal, $important] = Css::parseDeclarations($body);
 
-        foreach (Css::split($selectors, ',') as $selector) {
+        foreach (self::splitSelectors($selectors) as $selector) {
             if (strlen($selector) > self::MAX_SELECTOR_BYTES) {
                 $this->ignore(substr($selector, 0, 100));
                 continue;
@@ -197,8 +230,11 @@ final class StyleSheet
             }
 
             $specificity = 0;
-            foreach ($parts as [, $tag, $ids, $classes, $positions]) {
-                $specificity += count($ids) * 1_000_000 + (count($classes) + count($positions)) * 1000 + ($tag !== null ? 1 : 0);
+            foreach ($parts as [, $tag, $ids, $classes, $positions, $excluded]) {
+                $specificity += self::getSpecificity([$tag, $ids, $classes, $positions]);
+                foreach ($excluded as $simple) {
+                    $specificity += self::getSpecificity($simple);
+                }
             }
 
             [, $tag, $ids, $classes] = $parts[0];
@@ -212,16 +248,79 @@ final class StyleSheet
     }
 
     /**
+     * @param Simple $simple
+     */
+    private static function getSpecificity(array $simple): int
+    {
+        [$tag, $ids, $classes, $positions] = $simple;
+
+        return count($ids) * 1_000_000 + (count($classes) + count($positions)) * 1000 + ($tag !== null ? 1 : 0);
+    }
+
+    /**
+     * Split at commas, but not at those inside of ":not()".
+     *
+     * @return list<string>
+     */
+    private static function splitSelectors(string $selectors): array
+    {
+        if (stripos($selectors, ':not(') === false) {
+            return Css::split($selectors, ',');
+        }
+
+        $result = [];
+        $start = $position = $depth = 0;
+        $length = strlen($selectors);
+        for (; ($position += strcspn($selectors, '(),', $position)) < $length; $position++) {
+            if ($selectors[$position] === '(') {
+                $depth++;
+            } elseif ($selectors[$position] === ')') {
+                $depth = max(0, $depth - 1);
+            } elseif ($depth === 0) {
+                $result[] = substr($selectors, $start, $position - $start);
+                $start = $position + 1;
+            }
+        }
+        $result[] = substr($selectors, $start);
+
+        return $result;
+    }
+
+    /**
+     * Parse the selectors in ":not()". They can not contain combinators or another ":not()".
+     *
+     * @return list<Simple>|null
+     */
+    private static function parseExcluded(string $selectors): ?array
+    {
+        $result = [];
+        foreach (explode(',', $selectors) as $selector) {
+            // Nothing in a PDF is pointed at, so these exclude nothing.
+            if (preg_match('/^:(?:hover|focus|active|visited|focus-\w+)$/iD', $selector) === 1) {
+                continue;
+            }
+            $parts = stripos($selector, ':not(') === false ? self::parseSelector($selector) : null;
+            if ($parts === null || count($parts) !== 1) {
+                return null;
+            }
+            [, $tag, $ids, $classes, $positions] = $parts[0];
+            $result[] = [$tag, $ids, $classes, $positions];
+        }
+
+        return $result;
+    }
+
+    /**
      * Parse a selector, last compound first.
      *
-     * @return list<Compound>|null Combinator on the right, type, IDs and classes
+     * @return list<Compound>|null
      */
     private static function parseSelector(string $selector): ?array
     {
         // Spaces inside of brackets do not separate anything.
         $selector = preg_replace_callback(
-            '/\([^)]*\)/',
-            static fn(array $match): string => preg_replace('/\s+/', '', $match[0]) ?? '',
+            '/\((?:[^()]++|(?R))*+\)/',
+            static fn(array $match): string => preg_replace('/\s*([-+,()])\s*/', '$1', $match[0]) ?? '',
             str_ireplace(':root', 'html', $selector),
         ) ?? '';
         $selector = trim(preg_replace('/\s*>\s*/', ' > ', $selector) ?? '');
@@ -232,6 +331,21 @@ final class StyleSheet
             if ($compound === '>') {
                 $combinator = '>';
                 continue;
+            }
+            $excluded = [];
+            $isValid = true;
+            $compound = preg_replace_callback('/:not\(((?:[^()]++|\([^()]*\))++)\)/i', static function (array $match) use (&$excluded, &$isValid): string {
+                $selectors = self::parseExcluded($match[1]);
+                $isValid = $isValid && $selectors !== null;
+                array_push($excluded, ...$selectors ?? []);
+
+                return '';
+            }, $compound, -1, $count) ?? '';
+            if (!$isValid) {
+                return null;
+            }
+            if ($count > 0 && $compound === '') {
+                $compound = '*';
             }
             if (preg_match('/^(\*|[a-z][\w-]*)?((?:[.#][\w\x80-\xFF-]+|:[a-z-]+(?:\([^()]*\))?)*)$/iD', $compound, $match) !== 1 || $match[0] === '') {
                 return null;
@@ -254,7 +368,7 @@ final class StyleSheet
             }
 
             $tag = in_array($match[1], ['', '*'], true) ? null : strtolower($match[1]);
-            $parts[] = [$combinator, $tag, $ids, $classes, $positions];
+            $parts[] = [$combinator, $tag, $ids, $classes, $positions, $excluded];
             $combinator = ' ';
         }
 
@@ -360,11 +474,29 @@ final class StyleSheet
      */
     private function matchesCompound(array $part, DOMElement $element): bool
     {
+        [, $tag, $ids, $classes, $positions, $excluded] = $part;
+        if (!$this->matchesSimple([$tag, $ids, $classes, $positions], $element)) {
+            return false;
+        }
+        foreach ($excluded as $simple) {
+            if ($this->matchesSimple($simple, $element)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param Simple $simple
+     */
+    private function matchesSimple(array $simple, DOMElement $element): bool
+    {
         if (++$this->comparisons > self::MAX_COMPARISONS) {
             throw new ConversionException('The style sheets are too complex');
         }
 
-        [, $tag, $ids, $classes, $positions] = $part;
+        [$tag, $ids, $classes, $positions] = $simple;
         if ($tag !== null && strtolower($element->tagName) !== $tag) {
             return false;
         }

@@ -37,6 +37,9 @@ class LayoutElement
 
     private float $opacity = 1.0;
 
+    /** Opacity of the color that was set last. An element is drawn with one color only. */
+    private float $colorOpacity = 1.0;
+
     /** @var array{float, float, float, float, float, float}|null */
     private ?array $transform = null;
 
@@ -310,15 +313,11 @@ class LayoutElement
     /**
      * Set color.
      *
-     * @param array{float, float, float}|string $color RGB array or hex string
+     * @param array{0: float, 1: float, 2: float, 3?: float}|string $color RGB array, also with an opacity, or hex string
      */
     public function setColor(array|string $color): self
     {
-        if (is_string($color)) {
-            $this->color = $this->parseColor($color);
-        } else {
-            $this->color = $color;
-        }
+        $this->color = $this->useColor($color);
 
         return $this;
     }
@@ -336,15 +335,11 @@ class LayoutElement
     /**
      * Set background color.
      *
-     * @param array{float, float, float}|string $color
+     * @param array{0: float, 1: float, 2: float, 3?: float}|string $color
      */
     public function setBackgroundColor(array|string $color): self
     {
-        if (is_string($color)) {
-            $this->backgroundColor = $this->parseColor($color);
-        } else {
-            $this->backgroundColor = $color;
-        }
+        $this->backgroundColor = $this->useColor($color);
 
         return $this;
     }
@@ -362,15 +357,11 @@ class LayoutElement
     /**
      * Set border color.
      *
-     * @param array{float, float, float}|string $color
+     * @param array{0: float, 1: float, 2: float, 3?: float}|string $color
      */
     public function setBorderColor(array|string $color): self
     {
-        if (is_string($color)) {
-            $this->borderColor = $this->parseColor($color);
-        } else {
-            $this->borderColor = $color;
-        }
+        $this->borderColor = $this->useColor($color);
 
         return $this;
     }
@@ -445,7 +436,7 @@ class LayoutElement
      */
     public function getOpacity(): float
     {
-        return $this->opacity;
+        return $this->opacity * $this->colorOpacity;
     }
 
     /**
@@ -461,12 +452,18 @@ class LayoutElement
     }
 
     /**
-     * Parse a color string to RGB array. Unknown colors are black.
+     * Keep the opacity of a color. Unknown colors are black.
      *
+     * @param array{0: float, 1: float, 2: float, 3?: float}|string $color
      * @return array{float, float, float}
      */
-    private function parseColor(string $color): array
+    private function useColor(array|string $color): array
     {
-        return CssColor::parse($color) ?? [0.0, 0.0, 0.0];
+        if (is_string($color)) {
+            $color = CssColor::parse($color) ?? [0.0, 0.0, 0.0];
+        }
+        $this->colorOpacity = $color[3] ?? 1.0;
+
+        return [$color[0], $color[1], $color[2]];
     }
 }

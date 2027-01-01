@@ -368,4 +368,125 @@ final class HtmlPageTest extends TestCase
     {
         return HtmlConverter::create()->convert($html);
     }
+
+    #[DataProvider('provideMediaRules')]
+    public function testMediaType(string $media, string $html, bool $applies): void
+    {
+        $pdf = HtmlConverter::create()->setMediaType($media)->convert($html . '<p>x</p>');
+
+        self::assertSame($applies ? '1.0000 0.0000 0.0000' : '0.0000 0.0000 0.0000', DrawnText::read($pdf)[0][0]->color);
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function provideMediaRules(): array
+    {
+        $style = static fn(string $query): string => "<style>@media $query{p{color:red}}</style>";
+
+        return [
+            'print' => ['print', $style('print'), true],
+            'print with a condition' => ['print', $style('print and (min-width: 1cm)'), true],
+            'screen in print' => ['print', $style('screen'), false],
+            'screen' => ['screen', $style('only screen'), true],
+            'print in screen' => ['screen', $style('print'), false],
+            'all in screen' => ['screen', $style('all'), true],
+            'list' => ['screen', $style('print, screen'), true],
+            'small screens' => ['screen', $style('screen and (max-width: 600px)'), false],
+            'not' => ['screen', $style('not screen'), false],
+            'attribute' => ['screen', '<style media="print">p{color:red}</style>', false],
+            'attribute with the type' => ['print', '<style media="print">p{color:red}</style>', true],
+            'attribute for all' => ['print', '<style media="all">p{color:red}</style>', true],
+            'empty attribute' => ['print', '<style media="">p{color:red}</style>', true],
+        ];
+    }
+
+    public function testMediaTypeHasToBeAWord(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        HtmlConverter::create()->setMediaType('not print');
+    }
+
+    #[DataProvider('provideNotSelectors')]
+    public function testNotSelector(string $selector, string $expected): void
+    {
+        $html = "<style>$selector{color:red}</style>"
+            . '<table class="t"><tr><td>a</td><td class="x">b</td><td class="y z">c</td><td id="i">d</td></tr></table>';
+        $converter = new HtmlConverter();
+        $red = array_filter(DrawnText::read($converter->convert($html))[0], static fn(DrawnText $text): bool => $text->color === '1.0000 0.0000 0.0000');
+
+        self::assertSame($expected, implode('', array_map(static fn(DrawnText $text): string => $text->text, $red)));
+        self::assertSame([], $converter->getWarnings());
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function provideNotSelectors(): array
+    {
+        return [
+            'position' => ['td:not(:first-child)', 'bcd'],
+            'class' => ['td:not(.x)', 'acd'],
+            'two classes' => ['td:not(.y.z)', 'abd'],
+            'list' => ['td:not( .x , :nth-child( 2n + 3 ), #i )', 'a'],
+            'twice' => ['td:not(.x):not(#i)', 'ac'],
+            'without a type' => ['tr > :not(td)', ''],
+            'with more selectors' => ['td:not(:nth-child(2), .y), #i', 'ad'],
+            'on a parent' => ['table:not(.u) td', 'abcd'],
+            'pointer' => ['td:not(:hover)', 'abcd'],
+        ];
+    }
+
+    public function testNotSelectorHasTheSpecificityOfItsContent(): void
+    {
+        $pdf = (new HtmlConverter())->convert('<style>p:not(#a){color:red} p.b{color:blue}</style><p class="b">x</p>');
+
+        self::assertSame('1.0000 0.0000 0.0000', DrawnText::read($pdf)[0][0]->color);
+    }
+
+    #[DataProvider('provideUnsupportedNotSelectors')]
+    public function testOtherNotSelectorsAreIgnored(string $selector): void
+    {
+        $converter = new HtmlConverter();
+        $pdf = $converter->convert("<style>$selector{color:red}</style><p>x</p>");
+
+        self::assertSame('0.0000 0.0000 0.0000', DrawnText::read($pdf)[0][0]->color);
+        self::assertCount(1, $converter->getWarnings());
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function provideUnsupportedNotSelectors(): array
+    {
+        return [
+            'combinator' => ['p:not(div p)'],
+            'child' => ['p:not(div > b)'],
+            'nested' => ['p:not(:not(b))'],
+            'attribute' => ['p:not([title])'],
+            'empty' => ['p:not()'],
+            'open' => ['p:not(.a'],
+            'many brackets' => ['p:not' . str_repeat('(', 1900)],
+        ];
+    }
+
+    public function testALongWordLeavesOtherColumnsWhole(): void
+    {
+        $pdf = (new HtmlConverter())->convert('<table style="width:200pt"><tr><td>Account</td><td>Description</td><td>'
+            . str_repeat('W', 40) . '</td></tr></table>');
+        $texts = array_map(static fn(DrawnText $text): string => $text->text, DrawnText::read($pdf)[0]);
+
+        self::assertContains('Account', $texts);
+        self::assertContains('Description', $texts);
+        self::assertSame(40, substr_count(implode('', $texts), 'W'));
+    }
+
+    public function testColumnsThatAllNeedMoreAreEquallyWide(): void
+    {
+        $word = str_repeat('W', 40);
+        $pdf = (new HtmlConverter())->convert("<table style=\"width:200pt\"><tr><td>$word</td><td>$word$word</td></tr></table>");
+        $lengths = array_map(static fn(DrawnText $text): int => strlen($text->text), DrawnText::read($pdf)[0]);
+
+        self::assertCount(1, array_unique([$lengths[0], $lengths[count($lengths) - 2]]));
+    }
 }

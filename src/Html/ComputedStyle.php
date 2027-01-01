@@ -24,10 +24,10 @@ final class ComputedStyle
     public bool $underline = false;
     public bool $strike = false;
 
-    /** @var array{float, float, float} */
+    /** @var array{0: float, 1: float, 2: float, 3?: float} */
     public array $color = [0.0, 0.0, 0.0];
 
-    /** @var array{float, float, float}|null Background of inline text, not of the block */
+    /** @var array{0: float, 1: float, 2: float, 3?: float}|null Background of inline text, not of the block */
     public ?array $background = null;
 
     public string $align = 'left';

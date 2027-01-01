@@ -18,9 +18,12 @@ final class BoxDecoration
     /** @var array{float, float, float, float, float, float}|null Transformation around the upper left corner */
     public ?array $transform = null;
 
+    /** @var array<string, float> Width of the borders that the box next to this one draws, by side */
+    public array $shared = [];
+
     /**
-     * @param array{float, float, float}|null $background
-     * @param array<string, array{float, array{float, float, float}}> $borders Width and color by side
+     * @param array{0: float, 1: float, 2: float, 3?: float}|null $background
+     * @param array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}> $borders Width and color by side
      * @param list<array{float, bool}> $radii Radius of the corners from the upper left, clockwise, and whether it is a part of the size
      */
     public function __construct(

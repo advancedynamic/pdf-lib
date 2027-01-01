@@ -735,9 +735,9 @@ final class PptxReader
             }
             $value = $node->getAttribute('val');
             $color = match ($node->localName) {
-                'srgbClr' => CssColor::parse('#' . $value),
-                'sysClr' => CssColor::parse('#' . $node->getAttribute('lastClr')),
-                'prstClr' => CssColor::parse(str_replace(['dk', 'lt', 'med'], ['dark', 'light', 'medium'], $value)),
+                'srgbClr' => CssColor::parseOpaque('#' . $value),
+                'sysClr' => CssColor::parseOpaque('#' . $node->getAttribute('lastClr')),
+                'prstClr' => CssColor::parseOpaque(str_replace(['dk', 'lt', 'med'], ['dark', 'light', 'medium'], $value)),
                 'schemeClr' => $this->getThemeColor($value),
                 default => null,
             };
