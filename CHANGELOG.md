@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-01
+
 ### Added
 - HTML: `:not()` with one or more simple selectors.
 - `HtmlConverter::setMediaType()` for `@media` rules, for example `screen` for templates written for dompdf.
