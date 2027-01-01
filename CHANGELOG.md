@@ -4,8 +4,13 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.9.1] - 2027-01-01
+
 ### Changed
 - `SignatureVerifier` reports filled form fields as `form-fields` in `laterChanges`; before, they were `other`.
+- phpseclib 4 can be used as well as phpseclib 3.
+- HTML tables have no borders and no background unless the document asks for them, with the `border` attribute or with styles. Cells have a padding of 1 pixel instead of 5 points, header cells are centered, and content is placed in the vertical middle. To get the old look, add `td, th { border: 1pt solid #000; padding: 5pt; vertical-align: top } th { background: #eee; text-align: left }`.
+- HTML tables without a width are as wide as their content instead of the whole page. Use `width: 100%` for the old behavior.
 
 ### Fixed
 - A document that was certified with form filling allowed stays valid when its form is filled. This includes forms that were filled and saved in Adobe Acrobat Reader, which also updates the dates and the metadata. Read-only fields, fields locked by the certification, and fields filled after an ordinary signature still make it invalid.

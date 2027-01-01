@@ -451,13 +451,11 @@ class HtmlConverter
             ],
             'th' => [
                 'font-weight' => 'bold',
-                'padding' => '5pt',
-                'border' => '1pt solid #000000',
-                'background-color' => '#eeeeee',
+                'padding' => '1px',
+                'text-align' => 'center',
             ],
             'td' => [
-                'padding' => '5pt',
-                'border' => '1pt solid #000000',
+                'padding' => '1px',
             ],
             'a' => [
                 'color' => '#0000ff',

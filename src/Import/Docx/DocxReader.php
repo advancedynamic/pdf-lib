@@ -438,7 +438,7 @@ final class DocxReader
 
     private function readTable(DOMElement $node): HtmlElement
     {
-        $table = new HtmlElement('table');
+        $table = (new HtmlElement('table'))->setStyle('width', '100%');
         $tableProperties = self::child($node, 'tblPr');
         $widths = [];
         $grid = self::child($node, 'tblGrid');
