@@ -4,6 +4,22 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+- HTML: `float` and `clear`. Lines, tables and blocks with `overflow: hidden` are placed next to the floats.
+- HTML: `position: absolute`, relative to the nearest positioned block or to the page.
+- HTML: dashed and dotted borders. `getWarnings()` names other styles, which are drawn as solid lines.
+- HTML: `white-space: nowrap`. Text that is wider than its box is still broken instead of cut off.
+- HTML: `max-height` of images and `min-width` of inline blocks and floats.
+
+### Changed
+- HTML: the margin and padding of `<body>` are on every page, not only at the start of the document. The bottom padding of other blocks is kept free at the end of each page on which they continue. Documents can have more pages than before.
+
+### Fixed
+- HTML: a `<br>` with `display: table-cell` or similar inside an inline element used all memory. Update if you convert HTML from others.
+- HTML: an image with `display: table-cell` or similar showed its address as text.
+- HTML: an element with `position: fixed` and `display: table-cell` or similar was a part of the text instead of being on each page.
+- HTML: a rotated watermark with `left: 50%` and `white-space: nowrap` was broken into two lines.
+
 ## [0.12.0] - 2027-01-01
 
 ### Added

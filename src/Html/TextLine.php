@@ -23,6 +23,15 @@ final class TextLine
     /** Distance from the baseline to the bottom */
     public float $descent = 0.0;
 
+    /** Distance from the left, if there are floats */
+    public float $shift = 0.0;
+
+    /** Width that is available for the line, null if it is the whole width */
+    public ?float $room = null;
+
+    /** Free space above the line */
+    public float $gap = 0.0;
+
     /** Height of the highest box that is aligned with the top or the bottom of the line */
     private float $minimumHeight = 0.0;
 

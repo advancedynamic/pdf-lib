@@ -30,9 +30,21 @@ final class Canvas
      * Headers of tables, to repeat on the following pages: marks around the
      * content, top, bottom, and the end of the table.
      *
-     * @var list<array{array{int, int, int, int}, array{int, int, int, int}, float, float, float}>
+     * @var list<array{array{int, int, int, int, int}, array{int, int, int, int, int}, float, float, float}>
      */
     private array $headers = [];
+
+    /**
+     * Boxes over the content that take no space: elements, top, the place that
+     * decides about the page, whether the top is the distance from the top of
+     * that page, and the order.
+     *
+     * @var list<array{list<LayoutElement>, float, float, bool, int}>
+     */
+    private array $layers = [];
+
+    /** @var list<array{float, float, float}> Top and bottom of blocks, with the space they need at the end of each page */
+    private array $spaces = [];
 
     /** @var list<float> Positions of forced page breaks */
     private array $breaks = [];
@@ -54,10 +66,35 @@ final class Canvas
     }
 
     /**
+     * Add a box over or behind the content.
+     *
+     * @param self $content Must not be used afterwards
+     * @param float $place Height that is on the page on which the box is drawn
+     * @param bool $isOnPage Whether $y is the distance from the top of that page
+     * @param int $order Higher ones cover lower ones, and negative ones are behind the content
+     */
+    public function addLayer(self $content, float $x, float $y, float $place, bool $isOnPage = false, int $order = 0): void
+    {
+        $elements = [];
+        foreach ($content->getElements($x, 0.0) as $element) {
+            $elements[] = $element->setY(-$element->getY());
+        }
+        $this->layers[] = [$elements, $y, $place, $isOnPage, $order];
+    }
+
+    /**
+     * Keep space free at the end of each page on which a block continues.
+     */
+    public function reserve(float $top, float $bottom, float $space): void
+    {
+        $this->spaces[] = [$top, $bottom, $space];
+    }
+
+    /**
      * Make the content between two marks transparent, or transform it.
      *
-     * @param array{int, int, int, int} $from
-     * @param array{int, int, int, int} $to
+     * @param array{int, int, int, int, int} $from
+     * @param array{int, int, int, int, int} $to
      * @param array{float, float, float, float, float, float}|null $matrix
      * @param float $x Point that stays in place
      * @param float $y Point that stays in place
@@ -67,6 +104,11 @@ final class Canvas
         for ($i = $from[0]; $i < $to[0]; $i++) {
             foreach ($this->atoms[$i][2] as $element) {
                 $element->addEffect($opacity, $matrix, $x - $element->getX(), $element->getY() - $y);
+            }
+        }
+        for ($i = $from[4]; $i < $to[4]; $i++) {
+            foreach ($this->layers[$i][0] as $element) {
+                $element->addEffect($opacity, $matrix, $x - $element->getX(), $this->layers[$i][1] + $element->getY() - $y);
             }
         }
         for ($i = $from[1]; $i < $to[1]; $i++) {
@@ -83,10 +125,10 @@ final class Canvas
      */
     public function merge(self $other, float $x, float $y): void
     {
-        $other->shift([0, 0, 0, 0], $other->mark(), $y);
+        $other->shift([0, 0, 0, 0, 0], $other->mark(), $y);
         $mark = $this->mark();
         $move = static fn(array $position): array => [
-            $position[0] + $mark[0], $position[1] + $mark[1], $position[2] + $mark[2], $position[3] + $mark[3],
+            $position[0] + $mark[0], $position[1] + $mark[1], $position[2] + $mark[2], $position[3] + $mark[3], $position[4] + $mark[4],
         ];
         foreach ($other->headers as [$from, $to, $top, $bottom, $end]) {
             $this->headers[] = [$move($from), $move($to), $top, $bottom, $end];
@@ -102,6 +144,12 @@ final class Canvas
             $this->decorations[] = $decoration;
         }
         array_push($this->keeps, ...$other->keeps);
+        foreach ($other->layers as $layer) {
+            foreach ($layer[0] as $element) {
+                $element->setX($element->getX() + $x);
+            }
+            $this->layers[] = $layer;
+        }
     }
 
     public function keepTogether(float $top, float $bottom): void
@@ -112,8 +160,8 @@ final class Canvas
     /**
      * Repeat the content between two marks on each page on which a table continues.
      *
-     * @param array{int, int, int, int} $from
-     * @param array{int, int, int, int} $to
+     * @param array{int, int, int, int, int} $from
+     * @param array{int, int, int, int, int} $to
      * @param float $end End of the last row of the table
      */
     public function repeatHeader(array $from, array $to, float $top, float $bottom, float $end): void
@@ -129,18 +177,18 @@ final class Canvas
     /**
      * Get the current end of the content, for shift().
      *
-     * @return array{int, int, int, int}
+     * @return array{int, int, int, int, int}
      */
     public function mark(): array
     {
-        return [count($this->atoms), count($this->decorations), count($this->keeps), count($this->headers)];
+        return [count($this->atoms), count($this->decorations), count($this->keeps), count($this->headers), count($this->layers)];
     }
 
     /**
      * Move the content between two marks down.
      *
-     * @param array{int, int, int, int} $from
-     * @param array{int, int, int, int} $to
+     * @param array{int, int, int, int, int} $from
+     * @param array{int, int, int, int, int} $to
      */
     public function shift(array $from, array $to, float $distance): void
     {
@@ -163,6 +211,10 @@ final class Canvas
             $this->headers[$i][2] += $distance;
             $this->headers[$i][3] += $distance;
             $this->headers[$i][4] += $distance;
+        }
+        for ($i = $from[4]; $i < $to[4]; $i++) {
+            $this->layers[$i][1] += $distance;
+            $this->layers[$i][2] += $distance;
         }
     }
 
@@ -187,8 +239,32 @@ final class Canvas
                 $page->addElement($element->setX($left + $element->getX())->setY($top - $element->getY()));
             }
         }
+        self::drawLayers($page, $this->layers, $left, $top, $top);
 
         return $page->getElements();
+    }
+
+    /**
+     * @param list<array{list<LayoutElement>, float, float, bool, int}> $layers
+     * @param float $top PDF coordinate of the upper end of the content
+     * @param float $pageTop PDF coordinate of the upper end of the page
+     */
+    private static function drawLayers(LayoutPage $page, array $layers, float $left, float $top, float $pageTop): void
+    {
+        usort($layers, static fn(array $a, array $b): int => $a[4] <=> $b[4]);
+        $behind = [];
+        foreach ($layers as [$elements, $y, , $isOnPage, $order]) {
+            foreach ($elements as $element) {
+                $element->setX($left + $element->getX());
+                $element->setY(($isOnPage ? $pageTop : $top) - $y - $element->getY());
+                if ($order < 0) {
+                    $behind[] = $element;
+                } else {
+                    $page->addElement($element);
+                }
+            }
+        }
+        $page->addElementsBehind($behind);
     }
 
     /**
@@ -197,9 +273,10 @@ final class Canvas
      * @param float $contentLeft Distance of the content area from the left
      * @param float $contentTop PDF coordinate of the upper end of the content area
      * @param float $contentHeight Height of the content area
+     * @param float $pageTop PDF coordinate from which the layers on pages are measured
      * @return list<LayoutPage>
      */
-    public function paginate(float $pageWidth, float $pageHeight, float $contentLeft, float $contentTop, float $contentHeight, int $maxPages): array
+    public function paginate(float $pageWidth, float $pageHeight, float $contentLeft, float $contentTop, float $contentHeight, int $maxPages, float $pageTop): array
     {
         foreach ($this->decorations as $box) {
             $box->x += $contentLeft;
@@ -239,9 +316,15 @@ final class Canvas
 
         $breaks = $this->breaks;
         sort($breaks);
+        $spaces = $this->spaces;
+        usort($spaces, static fn(array $a, array $b): int => $a[0] <=> $b[0]);
+        $layers = $this->layers;
+        usort($layers, static fn(array $a, array $b): int => $a[2] <=> $b[2]);
 
         $pages = [];
-        $atomIndex = $rangeIndex = $boxIndex = $breakIndex = $headerIndex = $repeated = 0;
+        $atomIndex = $rangeIndex = $boxIndex = $breakIndex = $headerIndex = $repeated = $spaceIndex = $layerIndex = 0;
+        /** @var array<int, array{float, float, float}> $openSpaces */
+        $openSpaces = [];
         /** @var array<int, true> $openHeaders */
         $openHeaders = [];
         /** @var array<int, true> $active */
@@ -270,8 +353,21 @@ final class Canvas
                     $reserved += $bottom - $top;
                 }
             }
-            $pageTop = $contentTop - $reserved;
+            $contentTopOfPage = $contentTop - $reserved;
             $end = $start + $contentHeight - $reserved;
+
+            for (; isset($spaces[$spaceIndex]) && $spaces[$spaceIndex][0] < $end - self::EPSILON; $spaceIndex++) {
+                $openSpaces[] = $spaces[$spaceIndex];
+            }
+            $space = 0.0;
+            foreach ($openSpaces as $index => [, $bottom, $height]) {
+                if ($bottom <= $start + self::EPSILON) {
+                    unset($openSpaces[$index]);
+                } elseif ($bottom > $end + self::EPSILON) {
+                    $space += $height;
+                }
+            }
+            $end -= min($space, ($end - $start) / 2);
 
             while (isset($breaks[$breakIndex]) && $breaks[$breakIndex] <= $start + self::EPSILON) {
                 $breakIndex++;
@@ -309,7 +405,7 @@ final class Canvas
                         $extra += $bottom - $top;
                     }
                 }
-                $this->drawBox($page, $box, $start, $end, $pageTop, $extra);
+                $this->drawBox($page, $box, $start, $end, $contentTopOfPage, $extra);
                 if ($boxes[$index]->bottom <= $end + self::EPSILON) {
                     unset($active[$index]);
                 } else {
@@ -338,10 +434,17 @@ final class Canvas
             for (; isset($atoms[$atomIndex]) && $atoms[$atomIndex][0] < $end - self::EPSILON; $atomIndex++) {
                 foreach ($atoms[$atomIndex][2] as $element) {
                     $element->setX($contentLeft + $element->getX());
-                    $element->setY($pageTop - ($element->getY() - $start));
+                    $element->setY($contentTopOfPage - ($element->getY() - $start));
                     $page->addElement($element);
                 }
             }
+
+            $isLast = !$split && !isset($atoms[$atomIndex]) && !isset($boxOrder[$boxIndex]);
+            $onPage = [];
+            for (; isset($layers[$layerIndex]) && ($isLast || $layers[$layerIndex][2] < $end - self::EPSILON); $layerIndex++) {
+                $onPage[] = $layers[$layerIndex];
+            }
+            self::drawLayers($page, $onPage, $contentLeft, $contentTopOfPage + $start, $pageTop);
 
             // Skip empty space at the top of the next page
             $next = [];
@@ -394,12 +497,16 @@ final class Canvas
                 ->setExtra('radii', $radii);
         }
 
-        if ($isFirst && $isLast && count($borders) === 4 && count(array_unique(array_map('serialize', $borders))) === 1) {
+        $isUniform = count($borders) === 4 && count(array_unique(array_map('serialize', $borders))) === 1;
+        $style = $borders['top'][2] ?? null;
+        // Dashes of a box with corners look better if each side starts and ends with one.
+        if ($isFirst && $isLast && $isUniform && ($style === null || array_sum($radii) > 0)) {
             [$width, $color] = $borders['top'] ?? [0.0, [0.0, 0.0, 0.0]];
             $elements[] = LayoutElement::rectangle($box->x, $y, $box->width, $height)
                 ->setBorderColor($color)
                 ->setLineWidth($width)
-                ->setExtra('radii', $radii);
+                ->setExtra('radii', $radii)
+                ->setExtra('dash', $style === null ? null : [$style, false, false]);
             $borders = [];
         }
 
@@ -413,7 +520,8 @@ final class Canvas
         ];
         $above = $isFirst ? ($borders['top'][0] ?? 0.0) / 2 : 0.0;
         $below = $isLast ? ($borders['bottom'][0] ?? $box->shared['bottom'] ?? 0.0) / 2 : 0.0;
-        foreach ($borders as $side => [$width, $color]) {
+        foreach ($borders as $side => $border) {
+            [$width, $color] = $border;
             $half = $width / 2;
             // The corners belong to the upper and lower border. Drawn twice, they would be darker.
             [$lower, $length] = isset($color[3]) ? [$y + $below, max(0.0, $height - $above - $below)] : [$y, $height];
@@ -431,7 +539,8 @@ final class Canvas
             if ($line !== null) {
                 $elements[] = LayoutElement::rectangle(...$line)->setBackgroundColor($color)->setExtra('clip', $clip === null
                     ? null
-                    : [$clip[0] - $line[0], $clip[1] - $line[1], $clip[2], $clip[3], $clip[4]]);
+                    : [$clip[0] - $line[0], $clip[1] - $line[1], $clip[2], $clip[3], $clip[4]])
+                    ->setExtra('dash', isset($border[2]) ? [$border[2], $side === 'left' || $side === 'right', $box->alignsDashes] : null);
             }
         }
 

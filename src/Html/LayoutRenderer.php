@@ -219,6 +219,13 @@ final class LayoutRenderer
             return;
         }
 
+        $dash = $element->getExtraValue('dash');
+        if ($background !== null && is_array($dash)) {
+            /** @var array{string, bool, bool} $dash */
+            self::renderDashes($page, $element, $background, ...$dash);
+            return;
+        }
+
         $radii = $element->getExtraValue('radii');
         if (is_array($radii) && count($radii) === 4 && array_sum($radii) > 0) {
             /** @var list<float> $radii */
@@ -227,6 +234,11 @@ final class LayoutRenderer
             if ($background !== null) {
                 $stream->setFillColor(new RgbColor(...$background))->fill();
             } else {
+                if (is_array($dash)) {
+                    // The corners are a little shorter than the sides that they replace.
+                    $length = 2 * ($element->getWidth() + $element->getHeight()) - 1.72 * array_sum($radii) / 2;
+                    self::setDashes($stream, $dash[0] === 'dotted', $element->getLineWidth(), max(0.0, $length), true);
+                }
                 $stream->setStrokeColor(new RgbColor(...$border))->setLineWidth($element->getLineWidth())->stroke();
             }
             $stream->restoreState();
@@ -242,5 +254,65 @@ final class LayoutRenderer
         }
 
         $page->addRectangle($element->getX(), $element->getY(), $element->getWidth(), $element->getHeight(), $options);
+    }
+
+    /**
+     * Draw a side of a border as a dashed or dotted line through the middle of its area.
+     *
+     * @param array{float, float, float} $color
+     * @param bool $isAligned Whether lines that cover each other must have the same dashes
+     */
+    private static function renderDashes(Page $page, LayoutElement $element, array $color, string $style, bool $isVertical, bool $isAligned): void
+    {
+        [$x, $y, $width, $height] = [$element->getX(), $element->getY(), $element->getWidth(), $element->getHeight()];
+        [$size, $length] = $isVertical ? [$width, $height] : [$height, $width];
+        if ($size <= 0 || $length <= 0) {
+            return;
+        }
+
+        $stream = $page->getContentStream()->saveState()->setStrokeColor(new RgbColor(...$color))->setLineWidth($size);
+        // Round dots reach over the ends of their line.
+        $inset = $style === 'dotted' ? min($size, $length) / 2 : 0.0;
+        $start = ($isVertical ? $y : $x) + $inset;
+        self::setDashes($stream, $style === 'dotted', $size, $length - 2 * $inset, false, $isAligned ? $start : null);
+        if ($isVertical) {
+            $stream->line($x + $size / 2, $start, $x + $size / 2, $start + $length - 2 * $inset);
+        } else {
+            $stream->line($start, $y + $size / 2, $start + $length - 2 * $inset, $y + $size / 2);
+        }
+        $stream->restoreState();
+    }
+
+    /**
+     * Set a pattern that begins and ends with a dash.
+     *
+     * @param bool $isClosed Whether the end of the line is its start
+     * @param float|null $position Place of the start, to get the same dashes as other lines instead
+     */
+    private static function setDashes(
+        ContentStream $stream,
+        bool $isDotted,
+        float $width,
+        float $length,
+        bool $isClosed,
+        ?float $position = null,
+    ): void {
+        $dash = $isDotted ? 0.0 : $width * ($width < 2 ? 3 : 2);
+        $gap = $isDotted ? 2 * $width : $width * ($width < 2 ? 2 : 1.5);
+        if ($isDotted) {
+            $stream->setLineCap(1);
+        }
+        if ($position !== null) {
+            $phase = fmod($position, $dash + $gap);
+            $stream->setDashPattern([$dash, $gap], $phase < 0 ? $phase + $dash + $gap : $phase);
+            return;
+        }
+
+        $count = (int) round(($length - ($isClosed ? 0.0 : $dash)) / ($dash + $gap));
+        if ($count > 0) {
+            $stream->setDashPattern([$dash, ($length - ($isClosed ? 0.0 : $dash)) / $count - $dash]);
+        } elseif (!$isDotted) {
+            $stream->setSolidLine();
+        }
     }
 }

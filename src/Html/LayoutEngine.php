@@ -12,15 +12,15 @@ use PdfLib\Page\PageSize;
  *
  * Blocks are placed below each other and text is wrapped with the widths of the
  * fonts. Blocks with "display: inline-block" are placed in lines like words.
- * Blocks with "position: fixed" are repeated on each page. Floats, other
- * positioning, flexbox and grid are not supported: their content is laid out as
- * normal blocks.
+ * Lines flow around floats. Blocks with "position: absolute" are drawn over the
+ * content, and with "position: fixed" on each page. Flexbox and grid are not
+ * supported: their content is laid out as normal blocks.
  *
  * @phpstan-type TableCells array<int, list<array{column: int, columns: int, rows: int, style: ComputedStyle,
  *     children: list<HtmlElement>, background: array{0: float, 1: float, 2: float, 3?: float}|null,
- *     borders: array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}>,
+ *     borders: array<string, array{0: float, 1: array{0: float, 1: float, 2: float, 3?: float}, 2?: string}>,
  *     padding: array<string, float>, align: string, width: string, height: float,
- *     radii: list<array{float, bool}>}>>
+ *     radii: list<array{float, bool}>, isPositioned: bool}>>
  * @phpstan-type TableSpacing array{separate: bool, horizontal: float, vertical: float, top: float, right: float, bottom: float, left: float}
  * @phpstan-type TableGrid array{TableCells, list<float>, int, TableSpacing, int}
  */
@@ -70,7 +70,29 @@ class LayoutEngine
     /** @var array<int, array{HtmlElement, ComputedStyle, float}> Elements for each page, with the style around them and their place, by object ID */
     private array $fixed = [];
 
-    /** Object ID of the fixed element that is placed right now */
+    /**
+     * Elements with "position: absolute" by the block that they refer to, from the page to the innermost block,
+     * with the style around them and their place.
+     *
+     * @var non-empty-list<array<int, array{HtmlElement, ComputedStyle, float, float}>>
+     */
+    private array $absolute = [[]];
+
+    private FloatArea $floats;
+
+    /** Left end of the current lines */
+    private float $lineStart = 0.0;
+
+    /** @var array{float, float}|null Place of the box on the canvas around it, while a box has its own canvas */
+    private ?array $outerPlace = null;
+
+    /** Where the content of the current block starts, null before its first margin */
+    private ?float $contentTop = null;
+
+    /** Whether the current box has a canvas of its own */
+    private bool $isSeparate = false;
+
+    /** Object ID of the element out of the normal flow that is placed right now */
     private ?int $placed = null;
 
     /** Numbers for page counters, null if they are not known */
@@ -109,6 +131,7 @@ class LayoutEngine
         $this->fonts = new FontResolver();
         $this->breaker = new LineBreaker();
         $this->canvas = new Canvas();
+        $this->floats = new FloatArea();
 
         if (!($this->contentWidth >= self::MINIMUM_WIDTH && $this->contentHeight >= self::MINIMUM_WIDTH)) {
             throw new \InvalidArgumentException('The margins leave no space for content');
@@ -206,8 +229,10 @@ class LayoutEngine
         $this->markers = [];
         $this->tableDepth = 0;
         $this->cssCache = $this->blockCache = $this->measureCache = $this->childrenCache = $this->fixed = [];
-        $this->placed = $this->pageNumber = null;
+        $this->placed = $this->pageNumber = $this->outerPlace = $this->contentTop = null;
         $this->hasLostCounter = false;
+        $this->absolute = [[]];
+        $this->floats = new FloatArea();
 
         $style = new ComputedStyle();
         $style->fontFamily = $this->defaultFontFamily;
@@ -220,12 +245,20 @@ class LayoutEngine
         if ($this->contentWidth - $left - $right < self::MINIMUM_WIDTH) {
             $left = $right = 0.0;
         }
-        $top = min($this->contentHeight / 2, self::getSpace($css, $style, ['padding-top'], $this->contentWidth));
-        $margin = min($this->contentHeight / 2, self::getSpace($css, $style, ['margin-top'], $this->contentWidth));
-        if ($top > 0) {
-            $this->y = $margin + $top;
-        } else {
-            $this->pendingMargin = $margin;
+
+        // The space around the body is on every page, so that text keeps its distance from headers and footers.
+        $height = $this->contentHeight;
+        $padding = self::getSpace($css, $style, ['padding-top'], $this->contentWidth);
+        $top = min($height / 2, $padding + self::getSpace($css, $style, ['margin-top'], $this->contentWidth));
+        $bottom = min($height / 2 - $top / 2, self::getSpace($css, $style, ['margin-bottom', 'padding-bottom'], $this->contentWidth));
+        if ($height - $top - $bottom < self::MINIMUM_WIDTH) {
+            $top = $bottom = 0.0;
+        }
+        $this->contentHeight = $height - $top - $bottom;
+        if ($padding <= 0) {
+            // The margin is shared with the one of the first block.
+            $this->y = -$top;
+            $this->pendingMargin = $top;
         }
 
         $this->layoutChildren(
@@ -235,15 +268,20 @@ class LayoutEngine
             $this->contentWidth - $left - $right,
         );
 
+        $pageTop = $this->pageSize->getHeight() - $this->marginTop;
+        $bodyHeight = $this->contentHeight;
+        $this->contentHeight = $height;
+        $this->placeAbsoluteElements(0.0, null, $this->contentWidth, $height);
         $pages = $this->canvas->paginate(
             $this->pageSize->getWidth(),
             $this->pageSize->getHeight(),
             $this->marginLeft,
-            $this->pageSize->getHeight() - $this->marginTop,
-            $this->contentHeight,
+            $pageTop - $top,
+            $bodyHeight,
             $this->maxPages,
+            $pageTop,
         );
-        $this->addFixedElements($pages, $left);
+        $this->addFixedElements($pages, $left, $top);
         $this->cssCache = $this->blockCache = $this->measureCache = $this->childrenCache = $this->fixed = [];
 
         return $pages;
@@ -264,14 +302,14 @@ class LayoutEngine
      *
      * @param list<LayoutPage> $pages
      */
-    private function addFixedElements(array $pages, float $left): void
+    private function addFixedElements(array $pages, float $left, float $top): void
     {
         $this->pageCount = count($pages);
         $contentHeight = $this->contentHeight;
         $count = 0;
         // More can be found inside of the ones that are placed.
         for ($index = 0; $index < count($this->fixed); $index++) {
-            [$element, $style, $y] = array_values($this->fixed)[$index];
+            [$element, $style, $place] = array_values($this->fixed)[$index];
             $hasCounter = self::hasCounter($element);
             $isBehind = (int) ($this->getCss($element)['z-index'] ?? 0) < 0;
             $drawn = null;
@@ -282,7 +320,8 @@ class LayoutEngine
                     // The space for page numbers depends on their digits.
                     $this->measureCache = [];
                     $this->contentHeight = $this->pageSize->getHeight();
-                    $drawn = $this->layoutFixed($element, $style, $left, $y, $contentHeight);
+                    [$canvas, $x, $y] = $this->layoutPositioned($element, $style, $left, $top + $place, $this->contentWidth, $contentHeight);
+                    $drawn = $canvas->getElements($this->marginLeft + $x, $this->pageSize->getHeight() - $this->marginTop - $y);
                     $this->contentHeight = $contentHeight;
                 }
                 $count += count($drawn);
@@ -296,22 +335,55 @@ class LayoutEngine
                 }
             }
         }
-        $this->placed = $this->pageNumber = null;
+        $this->pageNumber = null;
     }
 
     /**
+     * Place the elements with "position: absolute" that refer to the innermost block.
+     *
+     * @param float|null $top Upper end of the block, null for the page on which an element would be
+     */
+    private function placeAbsoluteElements(float $left, ?float $top, float $width, float $height): void
+    {
+        $last = count($this->absolute) - 1;
+        // More can be found inside of the ones that are placed.
+        while (($key = array_key_first($this->absolute[$last])) !== null) {
+            [$element, $style, $x, $y] = $this->absolute[$last][$key];
+            unset($this->absolute[$last][$key]);
+            [$canvas, $boxX, $boxY] = $this->layoutPositioned($element, $style, $x - $left, $y - ($top ?? 0.0), $width, $height);
+
+            $css = $this->getCss($element);
+            $isOnPage = false;
+            foreach ($top === null ? ['top', 'bottom'] : [] as $side) {
+                $isOnPage = $isOnPage || !in_array(strtolower(trim($css[$side] ?? 'auto')), ['auto', ''], true);
+            }
+            $place = $top === null ? $y : max($top, min($top + $boxY, $top + $height));
+            $this->canvas->addLayer($canvas, $left + $boxX, ($top ?? 0.0) + $boxY, $place, $isOnPage, (int) ($css['z-index'] ?? 0));
+        }
+    }
+
+    /**
+     * Layout an element with "position: fixed" or "absolute".
+     *
      * @param float $left Place if the element has no "left" or "right"
      * @param float $top Place if the element has no "top" or "bottom"
+     * @param float $width Width of the area that positions refer to
      * @param float $height Height of the area that positions refer to
-     * @return array<LayoutElement>
+     * @return array{Canvas, float, float} Content and its place in the area
      */
-    private function layoutFixed(HtmlElement $element, ComputedStyle $parent, float $left, float $top, float $height): array
-    {
+    private function layoutPositioned(
+        HtmlElement $element,
+        ComputedStyle $parent,
+        float $left,
+        float $top,
+        float $width,
+        float $height,
+    ): array {
+        $placed = $this->placed;
         $id = $this->placed = spl_object_id($element);
         unset($this->blockCache[$id]);
         $css = $this->getCss($element);
         $style = $parent->derive($element->getTagName(), $css, $this->getHref($element), $this->getMaxFontSize());
-        $width = $this->contentWidth;
         $position = static fn(string $side, float $percentOf): ?float => Css::length(
             $css[$side] ?? '',
             $style->fontSize,
@@ -335,7 +407,9 @@ class LayoutEngine
             $sides['left'] !== null && $sides['right'] !== null => $room,
             default => min(max($minimum, $room), $maximum + 0.01),
         };
-        $outer = max(1.0, min($outer, $this->pageSize->getWidth()));
+        // Text that is not broken may be longer than the page is wide, for example if it is rotated.
+        $limit = $this->pageSize->getWidth() + ($style->whiteSpace === 'nowrap' ? $this->pageSize->getHeight() : 0.0);
+        $outer = max(1.0, min($outer, $limit));
 
         // Percentages refer to the page here, not to the box around the element.
         if ($element->isImage()) {
@@ -343,6 +417,11 @@ class LayoutEngine
         }
         $given = Css::length($css['height'] ?? '', $style->fontSize, $style->rootSize, $height);
         if ($given !== null) {
+            if (strtolower($css['position'] ?? '') === 'absolute' && strtolower(trim($css['box-sizing'] ?? '')) !== 'border-box') {
+                $borders = $this->getBorders($css, $style);
+                $given += self::getSpace($css, $style, ['padding-top', 'padding-bottom'], $width)
+                    + ($borders['top'][0] ?? 0.0) + ($borders['bottom'][0] ?? 0.0);
+            }
             $this->cssCache[$id]['height'] = "{$given}pt";
         } elseif (!$element->isImage() && $sides['top'] !== null && $sides['bottom'] !== null) {
             $space = $height - $sides['top'] - $sides['bottom'] - self::getSpace($css, $style, ['margin-top', 'margin-bottom'], $width);
@@ -350,6 +429,8 @@ class LayoutEngine
         }
 
         $box = $this->layoutSeparately($element, $parent, $outer, $outer - $margins);
+        $this->cssCache[$id] = $css;
+        $this->placed = $placed;
         $x = match (true) {
             $sides['left'] !== null && $sides['right'] !== null
                 && strtolower($css['margin-left'] ?? '') === 'auto' && strtolower($css['margin-right'] ?? '') === 'auto'
@@ -364,7 +445,7 @@ class LayoutEngine
             default => $top,
         };
 
-        return $box[0]->getElements($this->marginLeft + $x, $this->pageSize->getHeight() - $this->marginTop - $y);
+        return [$box[0], $x, $y];
     }
 
     private static function hasCounter(HtmlElement $element): bool
@@ -382,11 +463,52 @@ class LayoutEngine
     }
 
     /**
-     * Check if an element is taken out of the text and placed on each page.
+     * Check if an element is taken out of the text and placed on each page or over the content.
      */
-    private function isFixed(HtmlElement $element): bool
+    private function isOutOfFlow(HtmlElement $element): bool
     {
-        return strtolower($this->getCss($element)['position'] ?? '') === 'fixed' && spl_object_id($element) !== $this->placed;
+        return in_array(strtolower($this->getCss($element)['position'] ?? ''), ['fixed', 'absolute'], true)
+            && spl_object_id($element) !== $this->placed;
+    }
+
+    /**
+     * Get the side on which an element floats.
+     *
+     * @return string|null "left", "right" or null
+     */
+    private function getFloat(HtmlElement $element): ?string
+    {
+        $css = $this->getCss($element);
+        $side = strtolower($css['float'] ?? '');
+
+        return ($side === 'left' || $side === 'right') && spl_object_id($element) !== $this->placed
+            && !in_array(strtolower($css['position'] ?? ''), ['fixed', 'absolute'], true) ? $side : null;
+    }
+
+    /**
+     * Check if floats inside and outside of a block do not affect each other.
+     *
+     * @param array<string, string> $css
+     */
+    private static function isFloatRoot(array $css): bool
+    {
+        return strtolower($css['display'] ?? '') === 'flow-root'
+            || !in_array(strtolower(trim($css['overflow'] ?? 'visible')), ['visible', 'inherit', 'initial', 'clip'], true);
+    }
+
+    /**
+     * Move down below the floats on a side.
+     *
+     * @param string $side Value of "clear"
+     * @param float $margin Margin of the next block
+     */
+    private function clearFloats(string $side, float $margin = 0.0): void
+    {
+        $bottom = $this->floats->getBottom(strtolower(trim($side)));
+        if ($this->y + max($this->pendingMargin, $margin) < $bottom) {
+            $this->y = $bottom - $margin;
+            $this->pendingMargin = 0.0;
+        }
     }
 
     /**
@@ -411,7 +533,8 @@ class LayoutEngine
         $itemNumber = self::parseNumber($start) ?? 1;
 
         foreach ($children as $child) {
-            if (!$this->isBlockLevel($child)) {
+            $clear = $child->getTagName() === 'br' ? $this->getCss($child)['clear'] ?? null : null;
+            if ($clear === null && !$this->isBlockLevel($child)) {
                 $inline[] = $child;
                 continue;
             }
@@ -421,7 +544,9 @@ class LayoutEngine
                 $inline = [];
             }
 
-            if ($child->isListItem()) {
+            if ($clear !== null) {
+                $this->clearFloats($clear);
+            } elseif ($child->isListItem()) {
                 $itemNumber = self::parseNumber($child->getAttribute('value')) ?? $itemNumber;
                 $this->layoutBlock($child, $style, $x, $width, $itemNumber++);
             } else {
@@ -457,6 +582,14 @@ class LayoutEngine
 
         if (self::isForcedBreak($css['break-before'] ?? '')) {
             $this->addPageBreak();
+        }
+
+        $isFloatRoot = self::isFloatRoot($css);
+        if (isset($css['clear'])) {
+            $this->clearFloats($css['clear'], self::getSpace($css, $style, ['margin-top'], $width));
+        }
+        if (!$this->floats->isEmpty() && ($isFloatRoot || $this->isTable($element))) {
+            [$x, $width, $fixedWidth] = $this->findPlaceNextToFloats($element, $css, $parent, $style, $x, $width, $fixedWidth);
         }
 
         $length = fn(string $property): float => max(
@@ -503,6 +636,13 @@ class LayoutEngine
         $effectStart = $this->canvas->mark();
         $effectTop = $this->y;
         $radii = self::getRadii($css, $style);
+        $isPositioned = $isTransformed || in_array(strtolower($css['position'] ?? ''), ['relative', 'absolute', 'fixed', 'sticky'], true);
+        $outerTop = $this->contentTop;
+        $outerPlace = $this->outerPlace;
+        if ($isPositioned) {
+            $this->absolute[] = [];
+            $this->contentTop = $this->outerPlace = null;
+        }
 
         if ($grid !== null) {
             $this->layoutTable($element, $grid, $style, $x + $left, $available, $background, $borders, $radii);
@@ -523,6 +663,10 @@ class LayoutEngine
                 $this->keepFrom ??= $top;
             }
             $this->y += $paddingTop;
+            $floats = $this->floats;
+            if ($isFloatRoot) {
+                $this->floats = new FloatArea();
+            }
 
             if ($tag === 'img') {
                 $this->layoutInline([$element], $style, $x + $left + $paddingLeft, $available - $paddingLeft - $paddingRight, 0.0);
@@ -539,10 +683,17 @@ class LayoutEngine
                 );
             }
 
+            if ($isFloatRoot) {
+                $this->clearFloats('both');
+                $this->floats = $floats;
+            }
             if ($isDecorated || $paddingBottom > 0) {
                 $this->applyMargin();
             }
             $this->y += $paddingBottom;
+            if ($length('padding-bottom') > 0 && $this->tableDepth === 0 && !$this->isSeparate) {
+                $this->canvas->reserve($top, $this->y, $length('padding-bottom'));
+            }
             if ($height > 0 && $this->y < $top + $height) {
                 $this->canvas->addAtom($top, $top + $height, []);
                 $this->y = $top + $height;
@@ -556,6 +707,20 @@ class LayoutEngine
             if ($element->isHeading()) {
                 $this->keepFrom = $top;
             }
+        }
+
+        if ($isPositioned) {
+            $start = $this->contentTop ?? $this->y + $this->pendingMargin;
+            $borderTop = $borders['top'][0] ?? 0.0;
+            $this->placeAbsoluteElements(
+                $x + $left + ($borders['left'][0] ?? 0.0),
+                $start + $borderTop,
+                max(0.0, $available - ($borders['left'][0] ?? 0.0) - ($borders['right'][0] ?? 0.0)),
+                max(0.0, $this->y - $start - $borderTop - ($borders['bottom'][0] ?? 0.0)),
+            );
+            array_pop($this->absolute);
+            $this->contentTop = $outerTop ?? $this->contentTop;
+            $this->outerPlace = $outerPlace;
         }
 
         if ($isTransformed || $opacity < 1) {
@@ -582,6 +747,40 @@ class LayoutEngine
         if (self::isForcedBreak($css['break-after'] ?? '')) {
             $this->addPageBreak();
         }
+    }
+
+    /**
+     * Find the place of a table, or of another block that lines do not flow through.
+     *
+     * @param array<string, string> $css
+     * @return array{float, float, float|null} Left, available width, and the width of the box if it is known
+     */
+    private function findPlaceNextToFloats(
+        HtmlElement $element,
+        array $css,
+        ComputedStyle $parent,
+        ComputedStyle $style,
+        float $x,
+        float $width,
+        ?float $fixedWidth,
+    ): array {
+        $margin = self::getSpace($css, $style, ['margin-top'], $width);
+        $given = $this->getGivenWidth($element, $css, $style, $width);
+        $needed = $given !== null
+            ? $given + self::getSpace($css, $style, ['margin-left', 'margin-right'], $width)
+            : $this->measureBlock($element, $parent, $width)[0];
+        $needed = min($width, $needed);
+
+        $y = $this->y + max($this->pendingMargin, $margin);
+        [$left, $right] = $this->floats->getRoom($y, $x, $x + $width);
+        while ($right - $left < $needed - 0.01 && ($next = $this->floats->getNext($y)) !== null) {
+            $y = $next;
+            $this->y = $y - $margin;
+            $this->pendingMargin = 0.0;
+            [$left, $right] = $this->floats->getRoom($y, $x, $x + $width);
+        }
+
+        return $right - $left < $width - 0.01 ? [$left, $right - $left, $fixedWidth ?? $given] : [$x, $width, $fixedWidth];
     }
 
     /**
@@ -615,6 +814,7 @@ class LayoutEngine
     {
         $runs = [];
         $space = true;
+        $this->lineStart = $x;
         $this->collectRuns($elements, $style, $width, $runs, $space);
         $this->layoutRuns($runs, $style, $x, $width, $indent);
     }
@@ -624,18 +824,30 @@ class LayoutEngine
      */
     private function layoutRuns(array $runs, ComputedStyle $style, float $x, float $width, float $indent = 0.0): void
     {
-        $lines = $this->breaker->break($runs, $width, $indent);
+        $hasFloats = !$this->floats->isEmpty();
+        foreach ($hasFloats ? [] : $runs as $run) {
+            $hasFloats = $hasFloats || $run->box?->float !== null;
+        }
+        $lines = $hasFloats
+            ? $this->breaker->break($runs, $width, $indent, $this->floats, $x, $this->y + $this->pendingMargin)
+            : $this->breaker->break($runs, $width, $indent);
+        foreach ($hasFloats ? $this->breaker->getFloats() : [] as [$box, $left, $top]) {
+            if ($box->canvas !== null) {
+                $this->canvas->merge($box->canvas, $left, $top);
+                $this->canvas->keepTogether($top, $top + $box->height);
+            }
+        }
         if ($lines === []) {
             return;
         }
         $this->applyMargin();
 
         foreach ($lines as $line) {
-            $top = $this->y;
+            $top = $this->y += $line->gap;
             $baseline = $top + $line->ascent;
             $this->firstBaseline ??= $baseline;
             $this->lastBaseline = $baseline;
-            $offset = $x + $line->getOffset($width, $style->align);
+            $offset = $x + $line->shift + $line->getOffset($line->room ?? $width, $style->align);
             $elements = [];
 
             foreach ($this->markers as [$run, $right]) {
@@ -736,17 +948,29 @@ class LayoutEngine
             if (strtolower($css['display'] ?? '') === 'none') {
                 continue;
             }
-            if ($this->isFixed($element)) {
-                if (!$measure) {
-                    $y = $this->y + $this->pendingMargin;
-                    $outside = clone $style;
-                    $outside->background = null;
+            if ($this->isOutOfFlow($element)) {
+                $y = $this->y + $this->pendingMargin;
+                $outside = clone $style;
+                $outside->background = null;
+                if ($measure) {
+                    continue;
+                }
+                if (strtolower($css['position'] ?? '') === 'absolute') {
+                    $place = $this->outerPlace ?? [$this->lineStart, $y];
+                    $this->absolute[count($this->absolute) - 1][spl_object_id($element)] = [$element, $outside, ...$place];
+                } else {
                     $this->fixed[spl_object_id($element)] ??= [$element, $outside, $y < $this->contentHeight ? $y : 0.0];
                 }
                 continue;
             }
             $child = $style->derive($tag, $css, $this->getHref($element), $this->getMaxFontSize());
             $child->background = CssColor::over(CssColor::parse($css['background-color'] ?? ''), $style->background);
+
+            $side = $this->getFloat($element);
+            if ($side !== null) {
+                $runs[] = $this->createFloatRun($element, $css, $style, $child, $width, $measure, $side);
+                continue;
+            }
 
             if ($tag === 'img') {
                 $run = $this->createImageRun($element, $css, $child, $width);
@@ -825,6 +1049,46 @@ class LayoutEngine
         return $this->createRun('', $style, new InlineBox($minimum, $outer, $height, $baseline, '', $canvas, true));
     }
 
+    /**
+     * Layout a box next to which lines flow.
+     *
+     * @param array<string, string> $css
+     */
+    private function createFloatRun(
+        HtmlElement $element,
+        array $css,
+        ComputedStyle $parent,
+        ComputedStyle $style,
+        float $width,
+        bool $measure,
+        string $side,
+    ): TextRun {
+        $placed = $this->placed;
+        $id = $this->placed = spl_object_id($element);
+        [$minimum, $maximum] = $this->measureBlock($element, $parent, $width);
+        $margins = self::getSpace($css, $style, ['margin-left', 'margin-right'], $width);
+        if ($element->isImage()) {
+            // A percentage refers to the width around the image, not to the image.
+            $this->cssCache[$id]['width'] = "{$maximum}pt";
+            $minimum = $maximum += $margins;
+        }
+        if ($measure) {
+            // The box is a little wider than its content, see below.
+            $box = new InlineBox($minimum, $maximum + 0.02);
+        } else {
+            $wanted = $element->isImage() ? null : $this->getGivenWidth($element, $css, $style, $width);
+            $outer = max(1.0, $wanted !== null ? $wanted + $margins : min(max($minimum, $width), $maximum + 0.01));
+            $outside = clone $parent;
+            $outside->background = null;
+            [$canvas, $height] = $this->layoutSeparately($element, $outside, $outer, max(0.0, $outer - $margins));
+            $box = new InlineBox($minimum, $outer, $height, canvas: $canvas, float: $side);
+        }
+        $this->cssCache[$id] = $css;
+        $this->placed = $placed;
+
+        return $this->createRun('', $style, $box);
+    }
+
     private static function hasLineBreak(HtmlElement $element): bool
     {
         foreach ($element->getChildren() as $child) {
@@ -879,16 +1143,23 @@ class LayoutEngine
     private function layoutSeparately(HtmlElement $element, ComputedStyle $parent, float $outer, float $width): array
     {
         $state = [$this->canvas, $this->y, $this->pendingMargin, $this->keepFrom, $this->markers, $this->firstBaseline, $this->lastBaseline];
+        $flow = [$this->floats, $this->outerPlace, $this->contentTop, $this->lineStart, $this->isSeparate];
+        $this->outerPlace ??= [$this->lineStart, $this->y + $this->pendingMargin];
+        $this->floats = new FloatArea();
+        $this->contentTop = null;
+        $this->isSeparate = true;
         $canvas = $this->canvas = new Canvas();
         $this->y = $this->pendingMargin = 0.0;
         $this->keepFrom = $this->firstBaseline = $this->lastBaseline = null;
         $this->markers = [];
 
         $this->layoutBlock($element, $parent, 0.0, $outer, 1, $width);
+        $this->clearFloats('both');
         $this->applyMargin();
         $height = $this->y;
         $baseline = ($this->isTable($element) ? $this->firstBaseline : $this->lastBaseline) ?? $height;
         [$this->canvas, $this->y, $this->pendingMargin, $this->keepFrom, $this->markers, $this->firstBaseline, $this->lastBaseline] = $state;
+        [$this->floats, $this->outerPlace, $this->contentTop, $this->lineStart, $this->isSeparate] = $flow;
 
         return [$canvas, $height, $baseline];
     }
@@ -906,7 +1177,7 @@ class LayoutEngine
             return null;
         }
         // Blocks and tables include their padding and borders in the width.
-        $isContent = ($this->isInlineBox($element) || spl_object_id($element) === $this->placed) && !$this->isTable($element)
+        $isContent = ($this->isInlineBox($element) || $this->getFloat($element) !== null || spl_object_id($element) === $this->placed) && !$this->isTable($element)
             && strtolower(trim($css['box-sizing'] ?? '')) !== 'border-box';
 
         return $isContent ? $width + $this->getFrameWidth($css, $style) : $width;
@@ -999,7 +1270,13 @@ class LayoutEngine
         }
         $imageHeight ??= $imageWidth * $ratio;
 
-        $scale = min(1.0, $width / $imageWidth, $maxHeight / $imageHeight, ($size('max-width', $width) ?? $width) / $imageWidth);
+        $scale = min(
+            1.0,
+            $width / $imageWidth,
+            $maxHeight / $imageHeight,
+            ($size('max-width', $width) ?? $width) / $imageWidth,
+            ($size('max-height', $maxHeight) ?? $maxHeight) / $imageHeight,
+        );
 
         return new TextRun(
             '',
@@ -1044,6 +1321,7 @@ class LayoutEngine
             $style->preservesSpaces(),
             box: $box,
             letterSpacing: $style->letterSpacing,
+            isUnbroken: $style->whiteSpace === 'nowrap',
         );
     }
 
@@ -1112,7 +1390,7 @@ class LayoutEngine
      *
      * @param TableGrid $grid
      * @param array{0: float, 1: float, 2: float, 3?: float}|null $background
-     * @param array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}> $borders
+     * @param array<string, array{0: float, 1: array{0: float, 1: float, 2: float, 3?: float}, 2?: string}> $borders
      * @param list<array{float, bool}> $radii
      */
     private function layoutTable(
@@ -1168,11 +1446,13 @@ class LayoutEngine
                 $borders,
                 $isSeparate ? $radii : [],
             );
+            $box->alignsDashes = !$isSeparate;
             $this->canvas->addDecoration($box);
         }
         $this->y += $spacing['top'] + $spacing['vertical'];
 
-        /** @var array<int, list<array{float, float, string, BoxDecoration, array{int, int, int, int}, array{int, int, int, int}}>> $open Cells by the row they end in */
+        /** @var array<int, list<array{float, float, string, BoxDecoration, array{int, int, int, int, int}, array{int, int, int, int, int},
+         *     array<int, array{HtmlElement, ComputedStyle, float, float}>, array{float, float}}>> $open Cells by the row they end in */
         $open = [];
         $markers = $this->markers;
         $this->markers = [];
@@ -1212,6 +1492,7 @@ class LayoutEngine
                     $isSeparate ? $cell['radii'] : [],
                 );
                 $decoration->shared = $shared;
+                $decoration->alignsDashes = !$isSeparate;
                 $this->canvas->addDecoration($decoration);
 
                 $this->y = $top + $cell['padding']['top'];
@@ -1220,10 +1501,21 @@ class LayoutEngine
                 $from = $this->canvas->mark();
                 $left = min($cell['padding']['left'], $cellWidth / 4);
                 $right = min($cell['padding']['right'], $cellWidth / 4);
+                $floats = $this->floats;
+                $outerPlace = $this->outerPlace;
+                $this->floats = new FloatArea();
+                if ($cell['isPositioned']) {
+                    $this->absolute[] = [];
+                    $this->outerPlace = null;
+                }
                 $this->layoutChildren($cell['children'], $cell['style'], $cellX + $left, $cellWidth - $left - $right);
+                $this->clearFloats('both');
+                $this->floats = $floats;
+                $this->outerPlace = $outerPlace;
+                $absolute = $cell['isPositioned'] ? array_pop($this->absolute) : [];
                 $contentBottom = max($this->y, $top + $cell['padding']['top'] + $cell['style']->fontSize) + $cell['padding']['bottom'];
                 $open[$index + $cell['rows'] - 1][] = [
-                    $top, $contentBottom, $cell['align'], $decoration, $from, $this->canvas->mark(),
+                    $top, $contentBottom, $cell['align'], $decoration, $from, $this->canvas->mark(), $absolute, [$cellX, $cellWidth],
                 ];
             }
 
@@ -1233,11 +1525,16 @@ class LayoutEngine
             foreach ($open[$index] ?? [] as $cell) {
                 $bottom = max($bottom, $cell[1]);
             }
-            foreach ($open[$index] ?? [] as [, $contentBottom, $align, $decoration, $from, $to]) {
+            foreach ($open[$index] ?? [] as [$cellTop, $contentBottom, $align, $decoration, $from, $to, $absolute, [$cellX, $cellWidth]]) {
                 $decoration->bottom = max($decoration->top, $bottom - $inset($decoration->borders, 'bottom'));
                 $free = $bottom - $contentBottom;
                 if ($free > 0 && $align !== 'top') {
                     $this->canvas->shift($from, $to, $align === 'middle' ? $free / 2 : $free);
+                }
+                if ($absolute !== []) {
+                    $this->absolute[] = $absolute;
+                    $this->placeAbsoluteElements($cellX, $cellTop, $cellWidth, $bottom - $cellTop);
+                    array_pop($this->absolute);
                 }
             }
             unset($open[$index]);
@@ -1481,6 +1778,7 @@ class LayoutEngine
                     'columns' => $columns,
                     'rows' => $rowspan,
                     'style' => $style,
+                    'isPositioned' => strtolower($css['position'] ?? '') === 'relative',
                     'children' => $cell !== null ? $this->getChildren($cell, $style) : $this->completeTables($content),
                     'background' => CssColor::over(CssColor::parse($css['background-color'] ?? ''), $rowBackground),
                     'borders' => $borders,
@@ -1587,9 +1885,9 @@ class LayoutEngine
     /**
      * Remove transparent borders of a table where all cells along them have their own.
      *
-     * @param array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}> $borders
+     * @param array<string, array{0: float, 1: array{0: float, 1: float, 2: float, 3?: float}, 2?: string}> $borders
      * @param TableCells $cells
-     * @return array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}>
+     * @return array<string, array{0: float, 1: array{0: float, 1: float, 2: float, 3?: float}, 2?: string}>
      */
     private static function removeCoveredBorders(array $borders, array $cells, int $rowCount, int $columnCount): array
     {
@@ -1621,7 +1919,7 @@ class LayoutEngine
     /**
      * Get the transparent borders that the next cells draw too. Drawn twice, they would be darker.
      *
-     * @param array{column: int, columns: int, rows: int, borders: array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}>, ...} $cell
+     * @param array{column: int, columns: int, rows: int, borders: array<string, array{0: float, 1: array{0: float, 1: float, 2: float, 3?: float}, 2?: string}>, ...} $cell
      * @param array<string, array<string, true>> $places Result of getTransparentBorders()
      * @return array<string, float> Widths by side
      */
@@ -1884,6 +2182,14 @@ class LayoutEngine
         if ($wanted !== null) {
             $result = [max($result[0], min($width, $wanted)), max($result[0], min($width, $wanted))];
         }
+        $narrowest = $element->isImage() ? null : Css::length($css['min-width'] ?? '', $style->fontSize, $style->rootSize, null);
+        if ($narrowest !== null && $narrowest > 0) {
+            if (!$this->isTable($element) && strtolower(trim($css['box-sizing'] ?? '')) !== 'border-box') {
+                $narrowest += $this->getFrameWidth($css, $style);
+            }
+            $narrowest = min($width, $narrowest);
+            $result = [max($result[0], $narrowest), max($result[1], $narrowest)];
+        }
         $margins = $element->isImage() ? 0.0 : self::getSpace($css, $style, ['margin-left', 'margin-right'], 0.0);
         $result = [$result[0] + $margins, $result[1] + $margins];
 
@@ -1930,13 +2236,13 @@ class LayoutEngine
         $display = strtolower($css['display'] ?? '');
         $result = match (true) {
             $display === 'none' => false,
-            $this->isFixed($element), $this->isInlineBox($element) => false,
+            $this->isOutOfFlow($element), $this->getFloat($element) !== null, $this->isInlineBox($element) => false,
             in_array($display, ['block', 'list-item', 'flex', 'grid', 'table', 'flow-root'], true) => true,
             str_starts_with($display, 'table-') => true,
             str_starts_with($display, 'inline') && !$element->isTable() => false,
             default => $element->isBlock() || $element->isTable(),
         };
-        foreach ($result || $tag === 'img' || $display === 'none' || $this->isInlineBox($element) || $this->isFixed($element) ? [] : $element->getChildren() as $child) {
+        foreach ($result || $tag === 'img' || $display === 'none' || $this->isInlineBox($element) || $this->isOutOfFlow($element) || $this->getFloat($element) !== null ? [] : $element->getChildren() as $child) {
             if ($this->isBlockLevel($child)) {
                 $result = true;
                 break;
@@ -1973,15 +2279,30 @@ class LayoutEngine
      */
     private function getCss(HtmlElement $element): array
     {
-        return $this->cssCache[spl_object_id($element)] ??= array_replace(
-            $this->defaultStyles[$element->getTagName()] ?? [],
-            Css::expand($element->getStyles()),
-        );
+        $id = spl_object_id($element);
+        if (isset($this->cssCache[$id])) {
+            return $this->cssCache[$id];
+        }
+
+        $css = array_replace($this->defaultStyles[$element->getTagName()] ?? [], Css::expand($element->getStyles()));
+        $display = strtolower($css['display'] ?? '');
+        if (
+            str_starts_with($display, 'table-') && (in_array(strtolower($css['float'] ?? ''), ['left', 'right'], true)
+                || in_array(strtolower($css['position'] ?? ''), ['fixed', 'absolute'], true))
+        ) {
+            $display = $css['display'] = 'block';
+        }
+        if (($element->isImage() || $element->getTagName() === 'br') && str_contains($display, 'table')) {
+            // These have no content that could be a part of a table.
+            $css['display'] = $display === 'table' ? 'block' : 'inline';
+        }
+
+        return $this->cssCache[$id] = $css;
     }
 
     /**
      * @param array<string, string> $css
-     * @return array<string, array{float, array{0: float, 1: float, 2: float, 3?: float}}> Width and color by side
+     * @return array<string, array{0: float, 1: array{0: float, 1: float, 2: float, 3?: float}, 2?: string}> Width, color and "dashed" or "dotted" by side
      */
     private function getBorders(array $css, ComputedStyle $style): array
     {
@@ -2002,7 +2323,9 @@ class LayoutEngine
             $value = strtolower($css["border-$side-color"] ?? 'currentcolor');
             $color = $value === 'currentcolor' ? $style->color : CssColor::parse($value);
             if ($width > 0 && $color !== null) {
-                $borders[$side] = [min($width, 100.0), $color];
+                $borders[$side] = $type === 'dashed' || $type === 'dotted'
+                    ? [min($width, 100.0), $color, $type]
+                    : [min($width, 100.0), $color];
             }
         }
 
@@ -2028,6 +2351,7 @@ class LayoutEngine
     {
         $this->y += $this->pendingMargin;
         $this->pendingMargin = 0.0;
+        $this->contentTop ??= $this->y;
     }
 
     private function addPageBreak(): void
