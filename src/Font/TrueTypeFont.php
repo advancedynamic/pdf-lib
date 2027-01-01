@@ -155,9 +155,11 @@ final class TrueTypeFont implements EmbeddableFont
             'FontFile2' => $programReference,
         ]);
         if (!$mustEmbedAll) {
-            // Required by PDF/A-1. The subset has an entry for every lower glyph.
-            $set = str_repeat("\xFF", intdiv(max(array_keys($used)), 8) + 1);
-            $set[-1] = chr(0xFF00 >> (max(array_keys($used)) % 8 + 1) & 0xFF);
+            // Required by PDF/A-1. The subset has an entry for every lower glyph, and the
+            // components of a glyph can be higher than all glyphs of the text.
+            $highest = max([...array_keys($used), ...$this->file->addComponents(array_column($used, 'glyph'))]);
+            $set = str_repeat("\xFF", intdiv($highest, 8) + 1);
+            $set[-1] = chr(0xFF00 >> ($highest % 8 + 1) & 0xFF);
             $descriptor->set('CIDSet', $writer->addObject($streams->createStream($set)));
         }
 

@@ -315,9 +315,9 @@ class PdfToDocxConverter
     private static function firstWordWidth(TextLine $line): float
     {
         $run = $line->runs[0];
-        $length = strlen($run->text);
+        $length = mb_strlen($run->text, 'UTF-8');
 
-        return $length === 0 ? 0.0 : $run->width * strcspn($run->text, ' ') / $length;
+        return $length === 0 ? 0.0 : $run->width * mb_strlen(explode(' ', $run->text, 2)[0], 'UTF-8') / $length;
     }
 
     /**

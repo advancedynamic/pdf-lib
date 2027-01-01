@@ -123,6 +123,23 @@ final class XlsxLayoutTest extends TestCase
         self::assertSame('Sheet|2024-01-01|12.50%|2024-01-01 12:00|45292', $strings);
     }
 
+    public function testVeryLargeNumbers(): void
+    {
+        $file = OfficeFile::xlsx(
+            '<row><c><v>1e20</v></c><c><v>1.5E+20</v></c><c><v>1E999</v></c><c s="1"><v>1E999</v></c><c s="2"><v>2957500</v></c></row>',
+            [
+                'xl/styles.xml' => OfficeFile::xlsxStyles('<cellXfs><xf numFmtId="0"/><xf numFmtId="10"/><xf numFmtId="14"/></cellXfs>'),
+                'xl/workbook.xml' => '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+                    . ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr date1904="1"/>'
+                    . '<sheets><sheet name="Sheet" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            ],
+        );
+        $strings = DrawnText::readStrings(XlsxToPdfConverter::create()->showHeaders(false)->toPdfDocument($file))[0];
+
+        // With dates from 1904, the last number is after the year 9999.
+        self::assertSame('Sheet|1E+20|1.5E+20|1E999|1E999|2957500', $strings);
+    }
+
     public function testHeadersAndGridAreGray(): void
     {
         $pdf = self::convert('<row>' . self::cell('A1', 'v') . '</row>');

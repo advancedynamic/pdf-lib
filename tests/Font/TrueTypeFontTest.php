@@ -176,6 +176,22 @@ final class TrueTypeFontTest extends TestCase
         $this->assertStringContainsString('5 beginbfchar', $map);
     }
 
+    public function testCidSetIncludesComponentsBehindAllGlyphsOfTheText(): void
+    {
+        $font = TrueTypeFont::fromString((new FontBuilder())
+            ->setGlyphs(['', '', '', '', FontBuilder::composite([6]), '', ''])->build());
+        $font->encodeText("\u{C1}");
+        $dictionary = $this->writeFont($font, $parser);
+
+        $descendants = $dictionary->get('DescendantFonts');
+        $this->assertInstanceOf(PdfArray::class, $descendants);
+        $descendant = $this->resolve($parser, $descendants->get(0));
+        $this->assertInstanceOf(PdfDictionary::class, $descendant);
+        $descriptor = $this->resolve($parser, $descendant->get('FontDescriptor'));
+        $this->assertInstanceOf(PdfDictionary::class, $descriptor);
+        $this->assertSame('fe', bin2hex($this->readStream($parser, $descriptor->get('CIDSet'))));
+    }
+
     public function testEmbedsOnlyUsedGlyphs(): void
     {
         $builder = new FontBuilder();

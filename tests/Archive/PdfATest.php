@@ -273,6 +273,8 @@ final class PdfATest extends EditingTestCase
             'undefined resource' => ['not defined', $raw('/Nothing Do')],
             'CMYK color space' => ['does not allow CMYK', $raw('/DeviceCMYK cs 0 0 0 1 sc')],
             'rendering intent' => ['unknown rendering intent', $raw('/Nonsense ri')],
+            'exponent' => ['malformed number', $raw('1e5 w')],
+            'two signs' => ['malformed number', $raw('[--5] 0 d')],
             'large number' => ['too large', $raw('99999999999 w')],
             'font in raw resources' => ['Times-Roman is not embedded', static fn(PdfDocument $document, Page $page)
                 => $page->setResources(new PdfDictionary(['Font' => new PdfDictionary(['X' => new PdfDictionary([

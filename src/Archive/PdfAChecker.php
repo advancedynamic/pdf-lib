@@ -228,6 +228,10 @@ final class PdfAChecker
                 throw new PdfAException('Page content has an unknown operator: ' . mb_scrub(substr($operator, 0, 20)));
             }
 
+            if ($tokenizer->hasMalformedNumbers()) {
+                throw new PdfAException('Page content has a malformed number');
+            }
+
             $operands = $tokenizer->getOperands();
             foreach ($operands as $operand) {
                 $this->checkOperand($operand);

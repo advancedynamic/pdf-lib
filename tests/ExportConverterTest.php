@@ -1015,6 +1015,19 @@ class ExportConverterTest extends TestCase
         $this->assertSame($lines, self::readParagraphs(self::readPart($docx, 'word/document.xml')));
     }
 
+    public function testDocxConverterMeasuresAccentedWordsInCharacters(): void
+    {
+        $line = 'A line of running text that goes on and on';
+        $pdf = self::rawPdf(
+            "BT /F1 11 Tf 14 TL 50 700 Td ($line) Tj T* (" . str_repeat('\311', 16)
+                . ' and then many more words of the same) Tj T* (end) Tj ET',
+            '/F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+        );
+        $docx = (new PdfToDocxConverter())->convertContent($pdf);
+
+        $this->assertSame($line, self::readParagraphs(self::readPart($docx, 'word/document.xml'))[0]);
+    }
+
     public function testDocxConverterWritesTables(): void
     {
         $docx = (new PdfToDocxConverter())->convertContent(self::pdf([

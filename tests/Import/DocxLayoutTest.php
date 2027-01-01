@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace PdfLib\Tests\Import;
 
 use PdfLib\Document\PdfDocument;
+use PdfLib\Html\ConversionException;
 use PdfLib\Import\Docx\DocxToPdfConverter;
+use PdfLib\Import\OfficeLimits;
 use PdfLib\Tests\Html\DrawnText;
 use PdfLib\Tests\Html\HtmlImageTest;
 use PdfLib\Tests\Support\QpdfAssertions;
@@ -139,6 +141,31 @@ final class DocxLayoutTest extends TestCase
         ]);
 
         self::assertSame(['1.|one|a.|sub|2.|two'], DrawnText::readStrings(DocxToPdfConverter::create()->toPdfDocument($file)));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function provideLongMarkers(): array
+    {
+        return ['text' => [str_repeat('x', 1000)], 'numbers' => [str_repeat('%1', 500)]];
+    }
+
+    #[DataProvider('provideLongMarkers')]
+    public function testListMarkersCountAsText(string $pattern): void
+    {
+        $item = '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr></w:p>';
+        $file = OfficeFile::docx(str_repeat($item, 20), [
+            'word/numbering.xml' => OfficeFile::numbering(
+                "<w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:lvlText w:val=\"$pattern\"/></w:lvl></w:abstractNum>"
+                . '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>',
+            ),
+            'word/_rels/document.xml.rels' => OfficeFile::relationships(['rId1' => 'numbering|numbering.xml']),
+        ]);
+
+        $this->expectException(ConversionException::class);
+        $this->expectExceptionMessage('too much text');
+        DocxToPdfConverter::create()->setLimits(new OfficeLimits(maxTextBytes: 15_000))->toPdfDocument($file);
     }
 
     public function testTableWithMergedCells(): void

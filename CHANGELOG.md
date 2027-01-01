@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.13.1] - 2027-01-01
+
+### Fixed
+- DOCX to PDF: a long list marker that many paragraphs repeat did not count as text and could use all time and memory. Update if you convert DOCX files from others.
+- PDF/A: veraPDF refused documents with some accented letters, for example "À" in DejaVu Sans, because of a wrong `CIDSet`.
+- PDF/A: malformed numbers in raw page content, such as `1e5`, are refused.
+- PDF to DOCX: lines before a word with accented or other non-ASCII letters were sometimes joined although they are separate.
+- XLSX to PDF: very large numbers are shown as in a spreadsheet (`1E+20`) or as written in the file instead of `INF`, and dates after the year 9999 as numbers in workbooks that count from 1904.
+
 ## [0.13.0] - 2027-01-01
 
 ### Added
