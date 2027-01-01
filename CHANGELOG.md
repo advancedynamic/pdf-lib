@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-01
+
 ### Added
 - HTML: `display: table`, `table-row`, `table-cell` and the other table values, also if parts of the table are missing.
 - HTML: `display: inline-block` with width, padding, borders and `vertical-align`.
