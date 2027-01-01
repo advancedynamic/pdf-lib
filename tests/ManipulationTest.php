@@ -14,6 +14,7 @@ use PdfLib\Manipulation\Stamper;
 use PdfLib\Manipulation\Rotator;
 use PdfLib\Manipulation\Cropper;
 use PdfLib\Manipulation\Optimizer;
+use PdfLib\Tests\Support\TestOutput;
 
 /**
  * Tests for PDF manipulation classes.
@@ -24,10 +25,7 @@ final class ManipulationTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->targetDir = __DIR__ . '/target';
-        if (!is_dir($this->targetDir)) {
-            mkdir($this->targetDir, 0755, true);
-        }
+        $this->targetDir = TestOutput::directory('manipulation');
     }
 
     /**

@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace PdfLib\Manipulation;
 
-use PdfLib\Document\PdfDocument;
-use PdfLib\Parser\PdfParser;
-
 /**
  * PDF Splitter - Extract and split pages from PDFs.
  *
- * Properly preserves page content, resources, fonts, and images.
+ * The new files contain the selected pages with their resources, annotations and
+ * form fields, and the bookmarks and links that lead to them. Nothing of the
+ * other pages is included: links to them lose their destination. See Merger for
+ * what else is kept and what is not.
  *
  * @example
  * ```php
@@ -21,58 +21,7 @@ use PdfLib\Parser\PdfParser;
  */
 final class Splitter
 {
-    private ?PdfParser $parser = null;
-    private string $content = '';
-    private string $version = '1.7';
-
-    public function __construct(?string $filePath = null)
-    {
-        if ($filePath !== null) {
-            $this->loadFile($filePath);
-        }
-    }
-
-    /**
-     * Load PDF from file.
-     */
-    public function loadFile(string $filePath): self
-    {
-        if (!file_exists($filePath)) {
-            throw new \InvalidArgumentException("PDF file not found: $filePath");
-        }
-
-        $content = file_get_contents($filePath);
-        if ($content === false) {
-            throw new \RuntimeException("Could not read PDF file: $filePath");
-        }
-
-        return $this->loadContent($content);
-    }
-
-    /**
-     * Load PDF from string content.
-     */
-    public function loadContent(string $content): self
-    {
-        if (!str_starts_with($content, '%PDF-')) {
-            throw new \InvalidArgumentException('Invalid PDF content');
-        }
-
-        $this->content = $content;
-        $this->parser = PdfParser::parseString($content);
-        $this->version = $this->parser->getVersion();
-
-        return $this;
-    }
-
-    /**
-     * Get total page count.
-     */
-    public function getPageCount(): int
-    {
-        $this->ensureLoaded();
-        return $this->parser->getPageCount();
-    }
+    use LoadsDocument;
 
     /**
      * Extract a single page.
@@ -88,43 +37,44 @@ final class Splitter
      * Extract specific pages.
      *
      * @param array<int>|string $pages Page numbers (1-indexed) or range string
+     *
+     * @throws \InvalidArgumentException if none of the pages exists
      */
     public function extractPages(array|string $pages): SplitResult
     {
-        $this->ensureLoaded();
+        $document = $this->getDocument();
+        $numbers = PageSelection::require($pages, $document->getPageCount());
 
-        $pageCount = $this->parser->getPageCount();
-        $pageNumbers = $this->resolvePages($pages, $pageCount);
-
-        // Use Merger to properly copy page content
-        $merger = new Merger();
-        $merger->setVersion($this->version);
-        $merger->addContent($this->content, $pageNumbers);
-
-        return new SplitResult($merger->merge());
+        return new SplitResult(
+            $document->extractPages(array_map(static fn(int $page): int => $page - 1, $numbers))->render(),
+        );
     }
 
     /**
      * Split into individual page files.
      *
      * @param string $outputDir Output directory
-     * @param string $prefix File prefix
+     * @param string $prefix Start of the file names, followed by the page number
      * @return array<int, string> Created file paths
      */
     public function splitToFiles(string $outputDir, string $prefix = 'page_'): array
     {
-        $this->ensureLoaded();
+        $pageCount = $this->getPageCount();
 
+        if (strpbrk($prefix, '/\\') !== false) {
+            throw new \InvalidArgumentException('The file prefix must not contain a path');
+        }
         if (!is_dir($outputDir) && !mkdir($outputDir, 0755, true)) {
             throw new \RuntimeException("Could not create output directory: $outputDir");
         }
 
         $files = [];
-        $pageCount = $this->getPageCount();
 
         for ($i = 1; $i <= $pageCount; $i++) {
-            $filename = sprintf('%s%s%d.pdf', rtrim($outputDir, '/'), DIRECTORY_SEPARATOR, $i);
-            $this->extractPage($i)->save($filename);
+            $filename = rtrim($outputDir, '/') . DIRECTORY_SEPARATOR . $prefix . $i . '.pdf';
+            if (!$this->extractPage($i)->save($filename)) {
+                throw new \RuntimeException("Could not write file: $filename");
+            }
             $files[$i] = $filename;
         }
 
@@ -139,8 +89,6 @@ final class Splitter
      */
     public function splitByPageCount(int $pagesPerChunk): array
     {
-        $this->ensureLoaded();
-
         if ($pagesPerChunk < 1) {
             throw new \InvalidArgumentException('Pages per chunk must be at least 1');
         }
@@ -164,8 +112,6 @@ final class Splitter
      */
     public function splitAtPages(array $splitPoints): array
     {
-        $this->ensureLoaded();
-
         sort($splitPoints);
         $pageCount = $this->getPageCount();
         $chunks = [];
@@ -191,7 +137,6 @@ final class Splitter
      */
     public function extractOddPages(): SplitResult
     {
-        $this->ensureLoaded();
         $pageCount = $this->getPageCount();
         $oddPages = [];
 
@@ -207,7 +152,6 @@ final class Splitter
      */
     public function extractEvenPages(): SplitResult
     {
-        $this->ensureLoaded();
         $pageCount = $this->getPageCount();
         $evenPages = [];
 
@@ -223,9 +167,7 @@ final class Splitter
      */
     public function extractReversed(): SplitResult
     {
-        $this->ensureLoaded();
-        $pageCount = $this->getPageCount();
-        return $this->extractPages(range($pageCount, 1, -1));
+        return $this->extractPages(array_reverse(PageSelection::resolve('all', $this->getPageCount())));
     }
 
     /**
@@ -233,9 +175,10 @@ final class Splitter
      */
     public function extractFirst(int $count): SplitResult
     {
-        $this->ensureLoaded();
-        $count = min($count, $this->getPageCount());
-        return $this->extractPages(range(1, $count));
+        if ($count < 1) {
+            throw new \InvalidArgumentException('Number of pages must be at least 1');
+        }
+        return $this->extractRange(1, $count);
     }
 
     /**
@@ -243,10 +186,11 @@ final class Splitter
      */
     public function extractLast(int $count): SplitResult
     {
-        $this->ensureLoaded();
+        if ($count < 1) {
+            throw new \InvalidArgumentException('Number of pages must be at least 1');
+        }
         $pageCount = $this->getPageCount();
-        $count = min($count, $pageCount);
-        return $this->extractPages(range($pageCount - $count + 1, $pageCount));
+        return $this->extractRange($pageCount - min($count, $pageCount) + 1, $pageCount);
     }
 
     /**
@@ -257,7 +201,6 @@ final class Splitter
      */
     public function extractRange(int $from, int $to): SplitResult
     {
-        $this->ensureLoaded();
         $pageCount = $this->getPageCount();
         $from = max(1, $from);
         $to = min($to, $pageCount);
@@ -267,57 +210,5 @@ final class Splitter
         }
 
         return $this->extractPages(range($from, $to));
-    }
-
-    /**
-     * Ensure PDF is loaded.
-     */
-    private function ensureLoaded(): void
-    {
-        if ($this->parser === null) {
-            throw new \RuntimeException('No PDF loaded. Call loadFile() or loadContent() first.');
-        }
-    }
-
-    /**
-     * Resolve page selection to array of page numbers.
-     *
-     * @param array<int>|string $pages
-     * @return array<int>
-     */
-    private function resolvePages(array|string $pages, int $totalPages): array
-    {
-        if ($pages === 'all') {
-            return range(1, $totalPages);
-        }
-
-        if (is_array($pages)) {
-            return array_filter($pages, fn($p) => $p >= 1 && $p <= $totalPages);
-        }
-
-        // Parse range string like "1-5", "1,3,5", "1-3,5,7-9"
-        $result = [];
-        $parts = explode(',', $pages);
-
-        foreach ($parts as $part) {
-            $part = trim($part);
-            if (str_contains($part, '-')) {
-                [$start, $end] = explode('-', $part, 2);
-                $start = (int) $start;
-                $end = (int) $end;
-                for ($i = $start; $i <= $end && $i <= $totalPages; $i++) {
-                    if ($i >= 1) {
-                        $result[] = $i;
-                    }
-                }
-            } else {
-                $num = (int) $part;
-                if ($num >= 1 && $num <= $totalPages) {
-                    $result[] = $num;
-                }
-            }
-        }
-
-        return array_unique($result);
     }
 }

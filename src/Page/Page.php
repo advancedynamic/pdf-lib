@@ -20,8 +20,11 @@ use PdfLib\Parser\Object\PdfArray;
 use PdfLib\Parser\Object\PdfDictionary;
 use PdfLib\Parser\Object\PdfName;
 use PdfLib\Parser\Object\PdfNumber;
+use PdfLib\Parser\Object\PdfObject;
 use PdfLib\Parser\Object\PdfReference;
 use PdfLib\Parser\Object\PdfStream;
+use PdfLib\Parser\Object\PdfString;
+use PdfLib\Parser\PdfParser;
 
 /**
  * Represents a single PDF page.
@@ -41,19 +44,31 @@ final class Page
     /** @var array<int, PdfStream> */
     private array $contentStreams = [];
 
-    /** @var array<string, mixed> */
-    private array $annotations = [];
-
     private ?PdfReference $parentRef = null;
 
     // Content rendering
-    private ?ContentStream $contentStream = null;
+    private ?PageLayer $foreground = null;
+    private ?PageLayer $background = null;
+    private bool $isDrawingBackground = false;
 
-    /** @var array<string, Font> */
-    private array $fonts = [];
+    /** Number of parts that belong to the structure of the document. */
+    private int $markedContentCount = 0;
+    private bool $isInMarkedContent = false;
 
-    /** @var array<string, Image> */
-    private array $images = [];
+    /** Text of the structure element that is being drawn, and how much of it has been drawn. */
+    private ?string $taggedText = null;
+    private int $taggedTextOffset = 0;
+
+    // Origin of a page that was read from a file
+    private ?PdfParser $sourceParser = null;
+    private int $sourceIndex = 0;
+    private ?PdfDictionary $sourceDictionary = null;
+
+    /** The page as it was read, to find out what has been changed since. */
+    private ?self $original = null;
+
+    /** @var list<array{array{float, float, float, float}, string}> Rectangle and address of links */
+    private array $links = [];
 
     private ?Font $currentFont = null;
     private float $currentFontSize = 12;
@@ -82,37 +97,21 @@ final class Page
     {
         $page = new self();
 
-        // Get MediaBox
+        // A malformed box is the same as a missing one.
         $mediaBoxObj = $dict->get(PageBox::MEDIA_BOX);
-        if ($mediaBoxObj instanceof PdfArray) {
-            $page->mediaBox = PageBox::fromPdfArray($mediaBoxObj);
-        }
+        $page->mediaBox = ($mediaBoxObj instanceof PdfArray ? PageBox::tryFromPdfArray($mediaBoxObj) : null)
+            ?? PageBox::fromPageSize(PageSize::letter());
 
-        // Get other boxes
-        $cropBoxObj = $dict->get(PageBox::CROP_BOX);
-        if ($cropBoxObj instanceof PdfArray) {
-            $page->cropBox = PageBox::fromPdfArray($cropBoxObj);
-        }
-
-        $bleedBoxObj = $dict->get(PageBox::BLEED_BOX);
-        if ($bleedBoxObj instanceof PdfArray) {
-            $page->bleedBox = PageBox::fromPdfArray($bleedBoxObj);
-        }
-
-        $trimBoxObj = $dict->get(PageBox::TRIM_BOX);
-        if ($trimBoxObj instanceof PdfArray) {
-            $page->trimBox = PageBox::fromPdfArray($trimBoxObj);
-        }
-
-        $artBoxObj = $dict->get(PageBox::ART_BOX);
-        if ($artBoxObj instanceof PdfArray) {
-            $page->artBox = PageBox::fromPdfArray($artBoxObj);
+        foreach ([PageBox::CROP_BOX, PageBox::BLEED_BOX, PageBox::TRIM_BOX, PageBox::ART_BOX] as $name) {
+            $boxObj = $dict->get($name);
+            $page->setBox($name, $boxObj instanceof PdfArray ? PageBox::tryFromPdfArray($boxObj) : null);
         }
 
         // Get rotation
         $rotateObj = $dict->get('Rotate');
         if ($rotateObj instanceof PdfNumber) {
-            $page->rotation = $rotateObj->toInt();
+            $rotation = $rotateObj->toInt() % 360;
+            $page->rotation = $rotation % 90 === 0 ? ($rotation + 360) % 360 : 0;
         }
 
         // Get resources
@@ -122,6 +121,156 @@ final class Page
         }
 
         return $page;
+    }
+
+    /**
+     * Create the pages of a parsed document.
+     *
+     * The pages remember where they come from, so that PdfDocument can write
+     * them with their content, resources and annotations.
+     *
+     * @return list<self>
+     *
+     * @internal
+     */
+    public static function fromParser(PdfParser $parser): array
+    {
+        $pages = [];
+
+        foreach (PageTree::read($parser) as $index => $dictionary) {
+            $page = self::fromDictionary($dictionary);
+            $page->sourceParser = $parser;
+            $page->sourceIndex = $index;
+            $page->sourceDictionary = $dictionary;
+            $page->original = clone $page;
+            $pages[] = $page;
+        }
+
+        return $pages;
+    }
+
+    /**
+     * Get the document that the page was read from.
+     *
+     * @internal
+     */
+    public function getSourceParser(): ?PdfParser
+    {
+        return $this->sourceParser;
+    }
+
+    /**
+     * Get the zero-based index of the page in the document it was read from.
+     *
+     * @internal
+     */
+    public function getSourceIndex(): int
+    {
+        return $this->sourceIndex;
+    }
+
+    /**
+     * Get the page dictionary as it was read, with inherited attributes.
+     *
+     * @internal
+     */
+    public function getSourceDictionary(): ?PdfDictionary
+    {
+        return $this->sourceDictionary;
+    }
+
+    /**
+     * Get the page entries that differ from the file the page was read from.
+     *
+     * Null stands for an entry that has to be removed. Resources and content
+     * are not included.
+     *
+     * @return array<string, PdfObject|null>
+     *
+     * @internal
+     */
+    public function getChangedEntries(): array
+    {
+        $changes = [];
+
+        foreach ([
+            PageBox::MEDIA_BOX, PageBox::CROP_BOX, PageBox::BLEED_BOX, PageBox::TRIM_BOX, PageBox::ART_BOX,
+        ] as $name) {
+            $box = $this->getBox($name);
+            $source = $this->sourceDictionary?->get($name);
+            $isMalformed = $source !== null
+                && !($source instanceof PdfArray && PageBox::tryFromPdfArray($source) !== null);
+            if ($isMalformed || $box?->toArray() !== $this->original?->getBox($name)?->toArray()) {
+                $changes[$name] = $box?->toPdfArray();
+            }
+        }
+
+        if ($this->rotation !== $this->original?->rotation) {
+            $changes['Rotate'] = PdfNumber::int($this->rotation);
+        }
+
+        return $changes;
+    }
+
+    /**
+     * Check if the resources of a page read from a file were replaced.
+     *
+     * @internal
+     */
+    public function hasReplacedResources(): bool
+    {
+        return $this->original !== null && $this->resources !== $this->original->resources;
+    }
+
+    /**
+     * Check if anything was changed on a page read from a file.
+     *
+     * @internal
+     */
+    public function isModified(): bool
+    {
+        return $this->original === null || $this->getChangedEntries() !== [] || $this->hasReplacedResources()
+            || $this->contentStreams !== [] || $this->foreground !== null || $this->background !== null
+            || $this->links !== [];
+    }
+
+    /**
+     * Get a box that is set on this page itself.
+     *
+     * @param string $name One of the PageBox constants
+     * @return PageBox|null Null if the page does not define this box
+     */
+    public function getBox(string $name): ?PageBox
+    {
+        return match ($name) {
+            PageBox::MEDIA_BOX => $this->mediaBox,
+            PageBox::CROP_BOX => $this->cropBox,
+            PageBox::BLEED_BOX => $this->bleedBox,
+            PageBox::TRIM_BOX => $this->trimBox,
+            PageBox::ART_BOX => $this->artBox,
+            default => throw new \InvalidArgumentException("Unknown page box: $name"),
+        };
+    }
+
+    /**
+     * Set a box by its name.
+     *
+     * @param string $name One of the PageBox constants
+     * @param PageBox|null $box Null removes the box, which MediaBox does not allow
+     */
+    public function setBox(string $name, ?PageBox $box): self
+    {
+        if ($name === PageBox::MEDIA_BOX) {
+            return $this->setMediaBox($box ?? throw new \InvalidArgumentException('A page needs a MediaBox'));
+        }
+
+        return match ($name) {
+            PageBox::CROP_BOX => $this->setCropBox($box),
+            PageBox::BLEED_BOX => $this->setBleedBox($box),
+            PageBox::TRIM_BOX => $this->setTrimBox($box),
+            PageBox::ART_BOX => $this->setArtBox($box),
+            default => throw new \InvalidArgumentException("Unknown page box: $name"),
+        };
     }
 
     /**
@@ -267,6 +416,9 @@ final class Page
 
     /**
      * Get resources dictionary.
+     *
+     * For a page read from a file this is the dictionary of that file. Fonts and
+     * images of content added to the page are not part of it.
      */
     public function getResources(): ?PdfDictionary
     {
@@ -284,6 +436,9 @@ final class Page
 
     /**
      * Add a content stream.
+     *
+     * It is written after the content that the page already has in the file it
+     * was read from, and before content drawn with the methods of this class.
      */
     public function addContentStream(PdfStream $stream): self
     {
@@ -292,7 +447,7 @@ final class Page
     }
 
     /**
-     * Get content streams.
+     * Get the content streams added with addContentStream().
      *
      * @return array<int, PdfStream>
      */
@@ -321,7 +476,7 @@ final class Page
     /**
      * Convert to PDF dictionary.
      *
-     * @param array<string, PdfReference> $contentRefs References to content streams
+     * @param array<int, PdfReference> $contentRefs References to content streams
      */
     public function toDictionary(array $contentRefs = []): PdfDictionary
     {
@@ -349,9 +504,8 @@ final class Page
             $dict->set('Rotate', PdfNumber::int($this->rotation));
         }
 
-        if ($this->resources !== null) {
-            $dict->set('Resources', $this->resources);
-        }
+        // Required, even if nothing is used.
+        $dict->set('Resources', $this->resources ?? new PdfDictionary());
 
         if ($this->parentRef !== null) {
             $dict->set('Parent', $this->parentRef);
@@ -361,7 +515,7 @@ final class Page
             if (count($contentRefs) === 1) {
                 $dict->set('Contents', reset($contentRefs));
             } else {
-                $dict->set('Contents', new PdfArray($contentRefs));
+                $dict->set('Contents', new PdfArray(array_values($contentRefs)));
             }
         }
 
@@ -417,10 +571,162 @@ final class Page
      */
     public function getContentStream(): ContentStream
     {
-        if ($this->contentStream === null) {
-            $this->contentStream = new ContentStream();
+        return $this->getLayer()->getStream();
+    }
+
+    /**
+     * Draw behind the content that the page already has.
+     *
+     * Everything that $draw does with the page goes behind the page content,
+     * for example a letterhead or a watermark. It can only be seen where the
+     * page content is transparent.
+     *
+     * @param callable(self): mixed $draw
+     */
+    public function drawBehind(callable $draw): self
+    {
+        if ($this->isInMarkedContent) {
+            throw new \LogicException('drawBehind() cannot be used while tagged content or an artifact is drawn');
         }
-        return $this->contentStream;
+
+        $previous = $this->isDrawingBackground;
+        $this->isDrawingBackground = true;
+
+        try {
+            $draw($this);
+        } finally {
+            $this->isDrawingBackground = $previous;
+        }
+
+        return $this;
+    }
+
+    /**
+     * Draw content that is not part of the document itself, such as a page
+     * number, a rule or a background, so that screen readers skip it.
+     *
+     * @param callable(self): mixed $draw
+     */
+    public function drawArtifact(callable $draw): self
+    {
+        $this->drawMarked('/Artifact BMC', $draw);
+
+        return $this;
+    }
+
+    /**
+     * Draw content that belongs to a structure element.
+     *
+     * @param string $tag Structure type, which must be a plain name
+     * @param callable(self): mixed $draw
+     * @param string|null $text The text that $draw shows. Spaces at which it is
+     *                          wrapped are then kept for readers of the structure.
+     * @return int Marked-content identifier on this page
+     *
+     * @internal Use PdfLib\Structure\StructureElement
+     */
+    public function drawTagged(string $tag, callable $draw, ?string $text = null): int
+    {
+        if ($this->isInMarkedContent) {
+            throw self::createNestingException();
+        }
+        if (preg_match('/^[A-Za-z][A-Za-z0-9]*$/D', $tag) !== 1) {
+            throw new \InvalidArgumentException('Structure type must be a plain name');
+        }
+        $id = $this->markedContentCount++;
+        $this->taggedText = $text;
+        $this->taggedTextOffset = 0;
+        try {
+            $this->drawMarked("/$tag <</MCID $id>> BDC", $draw);
+        } finally {
+            $this->taggedText = null;
+        }
+
+        return $id;
+    }
+
+    /**
+     * Add the space at which a line of tagged text was wrapped.
+     *
+     * Without it, the last word would run into the first one of the next line for
+     * everybody who reads the text instead of looking at it.
+     */
+    private function addWrappedSpace(string $line, float $x, float $y, TextStyle $style): void
+    {
+        if ($this->taggedText === null) {
+            return;
+        }
+
+        $whitespace = " \t\r\n\f\x0B";
+        $length = strlen($this->taggedText);
+        $position = $this->taggedTextOffset;
+        $missing = strlen(str_replace(str_split($whitespace), '', $line));
+        while ($missing > 0 && $position < $length) {
+            $position += strspn($this->taggedText, $whitespace, $position);
+            $word = min($missing, strcspn($this->taggedText, $whitespace, $position));
+            $position += $word;
+            $missing -= $word;
+        }
+
+        $space = strspn($this->taggedText, $whitespace, $position);
+        $this->taggedTextOffset = $position + $space;
+        if ($space > 0 && $position + $space < $length && $style->getFont()->hasCharacter(' ')) {
+            TextBlock::create(' ', $style->withUnderline(false)->withStrikethrough(false))
+                ->setPosition($x + $style->getTextWidth($line), $y)
+                ->render($this->getContentStream());
+        }
+    }
+
+    /**
+     * @param callable(self): mixed $draw
+     */
+    private function drawMarked(string $operator, callable $draw): void
+    {
+        if ($this->isInMarkedContent) {
+            throw self::createNestingException();
+        }
+
+        $stream = $this->getContentStream();
+        $stream->raw($operator);
+        $this->isInMarkedContent = true;
+        try {
+            $draw($this);
+        } finally {
+            $this->isInMarkedContent = false;
+            $stream->raw('EMC');
+        }
+    }
+
+    private static function createNestingException(): \LogicException
+    {
+        return new \LogicException('Tagged content and artifacts cannot be drawn inside each other');
+    }
+
+    /**
+     * Get the content drawn over the page, if any.
+     *
+     * @internal
+     */
+    public function getForegroundLayer(): ?PageLayer
+    {
+        return $this->foreground;
+    }
+
+    /**
+     * Get the content drawn behind the page, if any.
+     *
+     * @internal
+     */
+    public function getBackgroundLayer(): ?PageLayer
+    {
+        return $this->background;
+    }
+
+    private function getLayer(): PageLayer
+    {
+        return $this->isDrawingBackground
+            ? $this->background ??= new PageLayer()
+            : $this->foreground ??= new PageLayer();
     }
 
     /**
@@ -466,20 +772,37 @@ final class Page
      * @param string $text The text to display
      * @param float $x X coordinate (from left)
      * @param float $y Y coordinate (from bottom in PDF coordinates)
-     * @param TextStyle|array<string, mixed>|null $style TextStyle object or options array
+     * @param TextStyle|array<string, mixed>|null $style TextStyle object or options array with
+     *                                                   font, fontSize, color, rotation (degrees
+     *                                                   counter-clockwise) and opacity (0 to 1)
      */
     public function addText(string $text, float $x, float $y, TextStyle|array|null $style = null): self
     {
+        $rotation = 0.0;
+        $opacity = 1.0;
         if (is_array($style)) {
+            $rotation = self::numberOption($style, 'rotation', 0.0);
+            $opacity = self::numberOption($style, 'opacity', 1.0);
+            if ($opacity < 0 || $opacity > 1) {
+                throw new \InvalidArgumentException('Opacity must be between 0 and 1');
+            }
             $style = $this->createTextStyleFromArray($style);
         }
         $style = $style ?? $this->createTextStyle();
         $textBlock = new TextBlock($text, $style);
         $textBlock->setPosition($x, $y);
-        $textBlock->render($this->getContentStream());
+        $textBlock->setAngle($rotation);
 
-        // Track fonts
-        $this->fonts[$style->getFont()->getName()] = $style->getFont();
+        $stream = $this->getContentStream();
+        if ($opacity < 1) {
+            $stream->saveState();
+            $stream->raw('/' . $this->getLayer()->registerOpacity($opacity) . ' gs');
+            $textBlock->render($stream);
+            $stream->restoreState();
+        } else {
+            $textBlock->render($stream);
+        }
+        $this->addWrappedSpace($text, $x, $y, $style);
 
         return $this;
     }
@@ -492,16 +815,23 @@ final class Page
         float $x,
         float $y,
         float $maxWidth,
-        ?TextStyle $style = null
+        ?TextStyle $style = null,
     ): self {
         $style = $style ?? $this->createTextStyle();
         $paragraph = new Paragraph($text, $style);
         $paragraph->setPosition($x, $y);
         $paragraph->setMaxWidth($maxWidth);
-        $paragraph->render($this->getContentStream());
+        if ($this->taggedText === null) {
+            $paragraph->render($this->getContentStream());
+            return $this;
+        }
 
-        // Track fonts
-        $this->fonts[$style->getFont()->getName()] = $style->getFont();
+        foreach ($paragraph->getLines() as $line) {
+            if ($line !== '') {
+                $this->addText($line, $x, $y, $style);
+            }
+            $y -= $style->getLeading();
+        }
 
         return $this;
     }
@@ -629,7 +959,7 @@ final class Page
         float $width,
         float $height,
         bool $fill = false,
-        bool $stroke = true
+        bool $stroke = true,
     ): self {
         $shape = Shape::rectangle($x, $y, $width, $height);
 
@@ -652,7 +982,7 @@ final class Page
         float $cy,
         float $radius,
         bool $fill = false,
-        bool $stroke = true
+        bool $stroke = true,
     ): self {
         $shape = Shape::circle($cx, $cy, $radius);
 
@@ -676,7 +1006,7 @@ final class Page
         float $rx,
         float $ry,
         bool $fill = false,
-        bool $stroke = true
+        bool $stroke = true,
     ): self {
         $shape = Shape::ellipse($cx, $cy, $rx, $ry);
 
@@ -714,15 +1044,14 @@ final class Page
         float $x,
         float $y,
         ?float $width = null,
-        ?float $height = null
+        ?float $height = null,
     ): self {
         if (is_string($image)) {
             $image = \PdfLib\Content\Image\ImageFactory::fromFile($image);
         }
 
         // Register image
-        $imageName = 'Im' . (count($this->images) + 1);
-        $this->images[$imageName] = $image;
+        $imageName = $this->getContentStream()->registerImage($image);
 
         // Calculate dimensions
         $originalWidth = $image->getWidth();
@@ -744,6 +1073,51 @@ final class Page
     }
 
     /**
+     * Open an address when an area of the page is clicked. Nothing is drawn.
+     *
+     * @param float $x Left edge
+     * @param float $y Lower edge
+     * @param string $uri Absolute URI with a scheme, such as "https://example.com/" or
+     *                    "mailto:a@example.com". Everything but ASCII has to be encoded.
+     *
+     * @throws \InvalidArgumentException if the URI is not absolute or the area is empty
+     */
+    public function addLink(float $x, float $y, float $width, float $height, string $uri): self
+    {
+        if (preg_match('/^[a-z][a-z0-9+.-]*:[!-~]+$/Di', $uri) !== 1) {
+            throw new \InvalidArgumentException('A link needs an absolute URI in ASCII');
+        }
+        if (!($width > 0 && $height > 0) || !is_finite($x + $y + $width + $height)) {
+            throw new \InvalidArgumentException('The area of a link must not be empty');
+        }
+        $this->links[] = [[$x, $y, $x + $width, $y + $height], $uri];
+
+        return $this;
+    }
+
+    /**
+     * Get the annotations for all links that were added.
+     *
+     * @internal
+     *
+     * @return list<PdfDictionary>
+     */
+    public function createLinkAnnotations(): array
+    {
+        return array_map(static fn(array $link): PdfDictionary => new PdfDictionary([
+            'Type' => PdfName::create('Annot'),
+            'Subtype' => PdfName::create('Link'),
+            'Rect' => PdfArray::fromValues($link[0]),
+            'Border' => PdfArray::fromValues([0, 0, 0]),
+            'F' => PdfNumber::int(4), // Print, which PDF/A requires
+            'A' => new PdfDictionary([
+                'S' => PdfName::create('URI'),
+                'URI' => PdfString::literal($link[1]),
+            ]),
+        ]), $this->links);
+    }
+
+    /**
      * Get a canvas for more complex drawing operations.
      */
     public function getCanvas(): Canvas
@@ -756,36 +1130,29 @@ final class Page
      */
     public function applyCanvas(Canvas $canvas): self
     {
-        // Merge canvas content into page
-        $canvasContent = $canvas->getContentStream();
-
-        foreach ($canvasContent->getFonts() as $name => $font) {
-            $this->fonts[$name] = $font;
-        }
-
-        $this->getContentStream()->raw($canvasContent->toString());
+        $this->getLayer()->append($canvas->getContentStream());
 
         return $this;
     }
 
     /**
-     * Get registered fonts.
+     * Get the fonts of content drawn over the page, by resource name.
      *
      * @return array<string, Font>
      */
     public function getFonts(): array
     {
-        return array_merge($this->fonts, $this->getContentStream()->getFonts());
+        return $this->foreground?->getFonts() ?? [];
     }
 
     /**
-     * Get registered images.
+     * Get the images drawn over the page, by resource name.
      *
      * @return array<string, Image>
      */
     public function getImages(): array
     {
-        return $this->images;
+        return $this->foreground?->getImages() ?? [];
     }
 
     /**
@@ -793,7 +1160,9 @@ final class Page
      */
     public function hasContent(): bool
     {
-        return $this->contentStream !== null || count($this->contentStreams) > 0;
+        return $this->foreground !== null || $this->background !== null || $this->contentStreams !== []
+            || ($this->sourceParser !== null && $this->sourceDictionary !== null
+                && PageTree::contentStreams($this->sourceParser, $this->sourceDictionary) !== []);
     }
 
     /**
@@ -818,9 +1187,12 @@ final class Page
      */
     private function createTextStyleFromArray(array $options): TextStyle
     {
-        $font = $this->currentFont ?? Type1Font::helvetica();
-        $fontSize = $options['fontSize'] ?? $options['size'] ?? $this->currentFontSize;
-        $style = new TextStyle($font, $fontSize);
+        $font = $options['font'] ?? $this->currentFont ?? Type1Font::helvetica();
+        if (!$font instanceof Font) {
+            throw new \InvalidArgumentException('Option "font" must be a ' . Font::class);
+        }
+        $size = self::numberOption($options, 'size', $this->currentFontSize);
+        $style = new TextStyle($font, self::numberOption($options, 'fontSize', $size));
 
         // Handle color
         if (isset($options['color'])) {
@@ -840,13 +1212,25 @@ final class Page
     }
 
     /**
-     * Get the rendered content as bytes.
+     * Read a numeric entry of an options array.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function numberOption(array $options, string $name, float $default): float
+    {
+        $value = $options[$name] ?? $default;
+        if (!is_numeric($value) || !is_finite((float) $value)) {
+            throw new \InvalidArgumentException("Option \"$name\" must be a number");
+        }
+
+        return (float) $value;
+    }
+
+    /**
+     * Get the content drawn over the page as bytes.
      */
     public function getRenderedContent(): ?string
     {
-        if ($this->contentStream === null) {
-            return null;
-        }
-        return $this->contentStream->getBytes();
+        return $this->foreground?->getStream()->getBytes();
     }
 }

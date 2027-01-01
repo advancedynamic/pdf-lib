@@ -4,8 +4,30 @@ declare(strict_types=1);
 
 namespace PdfLib\Manipulation;
 
+use PdfLib\Exception\ParseException;
+use PdfLib\Exception\WriteException;
+use PdfLib\Page\PageTree;
+use PdfLib\Parser\Object\PdfArray;
+use PdfLib\Parser\Object\PdfDictionary;
+use PdfLib\Parser\Object\PdfName;
+use PdfLib\Parser\Object\PdfNull;
+use PdfLib\Parser\Object\PdfObject;
+use PdfLib\Parser\Object\PdfReference;
+use PdfLib\Parser\Object\PdfStream;
+use PdfLib\Parser\Object\PdfString;
+use PdfLib\Parser\PdfParser;
+use PdfLib\Parser\XrefParser;
+use PdfLib\Writer\ObjectCopier;
+use PdfLib\Writer\ObjectWriter;
+use PdfLib\Writer\PdfWriter;
+
 /**
  * PDF Optimizer - Reduce PDF file size.
+ *
+ * The document is written as a new file, with everything that can be reached from
+ * its catalog and without what is left of earlier versions. If that does not
+ * make it smaller, the result is the original file. Signatures do not survive a
+ * new file, so signed documents are refused, and so are encrypted ones.
  *
  * @example
  * ```php
@@ -20,27 +42,30 @@ namespace PdfLib\Manipulation;
 final class Optimizer
 {
     // Optimization levels
-    public const LEVEL_MINIMAL = 1;   // Stream compression only
-    public const LEVEL_STANDARD = 2;  // Streams + unused object removal
-    public const LEVEL_MAXIMUM = 3;   // All optimizations + duplicate detection
+    public const LEVEL_MINIMAL = 1;   // Drop unused objects, compress uncompressed streams
+    public const LEVEL_STANDARD = 2;  // Also compress Flate streams again, where that helps
+    public const LEVEL_MAXIMUM = 3;   // Also merge identical streams, fonts and graphics states
+
+    /**
+     * Largest stream that is unpacked to compress it again.
+     */
+    private const MAX_STREAM_SIZE = 64 * 1024 * 1024;
+
+    /**
+     * Types of dictionaries that only describe something. Others, such as pages
+     * and form fields, are objects of their own even if they look the same.
+     */
+    private const MERGEABLE_TYPES = ['Font', 'FontDescriptor', 'Encoding', 'ExtGState'];
+
+    /**
+     * How many levels of objects that refer to merged objects are merged, too.
+     */
+    private const MAX_MERGE_PASSES = 10;
 
     private string $content = '';
     private string $optimizedContent = '';
-    private string $version = '1.7';
     private int $level = self::LEVEL_STANDARD;
     private int $compressionLevel = 6;
-
-    /** @var array<int, array{content: string, stream: string}> */
-    private array $objects = [];
-
-    /** @var array<int, bool> */
-    private array $usedObjects = [];
-
-    /** @var array<string, int> Hash => object number */
-    private array $duplicates = [];
-
-    /** @var array<int, int> Old object number => new object number */
-    private array $objectMap = [];
 
     private int $objectsRemoved = 0;
     private int $duplicatesRemoved = 0;
@@ -57,7 +82,7 @@ final class Optimizer
      */
     public function loadFile(string $filePath): self
     {
-        if (!file_exists($filePath)) {
+        if (!is_file($filePath)) {
             throw new \InvalidArgumentException("PDF file not found: $filePath");
         }
 
@@ -80,17 +105,8 @@ final class Optimizer
 
         $this->content = $content;
         $this->optimizedContent = '';
-        $this->objects = [];
-        $this->usedObjects = [];
-        $this->duplicates = [];
-        $this->objectMap = [];
         $this->objectsRemoved = 0;
         $this->duplicatesRemoved = 0;
-
-        // Extract version
-        if (preg_match('/^%PDF-(\d+\.\d+)/', $content, $matches)) {
-            $this->version = $matches[1];
-        }
 
         return $this;
     }
@@ -127,28 +143,54 @@ final class Optimizer
 
     /**
      * Optimize the PDF and return content.
+     *
+     * @throws WriteException if the document is encrypted or signed
      */
     public function optimize(): string
     {
         $this->ensureLoaded();
 
-        // Extract all objects
-        $this->extractObjects();
+        $parser = PdfParser::parseString($this->content);
+        $catalog = $parser->getCatalog() ?? throw new ParseException('The document has no catalog');
+        $infoEntry = $parser->getTrailer()?->get('Info');
+        $info = PageTree::resolve($parser, $infoEntry);
+        $originalCount = count(array_filter(
+            $parser->getXref(),
+            static fn(array $entry): bool => $entry['type'] !== XrefParser::ENTRY_FREE,
+        ));
 
-        // Remove unused objects (standard and maximum levels)
-        if ($this->level >= self::LEVEL_STANDARD) {
-            $this->removeUnusedObjects();
+        $writer = new PdfWriter();
+        $copier = new ObjectCopier($parser, $writer);
+        $root = $copier->copyObject($catalog);
+        $info = $info instanceof PdfDictionary ? $copier->copyObject($info) : null;
+        assert($root instanceof PdfDictionary);
+
+        foreach ($writer->getObjects() as $entry) {
+            $object = $entry['object'];
+            if ($object instanceof PdfDictionary && $object->has('ByteRange') && $object->has('Contents')) {
+                throw new WriteException('Cannot optimize a signed document: its signatures would become invalid');
+            }
+            if ($object instanceof PdfStream) {
+                $writer->setObject(
+                    PdfReference::create((int) $object->getObjectNumber()),
+                    $this->optimizeStream($object, $writer),
+                );
+            }
         }
 
-        // Remove duplicate objects (maximum level only)
-        if ($this->level >= self::LEVEL_MAXIMUM) {
-            $this->removeDuplicateObjects();
+        $duplicates = $this->level >= self::LEVEL_MAXIMUM ? $this->findDuplicates($writer) : [];
+        $result = $this->rebuild($writer, $root, $info instanceof PdfDictionary ? $info : null, $duplicates, $parser);
+
+        $this->duplicatesRemoved = count($duplicates);
+        // The catalog and, unless it was part of the trailer, the document information.
+        $keptCount = count($writer->getObjects()) + ($info !== null && $infoEntry instanceof PdfReference ? 2 : 1);
+        $this->objectsRemoved = max(0, $originalCount - $keptCount);
+        if (strlen($result) >= strlen($this->content)) {
+            $result = $this->content;
+            $this->duplicatesRemoved = $this->objectsRemoved = 0;
         }
 
-        // Rebuild PDF with optimized objects
-        $this->optimizedContent = $this->rebuildPdf();
-
-        return $this->optimizedContent;
+        return $this->optimizedContent = $result;
     }
 
     /**
@@ -209,258 +251,182 @@ final class Optimizer
     }
 
     /**
-     * Extract all objects from PDF.
+     * Get a smaller version of a stream, or the stream itself.
      */
-    private function extractObjects(): void
+    private function optimizeStream(PdfStream $stream, PdfWriter $writer): PdfStream
     {
-        // Match objects: "n 0 obj ... endobj"
-        $pattern = '/(\d+)\s+0\s+obj\s*(.*?)\s*endobj/s';
+        $dictionary = $stream->getDictionary();
+        $filter = self::resolve($writer, $dictionary->get('Filter'));
+        if ($filter instanceof PdfArray) {
+            $filter = match (count($filter)) {
+                0 => null,
+                1 => self::resolve($writer, $filter->get(0)),
+                default => $filter,
+            };
+        }
+        $data = $stream->getData();
 
-        if (preg_match_all($pattern, $this->content, $matches, PREG_SET_ORDER)) {
-            foreach ($matches as $match) {
-                $objNum = (int) $match[1];
-                $objContent = $match[2];
+        if ($dictionary->has('F') || $dictionary->getType() === 'Metadata') {
+            // Data in another file, or metadata that other programs look for as plain text.
+            return $stream;
+        }
 
-                // Separate stream data if present
-                $stream = '';
-                if (preg_match('/(.*)stream\r?\n(.*?)\r?\nendstream/s', $objContent, $streamMatch)) {
-                    $objContent = $streamMatch[1];
-                    $stream = $streamMatch[2];
+        if ($filter === null || $filter instanceof PdfNull) {
+            $plain = $data;
+        } elseif ($filter instanceof PdfName && $filter->getValue() === 'FlateDecode'
+            && $this->level >= self::LEVEL_STANDARD) {
+            // A predictor is applied before the compression, so it is not affected.
+            $plain = @gzuncompress($data, self::MAX_STREAM_SIZE);
+        } else {
+            return $stream;
+        }
 
-                    // Try to compress stream
-                    $stream = $this->optimizeStream($objContent, $stream);
+        $compressed = $plain === false || $plain === '' ? false : gzcompress($plain, $this->compressionLevel);
+        if ($compressed === false || strlen($compressed) >= strlen($data)) {
+            return $stream;
+        }
+
+        $dictionary = clone $dictionary;
+        $dictionary->set('Filter', PdfName::create('FlateDecode'));
+        if ($filter === null || $filter instanceof PdfNull) {
+            $dictionary->remove('DecodeParms');
+        }
+
+        return PdfStream::fromEncoded($dictionary, $compressed);
+    }
+
+    /**
+     * Find objects that can be replaced with an identical one.
+     *
+     * @return array<int, int> Object number to use instead, by object number
+     */
+    private function findDuplicates(PdfWriter $writer): array
+    {
+        $candidates = [];
+        foreach ($writer->getObjects() as $number => ['object' => $object]) {
+            if ($object instanceof PdfStream
+                || ($object instanceof PdfDictionary && in_array($object->getType(), self::MERGEABLE_TYPES, true))) {
+                $candidates[$number] = $object;
+            }
+        }
+
+        $serializer = new ObjectWriter();
+        $duplicates = [];
+        $passes = 0;
+
+        do {
+            // Objects can become identical once the objects they refer to are merged.
+            $known = [];
+            $found = 0;
+            foreach ($candidates as $number => $object) {
+                $hash = hash('sha256', $serializer->write($this->replaceReferences($object, $duplicates)));
+                if (isset($known[$hash])) {
+                    $duplicates[$number] = $known[$hash];
+                    unset($candidates[$number]);
+                    $found++;
+                } else {
+                    $known[$hash] = $number;
                 }
-
-                $this->objects[$objNum] = [
-                    'content' => $objContent,
-                    'stream' => $stream,
-                ];
             }
-        }
-    }
-
-    /**
-     * Optimize a stream (compress if not already compressed).
-     */
-    private function optimizeStream(string $dictionary, string $streamData): string
-    {
-        // Check if already compressed
-        if (str_contains($dictionary, '/Filter')) {
-            // Already has a filter, check if it's FlateDecode
-            if (str_contains($dictionary, '/FlateDecode')) {
-                // Try to re-compress with higher level
-                $decompressed = @gzuncompress($streamData);
-                if ($decompressed === false) {
-                    $decompressed = @gzinflate($streamData);
-                }
-
-                if ($decompressed !== false) {
-                    $recompressed = @gzcompress($decompressed, $this->compressionLevel);
-                    if ($recompressed !== false && strlen($recompressed) < strlen($streamData)) {
-                        return $recompressed;
-                    }
-                }
+            foreach ($duplicates as $number => $target) {
+                $duplicates[$number] = $duplicates[$target] ?? $target;
             }
-            return $streamData;
-        }
+        } while ($found > 0 && ++$passes < self::MAX_MERGE_PASSES);
 
-        // Compress uncompressed stream
-        $compressed = @gzcompress($streamData, $this->compressionLevel);
-        if ($compressed !== false && strlen($compressed) < strlen($streamData)) {
-            return $compressed;
-        }
-
-        return $streamData;
+        return $duplicates;
     }
 
     /**
-     * Remove unused objects by tracing from root.
+     * Write all objects but the duplicates.
+     *
+     * @param array<int, int> $duplicates
      */
-    private function removeUnusedObjects(): void
-    {
-        // Find root object
-        if (preg_match('/\/Root\s+(\d+)\s+\d+\s+R/', $this->content, $match)) {
-            $rootNum = (int) $match[1];
-            $this->traceReferences($rootNum);
+    private function rebuild(
+        PdfWriter $source,
+        PdfDictionary $root,
+        ?PdfDictionary $info,
+        array $duplicates,
+        PdfParser $parser,
+    ): string {
+        $writer = new PdfWriter();
+        $numbers = [];
+        foreach (array_keys(array_diff_key($source->getObjects(), $duplicates)) as $number) {
+            $numbers[$number] = $writer->reserveObject()->getObjectNumber();
+        }
+        $mapping = $numbers;
+        foreach ($duplicates as $number => $target) {
+            $mapping[$number] = $numbers[$target];
         }
 
-        // Find info object
-        if (preg_match('/\/Info\s+(\d+)\s+\d+\s+R/', $this->content, $match)) {
-            $infoNum = (int) $match[1];
-            $this->traceReferences($infoNum);
+        foreach ($numbers as $old => $new) {
+            $object = $source->getObject($old);
+            assert($object !== null);
+            $copy = $this->replaceReferences($object, $mapping);
+            $writer->setObject(PdfReference::create($new), $copy === $object ? clone $copy : $copy);
         }
 
-        // Count removed objects
-        $originalCount = count($this->objects);
-        $this->objects = array_intersect_key($this->objects, $this->usedObjects);
-        $this->objectsRemoved = $originalCount - count($this->objects);
+        $root = $this->replaceReferences($root, $mapping);
+        assert($root instanceof PdfDictionary);
+        $writer->setCatalog($root);
+        if ($info !== null) {
+            $info = $this->replaceReferences($info, $mapping);
+            assert($info instanceof PdfDictionary);
+            $writer->setInfo($info);
+        }
+
+        $writer->setVersion($parser->getVersion());
+        $identifiers = PageTree::resolve($parser, $parser->getTrailer()?->get('ID'));
+        $identifier = $identifiers instanceof PdfArray ? $identifiers->get(0) : null;
+        if ($identifier instanceof PdfString && $identifier->getValue() !== '') {
+            $writer->setDocumentId($identifier->getValue());
+        }
+
+        return $writer->write();
     }
 
     /**
-     * Recursively trace object references.
+     * Get a copy of an object with other object numbers in its references.
+     *
+     * @param array<int, int> $numbers New object numbers by old object number
      */
-    private function traceReferences(int $objNum): void
+    private function replaceReferences(PdfObject $object, array $numbers): PdfObject
     {
-        if (isset($this->usedObjects[$objNum]) || !isset($this->objects[$objNum])) {
-            return;
+        if ($object instanceof PdfReference) {
+            $number = $object->getObjectNumber();
+
+            return PdfReference::create($numbers[$number] ?? $number);
         }
 
-        $this->usedObjects[$objNum] = true;
-
-        $content = $this->objects[$objNum]['content'];
-
-        // Find all references in this object
-        if (preg_match_all('/(\d+)\s+\d+\s+R/', $content, $matches)) {
-            foreach ($matches[1] as $refNum) {
-                $this->traceReferences((int) $refNum);
-            }
+        if ($object instanceof PdfArray) {
+            return new PdfArray(array_map(
+                fn(PdfObject $item): PdfObject => $this->replaceReferences($item, $numbers),
+                $object->getValue(),
+            ));
         }
+
+        if ($object instanceof PdfDictionary) {
+            return new PdfDictionary(array_map(
+                fn(PdfObject $item): PdfObject => $this->replaceReferences($item, $numbers),
+                $object->getValue(),
+            ));
+        }
+
+        if ($object instanceof PdfStream) {
+            $dictionary = $this->replaceReferences($object->getDictionary(), $numbers);
+            assert($dictionary instanceof PdfDictionary);
+
+            return PdfStream::fromEncoded($dictionary, $object->getData());
+        }
+
+        return $object;
     }
 
-    /**
-     * Remove duplicate objects.
-     */
-    private function removeDuplicateObjects(): void
+    private static function resolve(PdfWriter $writer, ?PdfObject $object): ?PdfObject
     {
-        $hashes = [];
-
-        foreach ($this->objects as $objNum => $obj) {
-            $hash = md5($obj['content'] . $obj['stream']);
-
-            if (isset($hashes[$hash])) {
-                // This is a duplicate
-                $this->duplicates[$objNum] = $hashes[$hash];
-                unset($this->objects[$objNum]);
-                $this->duplicatesRemoved++;
-            } else {
-                $hashes[$hash] = $objNum;
-            }
-        }
-    }
-
-    /**
-     * Rebuild PDF with optimized objects.
-     */
-    private function rebuildPdf(): string
-    {
-        $output = "%PDF-{$this->version}\n";
-        $output .= "%\xE2\xE3\xCF\xD3\n"; // Binary marker
-
-        $offsets = [];
-        $newObjNum = 1;
-
-        // Create object number mapping
-        foreach (array_keys($this->objects) as $oldNum) {
-            $this->objectMap[$oldNum] = $newObjNum++;
+        for ($i = 0; $object instanceof PdfReference && $i < 32; $i++) {
+            $object = $writer->getObject($object->getObjectNumber());
         }
 
-        // Add duplicate mappings
-        foreach ($this->duplicates as $oldNum => $targetNum) {
-            $this->objectMap[$oldNum] = $this->objectMap[$targetNum];
-        }
-
-        // Write objects
-        foreach ($this->objects as $oldNum => $obj) {
-            $newNum = $this->objectMap[$oldNum];
-            $offsets[$newNum] = strlen($output);
-
-            // Update references in content
-            $content = $this->updateReferences($obj['content']);
-
-            $output .= "{$newNum} 0 obj\n";
-
-            if ($obj['stream'] !== '') {
-                // Update dictionary with new stream length
-                $streamLen = strlen($obj['stream']);
-                $content = preg_replace('/\/Length\s+\d+/', "/Length {$streamLen}", $content);
-
-                // Add filter if we compressed
-                if (!str_contains($content, '/Filter') && $this->isCompressed($obj['stream'])) {
-                    $content = rtrim($content);
-                    if (!str_ends_with($content, '>>')) {
-                        $content .= "\n/Filter /FlateDecode\n>>";
-                    } else {
-                        $content = substr($content, 0, -2) . "\n/Filter /FlateDecode\n>>";
-                    }
-                }
-
-                $output .= "{$content}\nstream\n{$obj['stream']}\nendstream\n";
-            } else {
-                $output .= "{$content}\n";
-            }
-
-            $output .= "endobj\n";
-        }
-
-        // Write xref table
-        $xrefOffset = strlen($output);
-        $numObjects = count($this->objects) + 1;
-
-        $output .= "xref\n";
-        $output .= "0 {$numObjects}\n";
-        $output .= "0000000000 65535 f \n";
-
-        for ($i = 1; $i < $numObjects; $i++) {
-            $offset = $offsets[$i] ?? 0;
-            $output .= sprintf("%010d 00000 n \n", $offset);
-        }
-
-        // Find root and info in mapped objects
-        $rootNum = 1;
-        $infoNum = null;
-
-        if (preg_match('/\/Root\s+(\d+)\s+\d+\s+R/', $this->content, $match)) {
-            $oldRoot = (int) $match[1];
-            $rootNum = $this->objectMap[$oldRoot] ?? 1;
-        }
-
-        if (preg_match('/\/Info\s+(\d+)\s+\d+\s+R/', $this->content, $match)) {
-            $oldInfo = (int) $match[1];
-            $infoNum = $this->objectMap[$oldInfo] ?? null;
-        }
-
-        // Write trailer
-        $output .= "trailer\n";
-        $output .= "<<\n";
-        $output .= "/Size {$numObjects}\n";
-        $output .= "/Root {$rootNum} 0 R\n";
-        if ($infoNum !== null) {
-            $output .= "/Info {$infoNum} 0 R\n";
-        }
-        $output .= ">>\n";
-        $output .= "startxref\n";
-        $output .= "{$xrefOffset}\n";
-        $output .= "%%EOF\n";
-
-        return $output;
-    }
-
-    /**
-     * Update object references in content.
-     */
-    private function updateReferences(string $content): string
-    {
-        return preg_replace_callback(
-            '/(\d+)\s+(\d+)\s+R/',
-            function ($matches) {
-                $oldNum = (int) $matches[1];
-                $newNum = $this->objectMap[$oldNum] ?? $oldNum;
-                return "{$newNum} 0 R";
-            },
-            $content
-        );
-    }
-
-    /**
-     * Check if data appears to be compressed.
-     */
-    private function isCompressed(string $data): bool
-    {
-        // Check for zlib header (0x78)
-        if (strlen($data) >= 2) {
-            $header = ord($data[0]);
-            return $header === 0x78;
-        }
-        return false;
+        return $object;
     }
 }

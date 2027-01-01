@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PdfLib\Page;
 
 use PdfLib\Parser\Object\PdfArray;
+use PdfLib\Parser\Object\PdfNumber;
 
 /**
  * Represents a page boundary box.
@@ -57,11 +58,40 @@ final class PageBox
 
     /**
      * Create from a PdfArray.
+     *
+     * @throws \InvalidArgumentException if the array is not a valid rectangle
      */
     public static function fromPdfArray(PdfArray $array): self
     {
-        $values = $array->toArray();
-        return self::fromArray($values);
+        return self::tryFromPdfArray($array)
+            ?? throw new \InvalidArgumentException('A page box needs four numbers that enclose an area');
+    }
+
+    /**
+     * Create from a PdfArray, or return null if it is not a valid rectangle.
+     *
+     * The array may name any two opposite corners.
+     */
+    public static function tryFromPdfArray(PdfArray $array): ?self
+    {
+        $values = [];
+        foreach ($array->getValue() as $item) {
+            if (!$item instanceof PdfNumber || !is_finite($item->toFloat())) {
+                return null;
+            }
+            $values[] = $item->toFloat();
+        }
+
+        if (count($values) !== 4 || $values[0] === $values[2] || $values[1] === $values[3]) {
+            return null;
+        }
+
+        return new self(
+            min($values[0], $values[2]),
+            min($values[1], $values[3]),
+            max($values[0], $values[2]),
+            max($values[1], $values[3]),
+        );
     }
 
     /**
